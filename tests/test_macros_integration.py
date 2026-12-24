@@ -223,6 +223,90 @@ class TestMacrosIntegration(unittest.TestCase):
             worker.stop()
             worker.close_fds()
 
+    def test_dual_stage_and_conditional_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = MacroConfigManager(config_path=Path(tmp) / "macros.json")
+            cfg.update_settings({"stage2_window_ms": 500, "stick_deadzone": 0.35})
+            out = MockVirtualInput()
+
+            def _fast_sleep(ms: float, stop_ev=None) -> bool:
+                return not (stop_ev is not None and stop_ev.is_set())
+
+            class _MockStick:
+                def __init__(self, x: float) -> None:
+                    self.x = x
+
+                def get_left_stick_x(self) -> float:
+                    return self.x
+
+                def is_token_pressed(self, _tok: str) -> bool:
+                    return False
+
+            engine = MacroEngine(
+                config=cfg,
+                virtual_input=out,
+                get_active_profiles=lambda: ["global", "rocket_league"],
+                sleep_fn=_fast_sleep,
+            )
+            stick = _MockStick(-0.8)
+            engine.attach_input_monitor(stick)  # type: ignore[arg-type]
+
+            # 1. Dual-Stage macro: 1st press runs stage1, 2nd press within window runs stage2
+            cfg.add_macro(
+                {
+                    "id": "test_dual_stage",
+                    "name": "Test Dual-Stage",
+                    "enabled": True,
+                    "hotkey": ["gamepad_y"],
+                    "type": "staged",
+                    "stage1": [{"type": "press", "key": "jump"}, {"type": "release", "key": "jump"}],
+                    "stage2": [{"type": "press", "key": "boost"}, {"type": "release", "key": "boost"}],
+                    "stage1_repeat_while_held": False,
+                    "stage2_repeat_while_held": False,
+                    "humanize": False,
+                    "profile": "rocket_league",
+                }
+            )
+            engine.handle_key_event("gamepad_y", True)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and ("release", "comma") not in out.events:
+                time.sleep(0.01)
+            self.assertIn(("press", "comma"), out.events)
+            self.assertNotIn(("press", "period"), out.events)
+
+            engine.handle_key_event("gamepad_y", False)
+            out.clear_events()
+
+            engine.handle_key_event("gamepad_y", True)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and ("release", "period") not in out.events:
+                time.sleep(0.01)
+            self.assertIn(("press", "period"), out.events)
+            engine.handle_key_event("gamepad_y", False)
+
+            # 2. Conditional macro: stick left -> left target, stick right -> right target
+            cfg.update_macro("speed_flip_both", {"enabled": True, "hotkey": ["gamepad_x"]})
+            cfg.update_macro("speed_flip_left_simple", {"enabled": False})
+            cfg.update_macro("speed_flip_right_simple", {"enabled": False})
+
+            out.clear_events()
+            stick.x = -0.8
+            engine.handle_key_event("gamepad_x", True)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and len(out.events) < 2:
+                time.sleep(0.01)
+            self.assertIn(("press", "a"), out.events)
+            engine.stop_all_macros()
+
+            out.clear_events()
+            stick.x = 0.8
+            engine.handle_key_event("gamepad_x", True)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and len(out.events) < 2:
+                time.sleep(0.01)
+            self.assertIn(("press", "d"), out.events)
+            engine.stop_all_macros()
+
 
 if __name__ == "__main__":
     unittest.main()

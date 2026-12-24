@@ -1,12 +1,32 @@
-"""Native PyQt6 Macros tab widget for HybriStick Linux (all-in-one Game Macro Assistant)."""
+"""Native PyQt6 Macros tab widget for HybriStick Linux (all-in-one Game Macro Assistant).
+
+Includes full support for:
+- Simple (one-shot & repeat-while-held), Dual-Stage / 2-Stage (`staged`), and
+  Conditional (Left Stick X vs `stick_deadzone`) macros
+- Visual Stage 1 & Stage 2 step editor (`press`, `release`, `delay`, `delay_var`)
+- Create, Edit, Duplicate, Delete, Search, and Type-filter macros
+- Single-button & Combo hotkey capture, live input recording, and Test trigger
+- Live Delay Variables (add/edit/delete), Engine Settings, Profiles, Key Mappings
+- JSON Import / Export and Reset to Defaults
+"""
 
 from __future__ import annotations
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -45,11 +65,511 @@ def _format_hotkey(tokens: list[str]) -> str:
     return " + ".join(display_label(str(t)) for t in tokens if t)
 
 
+def _calc_steps_ms(steps: list[dict[str, Any]], delay_vars: dict[str, float]) -> float:
+    total = 0.0
+    for s in steps:
+        stype = s.get("type")
+        if stype == "delay":
+            total += float(s.get("ms", 0) or 0)
+        elif stype == "delay_var":
+            vname = str(s.get("var", ""))
+            total += float(delay_vars.get(vname, s.get("default_ms", 0) or 0))
+    return total
+
+
+def _slugify_id(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9_]+", "_", name.strip().lower()).strip("_")
+    return slug or "custom_macro"
+
+
+def _styled_spin_css() -> str:
+    return (
+        "font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; "
+        "background: #0D0F15; border: 1px solid #252A3A; border-radius: 6px; "
+        "color: #00E5FF; padding: 2px 6px; min-width: 72px;"
+    )
+
+
+class _StepsEditorWidget(QWidget):
+    """Compact editable list of macro steps (`press`, `release`, `delay`, `delay_var`)."""
+
+    def __init__(
+        self,
+        title: str,
+        initial_steps: list[dict[str, Any]],
+        delay_var_names: list[str],
+        action_keys: list[str],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._delay_var_names = delay_var_names
+        self._action_keys = action_keys
+        self._steps: list[dict[str, Any]] = [dict(s) for s in (initial_steps or [])]
+        self._rows_container: QVBoxLayout
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(6)
+
+        hdr = QHBoxLayout()
+        hdr.addWidget(_make_section_label(title, self))
+        hdr.addStretch(1)
+        self._count_lbl = QLabel("", self)
+        self._count_lbl.setObjectName("MutedText")
+        hdr.addWidget(self._count_lbl)
+
+        for label, stype in (
+            ("+ Press", "press"),
+            ("+ Release", "release"),
+            ("+ Delay", "delay"),
+            ("+ Var", "delay_var"),
+        ):
+            btn = QPushButton(label, self)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet("padding: 3px 7px; font-size: 11px;")
+            btn.clicked.connect(lambda _c=False, t=stype: self._add_step(t))
+            hdr.addWidget(btn)
+        root.addLayout(hdr)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setMinimumHeight(110)
+        scroll.setMaximumHeight(200)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setStyleSheet(
+            "QScrollArea { background: #0D0F15; border: 1px solid #232734; border-radius: 8px; }"
+        )
+
+        inner = QWidget()
+        inner.setObjectName("ScrollContent")
+        self._rows_container = QVBoxLayout(inner)
+        self._rows_container.setContentsMargins(6, 6, 6, 6)
+        self._rows_container.setSpacing(4)
+        scroll.setWidget(inner)
+        root.addWidget(scroll)
+
+        self._rebuild_rows()
+
+    def set_steps(self, steps: list[dict[str, Any]]) -> None:
+        self._steps = [dict(s) for s in (steps or [])]
+        self._rebuild_rows()
+
+    def get_steps(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for s in self._steps:
+            t = s.get("type", "delay")
+            if t in ("press", "release"):
+                key = str(s.get("key", "")).strip()
+                if key:
+                    out.append({"type": t, "key": key})
+            elif t == "delay":
+                out.append({"type": "delay", "ms": max(0, int(round(float(s.get("ms", 10) or 0))))})
+            elif t == "delay_var":
+                var = str(s.get("var", "")).strip()
+                if var:
+                    out.append(
+                        {
+                            "type": "delay_var",
+                            "var": var,
+                            "default_ms": max(0, int(round(float(s.get("default_ms", 10) or 0)))),
+                        }
+                    )
+        return out
+
+    def _add_step(self, stype: str) -> None:
+        if stype in ("press", "release"):
+            default_key = self._action_keys[0] if self._action_keys else "jump"
+            self._steps.append({"type": stype, "key": default_key})
+        elif stype == "delay":
+            self._steps.append({"type": "delay", "ms": 10})
+        elif stype == "delay_var":
+            default_var = self._delay_var_names[0] if self._delay_var_names else "repeat_delay_ms"
+            self._steps.append({"type": "delay_var", "var": default_var, "default_ms": 20})
+        self._rebuild_rows()
+
+    def _move_step(self, idx: int, delta: int) -> None:
+        j = idx + delta
+        if 0 <= j < len(self._steps):
+            self._steps[idx], self._steps[j] = self._steps[j], self._steps[idx]
+            self._rebuild_rows()
+
+    def _remove_step(self, idx: int) -> None:
+        if 0 <= idx < len(self._steps):
+            self._steps.pop(idx)
+            self._rebuild_rows()
+
+    def _rebuild_rows(self) -> None:
+        while self._rows_container.count():
+            item = self._rows_container.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+
+        self._count_lbl.setText(f"{len(self._steps)} steps")
+
+        if not self._steps:
+            empty = QLabel("No steps yet. Use + Press / + Release / + Delay / + Var.", self)
+            empty.setObjectName("MutedText")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._rows_container.addWidget(empty)
+            self._rows_container.addStretch(1)
+            return
+
+        for idx, step in enumerate(self._steps):
+            row_w = QWidget()
+            row = QHBoxLayout(row_w)
+            row.setContentsMargins(2, 1, 2, 1)
+            row.setSpacing(5)
+
+            num = QLabel(f"{idx + 1:02d}", row_w)
+            num.setObjectName("MutedText")
+            num.setStyleSheet("font-family: 'JetBrains Mono', monospace; font-size: 10px; min-width: 18px;")
+            row.addWidget(num)
+
+            type_cb = QComboBox(row_w)
+            type_cb.addItems(["press", "release", "delay", "delay_var"])
+            cur_type = str(step.get("type", "delay"))
+            if type_cb.findText(cur_type) >= 0:
+                type_cb.setCurrentText(cur_type)
+            type_cb.setMaximumWidth(92)
+            type_cb.currentTextChanged.connect(lambda nt, i=idx: self._on_type_changed(i, nt))
+            row.addWidget(type_cb)
+
+            if cur_type in ("press", "release"):
+                key_cb = QComboBox(row_w)
+                key_cb.setEditable(True)
+                key_cb.addItems(self._action_keys)
+                cur_key = str(step.get("key", ""))
+                key_cb.setCurrentText(cur_key)
+                key_cb.currentTextChanged.connect(lambda val, i=idx: self._steps[i].__setitem__("key", val.strip()))
+                row.addWidget(key_cb, 1)
+            elif cur_type == "delay":
+                ms_spin = QSpinBox(row_w)
+                ms_spin.setRange(0, 5000)
+                ms_spin.setSuffix(" ms")
+                ms_spin.setValue(int(round(float(step.get("ms", 10) or 0))))
+                ms_spin.setStyleSheet(_styled_spin_css())
+                ms_spin.valueChanged.connect(lambda v, i=idx: self._steps[i].__setitem__("ms", int(v)))
+                row.addWidget(ms_spin, 1)
+            elif cur_type == "delay_var":
+                var_cb = QComboBox(row_w)
+                var_cb.setEditable(True)
+                var_cb.addItems(self._delay_var_names)
+                var_cb.setCurrentText(str(step.get("var", "")))
+                var_cb.currentTextChanged.connect(lambda val, i=idx: self._steps[i].__setitem__("var", val.strip()))
+                row.addWidget(var_cb, 1)
+
+                def_spin = QSpinBox(row_w)
+                def_spin.setRange(0, 5000)
+                def_spin.setPrefix("def ")
+                def_spin.setSuffix(" ms")
+                def_spin.setValue(int(round(float(step.get("default_ms", 10) or 0))))
+                def_spin.setStyleSheet(_styled_spin_css())
+                def_spin.valueChanged.connect(lambda v, i=idx: self._steps[i].__setitem__("default_ms", int(v)))
+                row.addWidget(def_spin)
+
+            up_btn = QPushButton("↑", row_w)
+            up_btn.setObjectName("IconBtn")
+            up_btn.setMaximumWidth(24)
+            up_btn.setEnabled(idx > 0)
+            up_btn.clicked.connect(lambda _c=False, i=idx: self._move_step(i, -1))
+            row.addWidget(up_btn)
+
+            dn_btn = QPushButton("↓", row_w)
+            dn_btn.setObjectName("IconBtn")
+            dn_btn.setMaximumWidth(24)
+            dn_btn.setEnabled(idx < len(self._steps) - 1)
+            dn_btn.clicked.connect(lambda _c=False, i=idx: self._move_step(i, 1))
+            row.addWidget(dn_btn)
+
+            del_btn = QPushButton("×", row_w)
+            del_btn.setObjectName("IconBtn")
+            del_btn.setMaximumWidth(24)
+            del_btn.clicked.connect(lambda _c=False, i=idx: self._remove_step(i))
+            row.addWidget(del_btn)
+
+            self._rows_container.addWidget(row_w)
+
+        self._rows_container.addStretch(1)
+
+    def _on_type_changed(self, idx: int, new_type: str) -> None:
+        if new_type in ("press", "release"):
+            default_key = self._action_keys[0] if self._action_keys else "jump"
+            self._steps[idx] = {"type": new_type, "key": self._steps[idx].get("key", default_key)}
+        elif new_type == "delay":
+            self._steps[idx] = {"type": "delay", "ms": int(self._steps[idx].get("ms", 10) or 10)}
+        elif new_type == "delay_var":
+            default_var = self._delay_var_names[0] if self._delay_var_names else "repeat_delay_ms"
+            self._steps[idx] = {
+                "type": "delay_var",
+                "var": self._steps[idx].get("var", default_var),
+                "default_ms": int(self._steps[idx].get("default_ms", 20) or 20),
+            }
+        self._rebuild_rows()
+
+
+class MacroEditorDialog(QDialog):
+    """Full editor dialog for Simple, Dual-Stage (2-Stage / `staged`), and Conditional macros."""
+
+    def __init__(
+        self,
+        macro_config: MacroConfigManager,
+        existing: dict[str, Any] | None = None,
+        initial_steps: list[dict[str, Any]] | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._cfg = macro_config
+        self._existing = dict(existing) if existing else None
+        self.result_macro: dict[str, Any] | None = None
+
+        self.setWindowTitle("Edit Macro" if existing else "New Macro")
+        self.setMinimumSize(620, 560)
+        self.setModal(True)
+
+        delay_vars = list(self._cfg.get_delay_vars().keys())
+        profiles = self._cfg.get_profiles()
+        rl_prof = next((p for p in profiles if p.get("id") == "rocket_league"), None)
+        action_keys = sorted(dict((rl_prof or {}).get("mappings") or {}).keys())
+        for fallback in ("jump", "move_forward", "backward", "air_steer_left", "air_steer_right", "air_roll_left", "air_roll_right", "boost", "powerslide"):
+            if fallback not in action_keys:
+                action_keys.append(fallback)
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        # Basic fields
+        form_card = QFrame(self)
+        form_card.setObjectName("Card")
+        fl = QVBoxLayout(form_card)
+        fl.setContentsMargins(14, 12, 14, 12)
+        fl.setSpacing(8)
+        fl.addWidget(_make_section_label("MACRO CONFIGURATION", form_card))
+
+        name_row = QHBoxLayout()
+        name_lbl = QLabel("Name", form_card)
+        name_lbl.setMinimumWidth(88)
+        name_lbl.setObjectName("ControlLabel")
+        self.name_edit = QLineEdit(str((existing or {}).get("name", "")), form_card)
+        self.name_edit.setPlaceholderText("e.g. Musty (2-Stage) or Custom Stall")
+        name_row.addWidget(name_lbl)
+        name_row.addWidget(self.name_edit, 1)
+        fl.addLayout(name_row)
+
+        meta_row = QHBoxLayout()
+        type_lbl = QLabel("Macro Type", form_card)
+        type_lbl.setMinimumWidth(88)
+        type_lbl.setObjectName("ControlLabel")
+        self.type_combo = QComboBox(form_card)
+        self.type_combo.addItem("Simple (Single Stage)", "simple")
+        self.type_combo.addItem("Dual-Stage (2-Stage)", "staged")
+        self.type_combo.addItem("Conditional (Stick Left / Right)", "conditional")
+        cur_type = str((existing or {}).get("type", "simple"))
+        t_idx = self.type_combo.findData(cur_type)
+        if t_idx >= 0:
+            self.type_combo.setCurrentIndex(t_idx)
+        self.type_combo.currentIndexChanged.connect(self._sync_type_visibility)
+        meta_row.addWidget(type_lbl)
+        meta_row.addWidget(self.type_combo, 1)
+
+        prof_lbl = QLabel("Profile", form_card)
+        prof_lbl.setObjectName("ControlLabel")
+        self.profile_combo = QComboBox(form_card)
+        for p in profiles:
+            self.profile_combo.addItem(str(p.get("name", p.get("id"))), str(p.get("id")))
+        cur_prof = str((existing or {}).get("profile", "rocket_league"))
+        p_idx = self.profile_combo.findData(cur_prof)
+        if p_idx >= 0:
+            self.profile_combo.setCurrentIndex(p_idx)
+        meta_row.addWidget(prof_lbl)
+        meta_row.addWidget(self.profile_combo, 1)
+        fl.addLayout(meta_row)
+
+        hk_row = QHBoxLayout()
+        hk_lbl = QLabel("Hotkey", form_card)
+        hk_lbl.setMinimumWidth(88)
+        hk_lbl.setObjectName("ControlLabel")
+        cur_hk = ", ".join(str(t) for t in ((existing or {}).get("hotkey") or []))
+        self.hotkey_edit = QLineEdit(cur_hk, form_card)
+        self.hotkey_edit.setPlaceholderText("e.g. gamepad_rb or gamepad_lb, gamepad_x (comma-separated for combo)")
+        hk_row.addWidget(hk_lbl)
+        hk_row.addWidget(self.hotkey_edit, 1)
+        fl.addLayout(hk_row)
+
+        opts_row = QHBoxLayout()
+        opts_row.setSpacing(14)
+
+        self.enabled_toggle = ToggleSwitch(form_card)
+        self.enabled_toggle.setChecked(bool((existing or {}).get("enabled", True)))
+        opts_row.addWidget(self.enabled_toggle)
+        opts_row.addWidget(QLabel("Enabled", form_card))
+
+        self.humanize_toggle = ToggleSwitch(form_card)
+        self.humanize_toggle.setChecked(bool((existing or {}).get("humanize", False)))
+        opts_row.addWidget(self.humanize_toggle)
+        opts_row.addWidget(QLabel("Humanize", form_card))
+
+        self.s1_repeat_toggle = ToggleSwitch(form_card)
+        self.s1_repeat_toggle.setChecked(bool((existing or {}).get("stage1_repeat_while_held", False)))
+        opts_row.addWidget(self.s1_repeat_toggle)
+        self.s1_rep_lbl = QLabel("Repeat S1", form_card)
+        opts_row.addWidget(self.s1_rep_lbl)
+
+        self.s2_repeat_toggle = ToggleSwitch(form_card)
+        self.s2_repeat_toggle.setChecked(bool((existing or {}).get("stage2_repeat_while_held", False)))
+        opts_row.addWidget(self.s2_repeat_toggle)
+        self.s2_rep_lbl = QLabel("Repeat S2", form_card)
+        opts_row.addWidget(self.s2_rep_lbl)
+
+        opts_row.addStretch(1)
+        fl.addLayout(opts_row)
+        root.addWidget(form_card)
+
+        # Stage 1 & Stage 2 editor container
+        self.stages_card = QFrame(self)
+        self.stages_card.setObjectName("Card")
+        sl = QVBoxLayout(self.stages_card)
+        sl.setContentsMargins(14, 12, 14, 12)
+        sl.setSpacing(10)
+
+        self.stage_hint = QLabel(
+            "Dual-Stage (2-Stage): 1st press runs Stage 1; pressing again while Stage 1 runs "
+            "(queued) or within the global Stage 2 Window (ms) runs Stage 2.",
+            self.stages_card,
+        )
+        self.stage_hint.setObjectName("MutedText")
+        self.stage_hint.setWordWrap(True)
+        sl.addWidget(self.stage_hint)
+
+        s1_init = initial_steps if initial_steps is not None else list((existing or {}).get("stage1") or [])
+        self.stage1_editor = _StepsEditorWidget("STAGE 1 STEPS", s1_init, delay_vars, action_keys, self.stages_card)
+        sl.addWidget(self.stage1_editor)
+
+        s2_init = list((existing or {}).get("stage2") or [])
+        self.stage2_editor = _StepsEditorWidget("STAGE 2 STEPS (2-STAGE)", s2_init, delay_vars, action_keys, self.stages_card)
+        sl.addWidget(self.stage2_editor)
+        root.addWidget(self.stages_card, 1)
+
+        # Conditional container
+        self.cond_card = QFrame(self)
+        self.cond_card.setObjectName("Card")
+        cl = QVBoxLayout(self.cond_card)
+        cl.setContentsMargins(14, 12, 14, 12)
+        cl.setSpacing(8)
+        cl.addWidget(_make_section_label("CONDITIONAL STICK ROUTING (LEFT STICK X)", self.cond_card))
+        cond_hint = QLabel(
+            "If Left Stick X < -deadzone, runs Left Macro; otherwise runs Right Macro. "
+            "Configure threshold in Timings → Conditional Stick Deadzone.",
+            self.cond_card,
+        )
+        cond_hint.setObjectName("MutedText")
+        cond_hint.setWordWrap(True)
+        cl.addWidget(cond_hint)
+
+        all_macros = self._cfg.get_macros()
+        self_id = str((existing or {}).get("id", ""))
+        l_row = QHBoxLayout()
+        l_lbl = QLabel("Left Macro", self.cond_card)
+        l_lbl.setMinimumWidth(88)
+        self.left_combo = QComboBox(self.cond_card)
+        self.right_combo = QComboBox(self.cond_card)
+        for m in all_macros:
+            mid = str(m.get("id", ""))
+            if mid == self_id or m.get("type") == "conditional":
+                continue
+            label = f"{m.get('name', mid)} [{m.get('type', 'simple')}]"
+            self.left_combo.addItem(label, mid)
+            self.right_combo.addItem(label, mid)
+        li = self.left_combo.findData(str((existing or {}).get("left", "")))
+        if li >= 0:
+            self.left_combo.setCurrentIndex(li)
+        ri = self.right_combo.findData(str((existing or {}).get("right", "")))
+        if ri >= 0:
+            self.right_combo.setCurrentIndex(ri)
+
+        l_row.addWidget(l_lbl)
+        l_row.addWidget(self.left_combo, 1)
+        cl.addLayout(l_row)
+
+        r_row = QHBoxLayout()
+        r_lbl = QLabel("Right Macro", self.cond_card)
+        r_lbl.setMinimumWidth(88)
+        r_row.addWidget(r_lbl)
+        r_row.addWidget(self.right_combo, 1)
+        cl.addLayout(r_row)
+        cl.addStretch(1)
+        root.addWidget(self.cond_card, 1)
+
+        # Dialog buttons
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
+            self,
+        )
+        buttons.accepted.connect(self._on_save)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+        self._sync_type_visibility()
+
+    def _sync_type_visibility(self) -> None:
+        mtype = str(self.type_combo.currentData())
+        is_cond = mtype == "conditional"
+        is_staged = mtype == "staged"
+        self.stages_card.setVisible(not is_cond)
+        self.cond_card.setVisible(is_cond)
+        self.stage2_editor.setVisible(is_staged)
+        self.stage_hint.setVisible(is_staged)
+        self.s1_repeat_toggle.setVisible(not is_cond)
+        self.s1_rep_lbl.setVisible(not is_cond)
+        self.s2_repeat_toggle.setVisible(is_staged)
+        self.s2_rep_lbl.setVisible(is_staged)
+
+    def _on_save(self) -> None:
+        name = self.name_edit.text().strip()
+        if not name:
+            QMessageBox.warning(self, "Missing Name", "Please enter a name for the macro.")
+            return
+
+        mtype = str(self.type_combo.currentData())
+        profile = str(self.profile_combo.currentData() or "rocket_league")
+        hotkey = [
+            normalize_token(tok.strip())
+            for tok in self.hotkey_edit.text().split(",")
+            if tok.strip()
+        ]
+
+        data: dict[str, Any] = {
+            "id": str(self._existing.get("id")) if self._existing else _slugify_id(name),
+            "name": name,
+            "enabled": bool(self.enabled_toggle.isChecked()),
+            "hotkey": hotkey,
+            "type": mtype,
+            "humanize": bool(self.humanize_toggle.isChecked()),
+            "profile": profile,
+        }
+
+        if mtype == "conditional":
+            data["left"] = str(self.left_combo.currentData() or "")
+            data["right"] = str(self.right_combo.currentData() or "")
+        else:
+            data["stage1"] = self.stage1_editor.get_steps()
+            data["stage1_repeat_while_held"] = bool(self.s1_repeat_toggle.isChecked())
+            if mtype == "staged":
+                data["stage2"] = self.stage2_editor.get_steps()
+                data["stage2_repeat_while_held"] = bool(self.s2_repeat_toggle.isChecked())
+
+        self.result_macro = data
+        self.accept()
+
+
 class MacroTabWidget(QWidget):
     """All-in-one Rocket League KBM Macro control panel styled to match HybriStick Linux."""
 
     _capture_result_sig = pyqtSignal(str, list)
     _capture_cancelled_sig = pyqtSignal(str)
+    _record_result_sig = pyqtSignal(dict)
     _state_changed_sig = pyqtSignal(bool)
     _activity_sig = pyqtSignal(dict)
 
@@ -68,9 +588,13 @@ class MacroTabWidget(QWidget):
         self._delay_spins: dict[str, QSpinBox] = {}
         self._mapping_edits: dict[str, QLineEdit] = {}
         self._syncing = False
+        self._filter_mode = "all"
+        self._search_text = ""
+        self._selected_profile_id = "rocket_league"
 
         self._capture_result_sig.connect(self._on_capture_result)
         self._capture_cancelled_sig.connect(self._on_capture_cancelled)
+        self._record_result_sig.connect(self._on_record_result)
         self._state_changed_sig.connect(self._on_external_state_change)
         self._activity_sig.connect(self._append_activity_item)
 
@@ -86,6 +610,8 @@ class MacroTabWidget(QWidget):
             )
         elif event_type == "capture_cancelled":
             self._capture_cancelled_sig.emit(str(payload.get("target") or ""))
+        elif event_type == "record_result":
+            self._record_result_sig.emit(dict(payload))
         elif event_type == "state_changed":
             self._state_changed_sig.emit(bool(payload.get("listening", True)))
         elif event_type == "activity":
@@ -122,7 +648,7 @@ class MacroTabWidget(QWidget):
         hl.addLayout(top_row)
 
         ctrl_row = QHBoxLayout()
-        ctrl_row.setSpacing(10)
+        ctrl_row.setSpacing(8)
         en_lbl = QLabel("Enable Macros", head_card)
         en_lbl.setObjectName("ControlLabel")
         ctrl_row.addWidget(en_lbl)
@@ -131,7 +657,7 @@ class MacroTabWidget(QWidget):
         self.master_toggle.toggled.connect(self._on_master_toggled)
         ctrl_row.addWidget(self.master_toggle)
 
-        ctrl_row.addSpacing(8)
+        ctrl_row.addSpacing(6)
         self.focus_lbl = QLabel("RL Focus Only", head_card)
         self.focus_lbl.setObjectName("MutedText")
         ctrl_row.addWidget(self.focus_lbl)
@@ -140,6 +666,18 @@ class MacroTabWidget(QWidget):
         ctrl_row.addWidget(self.focus_toggle)
 
         ctrl_row.addStretch(1)
+
+        self.record_btn = QPushButton("Record", head_card)
+        self.record_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.record_btn.setToolTip("Record a new macro sequence from live inputs")
+        self.record_btn.clicked.connect(self._on_toggle_recording)
+        ctrl_row.addWidget(self.record_btn)
+
+        self.new_macro_btn = QPushButton("+ New", head_card)
+        self.new_macro_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.new_macro_btn.clicked.connect(self._on_new_macro)
+        ctrl_row.addWidget(self.new_macro_btn)
+
         self.stop_all_btn = QPushButton("Stop All", head_card)
         self.stop_all_btn.setObjectName("DangerBtn")
         self.stop_all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -177,7 +715,35 @@ class MacroTabWidget(QWidget):
         root.addWidget(self.sub_stack, 1)
 
     def _build_library_page(self) -> QWidget:
-        scroll = QScrollArea(self)
+        page = QWidget(self)
+        pl = QVBoxLayout(page)
+        pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(6)
+
+        # Filter & search bar
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
+        self.filter_tabs = SegmentedControl(
+            [
+                ("all", "All"),
+                ("simple", "Simple"),
+                ("staged", "2-Stage"),
+                ("conditional", "Cond."),
+                ("enabled", "On"),
+            ],
+            page,
+        )
+        self.filter_tabs.changed.connect(self._on_filter_changed)
+        filter_row.addWidget(self.filter_tabs)
+
+        self.search_edit = QLineEdit(page)
+        self.search_edit.setPlaceholderText("Filter macros...")
+        self.search_edit.setMaximumWidth(180)
+        self.search_edit.textChanged.connect(self._on_search_changed)
+        filter_row.addWidget(self.search_edit)
+        pl.addLayout(filter_row)
+
+        scroll = QScrollArea(page)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -188,7 +754,8 @@ class MacroTabWidget(QWidget):
         self._library_layout.setContentsMargins(0, 0, 2, 0)
         self._library_layout.setSpacing(6)
         scroll.setWidget(container)
-        return scroll
+        pl.addWidget(scroll, 1)
+        return page
 
     def _build_timings_page(self) -> QWidget:
         scroll = QScrollArea(self)
@@ -208,9 +775,9 @@ class MacroTabWidget(QWidget):
         gl = QVBoxLayout(gen_card)
         gl.setContentsMargins(14, 12, 14, 12)
         gl.setSpacing(8)
-        gl.addWidget(_make_section_label("ENGINE SETTINGS", gen_card))
+        gl.addWidget(_make_section_label("ENGINE SETTINGS (DUAL-STAGE & GENERAL)", gen_card))
 
-        self.stage2_spin = self._add_int_row(gl, gen_card, "Stage 2 Window", 20, 2000, " ms")
+        self.stage2_spin = self._add_int_row(gl, gen_card, "Stage 2 Window (2-Stage)", 20, 2000, " ms")
         self.stage2_spin.valueChanged.connect(
             lambda v: self._cfg.update_settings({"stage2_window_ms": int(v)})
         )
@@ -229,11 +796,47 @@ class MacroTabWidget(QWidget):
         self.cond_dz_spin.setSingleStep(0.05)
         self.cond_dz_spin.setDecimals(2)
         self.cond_dz_spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.cond_dz_spin.setStyleSheet(_styled_spin_css())
         self.cond_dz_spin.valueChanged.connect(
             lambda v: self._cfg.update_settings({"stick_deadzone": round(float(v), 2)})
         )
         dz_row.addWidget(self.cond_dz_spin)
         gl.addLayout(dz_row)
+
+        mk_row = QHBoxLayout()
+        mk_lbl = QLabel("Master Toggle Key", gen_card)
+        mk_lbl.setObjectName("ControlLabel")
+        mk_row.addWidget(mk_lbl, 1)
+        self.master_key_edit = QLineEdit(gen_card)
+        self.master_key_edit.setMaximumWidth(120)
+        self.master_key_edit.setPlaceholderText("f8")
+        self.master_key_edit.editingFinished.connect(
+            lambda: self._cfg.update_settings({"master_toggle_key": normalize_token(self.master_key_edit.text() or "f8")})
+        )
+        mk_row.addWidget(self.master_key_edit)
+        gl.addLayout(mk_row)
+
+        rk_row = QHBoxLayout()
+        rk_lbl = QLabel("Record Hotkey", gen_card)
+        rk_lbl.setObjectName("ControlLabel")
+        rk_row.addWidget(rk_lbl, 1)
+        self.record_key_edit = QLineEdit(gen_card)
+        self.record_key_edit.setMaximumWidth(120)
+        self.record_key_edit.setPlaceholderText("f9 (optional)")
+        self.record_key_edit.editingFinished.connect(
+            lambda: self._cfg.update_settings({"record_hotkey": normalize_token(self.record_key_edit.text()) if self.record_key_edit.text().strip() else ""})
+        )
+        rk_row.addWidget(self.record_key_edit)
+        gl.addLayout(rk_row)
+
+        snd_row = QHBoxLayout()
+        snd_lbl = QLabel("Sound Cues (Toggle Beep)", gen_card)
+        snd_lbl.setObjectName("ControlLabel")
+        snd_row.addWidget(snd_lbl, 1)
+        self.sound_toggle = ToggleSwitch(gen_card)
+        self.sound_toggle.toggled.connect(self._on_sound_toggled)
+        snd_row.addWidget(self.sound_toggle)
+        gl.addLayout(snd_row)
         layout.addWidget(gen_card)
 
         # Delay vars card
@@ -244,11 +847,25 @@ class MacroTabWidget(QWidget):
         self._timings_layout.setSpacing(6)
         layout.addWidget(self._timings_card)
 
-        reset_btn = QPushButton("Reset Macro Defaults (Exact Zip Timings)", container)
+        # Config Import / Export / Reset row
+        io_row = QHBoxLayout()
+        io_row.setSpacing(8)
+        imp_btn = QPushButton("Import macros.json", container)
+        imp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        imp_btn.clicked.connect(self._on_import_json)
+        io_row.addWidget(imp_btn)
+
+        exp_btn = QPushButton("Export macros.json", container)
+        exp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        exp_btn.clicked.connect(self._on_export_json)
+        io_row.addWidget(exp_btn)
+
+        reset_btn = QPushButton("Reset Defaults", container)
         reset_btn.setObjectName("DangerBtn")
         reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         reset_btn.clicked.connect(self._on_reset_defaults)
-        layout.addWidget(reset_btn)
+        io_row.addWidget(reset_btn)
+        layout.addLayout(io_row)
         layout.addStretch(1)
 
         scroll.setWidget(container)
@@ -265,6 +882,25 @@ class MacroTabWidget(QWidget):
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 2, 0)
         layout.setSpacing(10)
+
+        prof_card = QFrame(container)
+        prof_card.setObjectName("Card")
+        pl = QHBoxLayout(prof_card)
+        pl.setContentsMargins(14, 10, 14, 10)
+        pl.setSpacing(8)
+        pl.addWidget(_make_section_label("PROFILE", prof_card))
+        self.profile_select = QComboBox(prof_card)
+        self.profile_select.currentIndexChanged.connect(self._on_mapping_profile_changed)
+        pl.addWidget(self.profile_select, 1)
+        add_prof_btn = QPushButton("+ Add", prof_card)
+        add_prof_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_prof_btn.clicked.connect(self._on_add_profile)
+        pl.addWidget(add_prof_btn)
+        add_bind_btn = QPushButton("+ Key Bind", prof_card)
+        add_bind_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_bind_btn.clicked.connect(self._on_add_mapping_key)
+        pl.addWidget(add_bind_btn)
+        layout.addWidget(prof_card)
 
         card = QFrame(container)
         card.setObjectName("Card")
@@ -317,11 +953,7 @@ class MacroTabWidget(QWidget):
         spin.setRange(min_v, max_v)
         spin.setSuffix(suffix)
         spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        spin.setStyleSheet(
-            "font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; "
-            "background: #0D0F15; border: 1px solid #252A3A; border-radius: 6px; "
-            "color: #00E5FF; padding: 2px 6px; min-width: 72px;"
-        )
+        spin.setStyleSheet(_styled_spin_css())
         row.addWidget(spin)
         parent_layout.addLayout(row)
         return spin
@@ -343,6 +975,10 @@ class MacroTabWidget(QWidget):
             self.focus_toggle.setChecked(bool(settings.get("only_when_rl_focused", False)))
             self.focus_toggle.blockSignals(False)
 
+            self.sound_toggle.blockSignals(True)
+            self.sound_toggle.setChecked(bool(settings.get("sound_cues", True)))
+            self.sound_toggle.blockSignals(False)
+
             self.stage2_spin.blockSignals(True)
             self.stage2_spin.setValue(int(settings.get("stage2_window_ms", 100)))
             self.stage2_spin.blockSignals(False)
@@ -354,6 +990,10 @@ class MacroTabWidget(QWidget):
             self.cond_dz_spin.blockSignals(True)
             self.cond_dz_spin.setValue(float(settings.get("stick_deadzone", 0.35)))
             self.cond_dz_spin.blockSignals(False)
+
+            self.master_key_edit.setText(str(settings.get("master_toggle_key", "f8")))
+            rk = settings.get("record_hotkey", "")
+            self.record_key_edit.setText(",".join(rk) if isinstance(rk, list) else str(rk or ""))
         finally:
             self._syncing = False
 
@@ -384,20 +1024,30 @@ class MacroTabWidget(QWidget):
         self._bind_buttons.clear()
         self._enable_toggles.clear()
 
+        delay_vars = self._cfg.get_delay_vars()
         macros = self._cfg.get_macros()
+        shown = 0
         for m in macros:
             mid = str(m.get("id", ""))
             name = str(m.get("name", mid))
-            mtype = str(m.get("type", "simple")).upper()
+            mtype = str(m.get("type", "simple")).lower()
             enabled = bool(m.get("enabled", False))
             hotkey = list(m.get("hotkey") or [])
-            repeat = bool(m.get("stage1_repeat_while_held", False) or m.get("stage2_repeat_while_held", False))
+
+            # Filter check
+            if self._filter_mode == "enabled" and not enabled:
+                continue
+            if self._filter_mode in ("simple", "staged", "conditional") and mtype != self._filter_mode:
+                continue
+            if self._search_text and self._search_text not in name.lower() and self._search_text not in mid.lower():
+                continue
+            shown += 1
 
             card = QFrame()
             card.setObjectName("Card")
             row = QHBoxLayout(card)
-            row.setContentsMargins(12, 8, 12, 8)
-            row.setSpacing(8)
+            row.setContentsMargins(10, 7, 10, 7)
+            row.setSpacing(6)
 
             toggle = ToggleSwitch(card)
             toggle.setChecked(enabled)
@@ -411,21 +1061,36 @@ class MacroTabWidget(QWidget):
             title.setObjectName("ControlLabel")
             info.addWidget(title)
 
-            meta_parts = [mtype]
-            if repeat:
-                meta_parts.append("REPEAT")
+            meta_parts: list[str] = []
+            if mtype == "staged":
+                s1 = m.get("stage1") or []
+                s2 = m.get("stage2") or []
+                ms1 = _calc_steps_ms(s1, delay_vars)
+                ms2 = _calc_steps_ms(s2, delay_vars)
+                meta_parts.append(f"2-STAGE (S1:{len(s1)}/{ms1:.0f}ms · S2:{len(s2)}/{ms2:.0f}ms)")
+            elif mtype == "conditional":
+                meta_parts.append(f"COND ({m.get('left', '?')} / {m.get('right', '?')})")
+            else:
+                s1 = m.get("stage1") or []
+                ms1 = _calc_steps_ms(s1, delay_vars)
+                meta_parts.append(f"SIMPLE ({len(s1)} steps · {ms1:.0f}ms)")
+
+            if m.get("stage1_repeat_while_held"):
+                meta_parts.append("REP S1")
+            if m.get("stage2_repeat_while_held"):
+                meta_parts.append("REP S2")
             if m.get("humanize"):
-                meta_parts.append("HUMANIZE")
+                meta_parts.append("HUM")
             meta = QLabel(" · ".join(meta_parts), card)
             meta.setObjectName("MutedText")
             info.addWidget(meta)
             row.addLayout(info, 1)
 
             hk_btn = QPushButton(_format_hotkey(hotkey), card)
-            hk_btn.setMinimumWidth(115)
-            hk_btn.setMaximumWidth(155)
+            hk_btn.setMinimumWidth(98)
+            hk_btn.setMaximumWidth(140)
             hk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            hk_btn.setToolTip("Click to bind a gamepad button or hotkey")
+            hk_btn.setToolTip("Click to bind a gamepad button/key (Shift+Click or Edit for combo)")
             hk_btn.clicked.connect(lambda _c=False, _id=mid: self._on_bind_clicked(_id))
             row.addWidget(hk_btn)
             self._bind_buttons[mid] = hk_btn
@@ -433,58 +1098,133 @@ class MacroTabWidget(QWidget):
             if hotkey:
                 clr_btn = QPushButton("×", card)
                 clr_btn.setObjectName("IconBtn")
+                clr_btn.setMaximumWidth(24)
                 clr_btn.setToolTip("Clear hotkey")
                 clr_btn.clicked.connect(lambda _c=False, _id=mid: self._on_clear_hotkey(_id))
                 row.addWidget(clr_btn)
 
+            edit_btn = QPushButton("Edit", card)
+            edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            edit_btn.setStyleSheet("padding: 3px 8px;")
+            edit_btn.clicked.connect(lambda _c=False, _id=mid: self._on_edit_macro(_id))
+            row.addWidget(edit_btn)
+
+            dup_btn = QPushButton("Dup", card)
+            dup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            dup_btn.setToolTip("Duplicate macro")
+            dup_btn.setStyleSheet("padding: 3px 7px;")
+            dup_btn.clicked.connect(lambda _c=False, _id=mid: self._on_duplicate_macro(_id))
+            row.addWidget(dup_btn)
+
             test_btn = QPushButton("Test", card)
             test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            test_btn.setStyleSheet("padding: 3px 8px;")
             test_btn.clicked.connect(lambda _c=False, _id=mid: self._engine.trigger_macro_test(_id))
             row.addWidget(test_btn)
 
+            del_btn = QPushButton("Del", card)
+            del_btn.setObjectName("DangerBtn")
+            del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            del_btn.setStyleSheet("padding: 3px 7px;")
+            del_btn.clicked.connect(lambda _c=False, _id=mid, _n=name: self._on_delete_macro(_id, _n))
+            row.addWidget(del_btn)
+
             self._library_layout.addWidget(card)
+
+        if shown == 0:
+            empty = QLabel("No macros match the current filter.", self)
+            empty.setObjectName("MutedText")
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._library_layout.addWidget(empty)
 
         self._library_layout.addStretch(1)
 
     def _rebuild_timings(self) -> None:
         self._clear_layout(self._timings_layout)
         self._delay_spins.clear()
-        self._timings_layout.addWidget(
-            _make_section_label("MACRO DELAY VARIABLES (EXACT MS)", self._timings_card)
-        )
+
+        hdr = QHBoxLayout()
+        hdr.addWidget(_make_section_label("MACRO DELAY VARIABLES (EXACT MS)", self._timings_card))
+        hdr.addStretch(1)
+        add_var_btn = QPushButton("+ Add Var", self._timings_card)
+        add_var_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_var_btn.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+        add_var_btn.clicked.connect(self._on_add_delay_var)
+        hdr.addWidget(add_var_btn)
+        self._timings_layout.addLayout(hdr)
+
         delay_vars = self._cfg.get_delay_vars()
         for key, val in delay_vars.items():
-            spin = self._add_int_row(self._timings_layout, self._timings_card, key, 0, 5000, " ms")
-            spin.setValue(int(round(float(val))))
-            spin.valueChanged.connect(lambda v, k=key: self._cfg.set_delay_var(k, int(v)))
-            self._delay_spins[key] = spin
-
-    def _rebuild_mappings(self) -> None:
-        self._clear_layout(self._mappings_layout)
-        self._mapping_edits.clear()
-        self._mappings_layout.addWidget(
-            _make_section_label("ROCKET LEAGUE KBM KEY MAPPINGS", self._mappings_layout.parentWidget())
-        )
-        profiles = self._cfg.get_profiles()
-        rl_prof = next((p for p in profiles if p.get("id") == "rocket_league"), None)
-        mappings = dict((rl_prof or {}).get("mappings") or {})
-        for action, key_tok in mappings.items():
             row = QHBoxLayout()
-            lbl = QLabel(action, self._mappings_layout.parentWidget())
+            lbl = QLabel(key, self._timings_card)
             lbl.setObjectName("ControlLabel")
             row.addWidget(lbl, 1)
-            edit = QLineEdit(str(key_tok), self._mappings_layout.parentWidget())
-            edit.setMaximumWidth(140)
-            edit.editingFinished.connect(
-                lambda a=action, e=edit: self._on_mapping_edited(a, e.text())
-            )
-            row.addWidget(edit)
-            self._mappings_layout.addLayout(row)
-            self._mapping_edits[action] = edit
+
+            spin = QSpinBox(self._timings_card)
+            spin.setObjectName("ValueBadge")
+            spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+            spin.setRange(0, 5000)
+            spin.setSuffix(" ms")
+            spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            spin.setStyleSheet(_styled_spin_css())
+            spin.setValue(int(round(float(val))))
+            spin.valueChanged.connect(lambda v, k=key: self._cfg.set_delay_var(k, int(v)))
+            row.addWidget(spin)
+            self._delay_spins[key] = spin
+
+            del_v = QPushButton("×", self._timings_card)
+            del_v.setObjectName("IconBtn")
+            del_v.setMaximumWidth(24)
+            del_v.setToolTip(f"Delete timing variable '{key}'")
+            del_v.clicked.connect(lambda _c=False, k=key: self._on_delete_delay_var(k))
+            row.addWidget(del_v)
+
+            self._timings_layout.addLayout(row)
+
+    def _rebuild_mappings(self) -> None:
+        profiles = self._cfg.get_profiles()
+        self.profile_select.blockSignals(True)
+        self.profile_select.clear()
+        for p in profiles:
+            pid = str(p.get("id", ""))
+            self.profile_select.addItem(str(p.get("name", pid)), pid)
+        sel_idx = self.profile_select.findData(self._selected_profile_id)
+        if sel_idx < 0 and profiles:
+            sel_idx = 0
+            self._selected_profile_id = str(profiles[0].get("id", "rocket_league"))
+        if sel_idx >= 0:
+            self.profile_select.setCurrentIndex(sel_idx)
+        self.profile_select.blockSignals(False)
+
+        self._clear_layout(self._mappings_layout)
+        self._mapping_edits.clear()
+        parent_w = self._mappings_layout.parentWidget()
+        self._mappings_layout.addWidget(_make_section_label("KBM KEY MAPPINGS", parent_w))
+
+        cur_prof = next((p for p in profiles if p.get("id") == self._selected_profile_id), None)
+        mappings = dict((cur_prof or {}).get("mappings") or {})
+        if not mappings:
+            empty = QLabel("No key mappings in this profile yet. Click '+ Key Bind' to add one.", parent_w)
+            empty.setObjectName("MutedText")
+            self._mappings_layout.addWidget(empty)
+        else:
+            for action, key_tok in mappings.items():
+                row = QHBoxLayout()
+                lbl = QLabel(action, parent_w)
+                lbl.setObjectName("ControlLabel")
+                row.addWidget(lbl, 1)
+                edit = QLineEdit(str(key_tok), parent_w)
+                edit.setMaximumWidth(140)
+                edit.editingFinished.connect(
+                    lambda a=action, e=edit: self._on_mapping_edited(a, e.text())
+                )
+                row.addWidget(edit)
+                self._mappings_layout.addLayout(row)
+                self._mapping_edits[action] = edit
 
         hint = QLabel(
             "Tokens match Rocket League KBM binds (e.g. comma, period, w, s, a, d, q, e, shift, space).",
-            self._mappings_layout.parentWidget(),
+            parent_w,
         )
         hint.setObjectName("MutedText")
         hint.setWordWrap(True)
@@ -497,6 +1237,14 @@ class MacroTabWidget(QWidget):
     def _on_sub_tab_changed(self, key: str) -> None:
         order = {"library": 0, "timings": 1, "mappings": 2, "activity": 3}
         self.sub_stack.setCurrentIndex(order.get(key, 0))
+
+    def _on_filter_changed(self, key: str) -> None:
+        self._filter_mode = key
+        self._rebuild_library()
+
+    def _on_search_changed(self, text: str) -> None:
+        self._search_text = text.strip().lower()
+        self._rebuild_library()
 
     def _on_master_toggled(self, checked: bool) -> None:
         if self._syncing:
@@ -512,6 +1260,11 @@ class MacroTabWidget(QWidget):
         if self._syncing:
             return
         self._cfg.update_settings({"only_when_rl_focused": bool(checked)})
+
+    def _on_sound_toggled(self, checked: bool) -> None:
+        if self._syncing:
+            return
+        self._cfg.update_settings({"sound_cues": bool(checked)})
 
     def _on_external_state_change(self, listening: bool) -> None:
         self._syncing = True
@@ -530,6 +1283,66 @@ class MacroTabWidget(QWidget):
     def _on_macro_toggled(self, macro_id: str, enabled: bool) -> None:
         self._cfg.toggle_macro(macro_id, enabled=bool(enabled))
 
+    def _on_new_macro(self) -> None:
+        dlg = MacroEditorDialog(self._cfg, existing=None, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.result_macro:
+            self._cfg.add_macro(dlg.result_macro)
+            self._rebuild_library()
+
+    def _on_edit_macro(self, macro_id: str) -> None:
+        existing = self._cfg.get_macro(macro_id)
+        if not existing:
+            return
+        dlg = MacroEditorDialog(self._cfg, existing=existing, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.result_macro:
+            payload = dict(dlg.result_macro)
+            payload.pop("id", None)
+            self._cfg.update_macro(macro_id, payload)
+            self._rebuild_library()
+
+    def _on_duplicate_macro(self, macro_id: str) -> None:
+        existing = self._cfg.get_macro(macro_id)
+        if not existing:
+            return
+        clone = json.loads(json.dumps(existing))
+        clone["id"] = f"{macro_id}_copy"
+        clone["name"] = f"{existing.get('name', macro_id)} (Copy)"
+        clone["enabled"] = False
+        clone["hotkey"] = []
+        self._cfg.add_macro(clone)
+        self._rebuild_library()
+
+    def _on_delete_macro(self, macro_id: str, name: str) -> None:
+        ans = QMessageBox.question(
+            self,
+            "Delete Macro",
+            f"Delete macro '{name}'?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self._cfg.delete_macro(macro_id)
+        self._rebuild_library()
+
+    def _on_toggle_recording(self) -> None:
+        if self._engine.is_recording():
+            self._engine.stop_recording()
+            self.record_btn.setText("Record")
+        else:
+            self._engine.start_recording()
+            self.record_btn.setText("Stop Rec ●")
+
+    def _on_record_result(self, payload: dict) -> None:
+        self.record_btn.setText("Record")
+        steps = list(payload.get("steps") or [])
+        if not steps:
+            return
+        dlg = MacroEditorDialog(self._cfg, existing=None, initial_steps=steps, parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted and dlg.result_macro:
+            self._cfg.add_macro(dlg.result_macro)
+            self._rebuild_library()
+
     def _on_bind_clicked(self, macro_id: str) -> None:
         if self._binding_macro_id == macro_id:
             self._binding_macro_id = None
@@ -540,7 +1353,7 @@ class MacroTabWidget(QWidget):
         btn = self._bind_buttons.get(macro_id)
         if btn is not None:
             btn.setText("Press button...")
-        self._engine.start_capture(macro_id, allow_combo=False)
+        self._engine.start_capture(macro_id, allow_combo=True)
 
     def _on_clear_hotkey(self, macro_id: str) -> None:
         self._cfg.update_macro(macro_id, {"hotkey": []})
@@ -556,23 +1369,79 @@ class MacroTabWidget(QWidget):
         self._binding_macro_id = None
         self._rebuild_library()
 
+    def _on_add_delay_var(self) -> None:
+        name, ok = QInputDialog.getText(self, "New Timing Variable", "Variable name (e.g. my_delay_ms):")
+        if not ok or not name.strip():
+            return
+        key = _slugify_id(name)
+        self._cfg.set_delay_var(key, 50)
+        self._rebuild_timings()
+
+    def _on_delete_delay_var(self, key: str) -> None:
+        self._cfg.delete_delay_var(key)
+        self._rebuild_timings()
+
+    def _on_mapping_profile_changed(self, _idx: int) -> None:
+        pid = self.profile_select.currentData()
+        if pid:
+            self._selected_profile_id = str(pid)
+            self._rebuild_mappings()
+
+    def _on_add_profile(self) -> None:
+        name, ok = QInputDialog.getText(self, "New Macro Profile", "Profile name:")
+        if not ok or not name.strip():
+            return
+        prof = self._cfg.add_profile({"name": name.strip(), "exes": [], "mappings": {}})
+        self._selected_profile_id = str(prof.get("id", self._selected_profile_id))
+        self._rebuild_mappings()
+
+    def _on_add_mapping_key(self) -> None:
+        action, ok = QInputDialog.getText(self, "New Key Binding", "Action name (e.g. air_roll_right):")
+        if not ok or not action.strip():
+            return
+        key_tok, ok2 = QInputDialog.getText(self, "Key Token", f"Keyboard key token for '{action.strip()}':")
+        if not ok2 or not key_tok.strip():
+            return
+        self._on_mapping_edited(_slugify_id(action), key_tok)
+        self._rebuild_mappings()
+
     def _on_mapping_edited(self, action: str, raw_key: str) -> None:
         tok = normalize_token(raw_key)
         if not tok:
             return
         profiles = self._cfg.get_profiles()
-        rl_prof = next((p for p in profiles if p.get("id") == "rocket_league"), None)
-        if not rl_prof:
+        prof = next((p for p in profiles if p.get("id") == self._selected_profile_id), None)
+        if not prof:
             return
-        mappings = dict(rl_prof.get("mappings") or {})
+        mappings = dict(prof.get("mappings") or {})
         mappings[action] = tok
-        self._cfg.update_profile("rocket_league", {"mappings": mappings})
+        self._cfg.update_profile(self._selected_profile_id, {"mappings": mappings})
+
+    def _on_import_json(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Import macros.json", "", "JSON Files (*.json)")
+        if not path:
+            return
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+            self._cfg.import_config(raw)
+            self.refresh_all()
+        except Exception as exc:
+            QMessageBox.critical(self, "Import Failed", f"Could not import JSON:\n{exc}")
+
+    def _on_export_json(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Export macros.json", "macros.json", "JSON Files (*.json)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(json.dumps(self._cfg.snapshot(), indent=2), encoding="utf-8")
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Failed", f"Could not export JSON:\n{exc}")
 
     def _on_reset_defaults(self) -> None:
         ans = QMessageBox.question(
             self,
             "Reset Macro Defaults",
-            "Reset all macros, hotkeys, timings, and key mappings back to the exact defaults from game-macro-assistant-linux?",
+            "Reset all macros, hotkeys, timings, and key mappings back to the built-in defaults?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )

@@ -80,16 +80,24 @@ Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible wi
 ### 6. Tab: `Macros` (Integrated KBM Macro Suite)
 Shares the single `EVIOCGRAB` controller connection and dispatches physical `EV_KEY` buttons **and** Xbox `ABS_HAT0X` / `ABS_HAT0Y` D-pad hat transitions directly to a dedicated high-precision macro engine using hybrid sleep + `perf_counter()` spin-wait timing.
 
-- **Header Controls:** Master `Enable Macros` toggle, `RL Focus Only` toggle (default OFF for reliable Wayland/Proton/Heroic operation; enable to restrict macros to active Rocket League window detection), `Stop All` button, and live `KBM UINPUT` / `MOCK KBM` + `ACTIVE` / `PAUSED` pills.
-- **Sub-tab: `Library` (24 Built-in Macros):**
-  - Includes `Half Flip`, `Musty (2-Stage)`, `Stall (Left side)`, `Stall (Right side)`, `Stall (Both)`, `Speed Flip Right`, `Speed Flip Left`, `Speed Flip (Both)`, `Wall Dash Right`, `Wall Dash Right (Tight)`, `Wall Dash Left`, `Wall Dash Left (Tight)`, `Wave Dash`, `Kuxir Pinch Setup`, `Breezi Flick (2-Stage)`, `Mawkzy Flick (2-Stage)`, `SF Zap R (2-Stage)`, `SF Zap L (2-Stage)`, `Horse Dash (2-Stage)`, `OLD - Wall Dash Right`, `OLD - Wall Dash Left`, `Pop Resets`, `Pop Resets Right`, and `Pop Resets Left`.
-  - Each macro has an enable toggle, type/repeat badges (`SIMPLE`, `STAGED`, `CONDITIONAL`, `REPEAT`), one-click hotkey bind/clear, and a `Test` button.
+- **Header Controls:** Master `Enable Macros` toggle, `RL Focus Only` toggle (default OFF for reliable Wayland/Proton/Heroic operation; enable to restrict macros to active Rocket League window detection), live **`Record`** button (captures real-time input sequences straight into the editor), **`+ New`** macro button, **`Stop All`** emergency stop, and live `KBM UINPUT` / `MOCK KBM` + `ACTIVE` / `PAUSED` pills.
+- **Sub-tab: `Library` (24 Built-in Macros + Full CRUD):**
+  - Filter bar (`All`, `Simple`, `2-Stage`, `Cond.`, `On`) and instant search box.
+  - Supports all 3 macro types:
+    - **Simple (`simple`):** Single-stage sequences with optional `Repeat S1` while held.
+    - **Dual-Stage / 2-Stage (`staged`):** First press runs **Stage 1**; pressing again while Stage 1 is running (queued) or within `Stage 2 Window (ms)` runs **Stage 2**. Supports independent `Repeat S1` and `Repeat S2` while held.
+    - **Conditional (`conditional`):** Reads Left Stick X against `Conditional Stick Deadzone` — routes left tilt to the Left macro and neutral/right tilt to the Right macro (e.g. `Speed Flip (Both)`, `Stall (Both)`).
+  - Preloaded with all 24 Rocket League macros: `Half Flip`, `Musty (2-Stage)`, `Stall (Left side)`, `Stall (Right side)`, `Stall (Both)`, `Speed Flip Right`, `Speed Flip Left`, `Speed Flip (Both)`, `Wall Dash Right`, `Wall Dash Right (Tight)`, `Wall Dash Left`, `Wall Dash Left (Tight)`, `Wave Dash`, `Kuxir Pinch Setup`, `Breezi Flick (2-Stage)`, `Mawkzy Flick (2-Stage)`, `SF Zap R (2-Stage)`, `SF Zap L (2-Stage)`, `Horse Dash (2-Stage)`, `OLD - Wall Dash Right`, `OLD - Wall Dash Left`, `Pop Resets`, `Pop Resets Right`, and `Pop Resets Left`.
+  - Every card shows step counts & total duration (`ms`), type/repeat/humanize badges (`2-STAGE`, `COND`, `SIMPLE`, `REP S1`, `REP S2`, `HUM`), enable toggle, one-click hotkey bind/clear (supports **single buttons and multi-key combos**), **`Edit`**, **`Dup`**, **`Test`**, and **`Del`**.
+  - **Built-in Macro Editor Dialog:** Switch between Simple / Dual-Stage (2-Stage) / Conditional, pick profile, configure comma-separated combo hotkeys, toggle `Enabled`, `Humanize`, `Repeat S1`, and `Repeat S2`, and edit/reorder **Stage 1** and **Stage 2** steps (`press`, `release`, `delay`, `delay_var` with fallback `default_ms`).
 - **Sub-tab: `Timings`:**
-  - Engine settings (`stage2_window_ms`, `humanize_variance_percent`, conditional `stick_deadzone`).
-  - All 12 editable millisecond delay variables (`breezi_jump_delay_ms`, `mawkzy_jump_delay_ms`, `zap_jump_delay_ms`, `horse_dash_car_angle`, `horse_dash_dashing_speed`, `horse_dash_time_betwwen_stages`, `repeat_delay_ms`, `wd_jump_hold_ms`, `wd_gap_ms`, `wd_dodge_hold_ms`, `wd_dir_hold_after_ms`, `wd_recover_ms`) plus `Reset Macro Defaults`.
+  - Engine settings: `Stage 2 Window (2-Stage)` (`20–2000 ms`), `Humanize Variance` (`0–50%`), `Conditional Stick Deadzone` (`0.05–0.90`), `Master Toggle Key` (default `f8`), `Record Hotkey` (optional), and `Sound Cues (Toggle Beep)`.
+  - All 12 editable millisecond delay variables (`breezi_jump_delay_ms`, `mawkzy_jump_delay_ms`, `zap_jump_delay_ms`, `horse_dash_car_angle`, `horse_dash_dashing_speed`, `horse_dash_time_betwwen_stages`, `repeat_delay_ms`, `wd_jump_hold_ms`, `wd_gap_ms`, `wd_dodge_hold_ms`, `wd_dir_hold_after_ms`, `wd_recover_ms`), plus **`+ Add Var`** and per-variable delete.
+  - **`Import macros.json`**, **`Export macros.json`**, and **`Reset Defaults`**.
 - **Sub-tab: `Key Mappings`:**
+  - Profile selector with **`+ Add`** profile and **`+ Key Bind`** actions.
   - Editable Rocket League KBM bindings (`jump`, `boost`, `move_forward`, `backward`, `air_steer_left`, `air_steer_right`, `air_roll_left`, `air_roll_right`, `powerslide`) defaulting to `comma`, `period`, `w`, `s`, `a`, `d`, `q`, `e`, and `shift`.
-- **Sub-tab: `Activity`:** Live log of macro executions, toggles, and stops with a `Clear` button.
+- **Sub-tab: `Activity`:** Live log of macro executions (including Stage 1/2 and Conditional LEFT/RIGHT routing), toggles, and stops with a `Clear` button.
 
 ### 7. Tab: `Profiles`
 - JSON profiles stored in `~/.config/hybristick-linux/profiles/` (plus `settings.json` and `macros.json`).
