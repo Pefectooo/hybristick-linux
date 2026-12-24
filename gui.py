@@ -1,0 +1,1819 @@
+"""Main PyQt6 desktop window and system tray integration for HybriStick Linux."""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import math
+from pathlib import Path
+
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QAction, QCloseEvent
+from PyQt6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QInputDialog,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QSystemTrayIcon,
+    QToolTip,
+    QVBoxLayout,
+    QWidget,
+)
+
+from input_worker import GamepadInfo, InputWorker, list_gamepads
+from math_engine import (
+    DEFAULT_CURVE_POINTS,
+    PipelineConfig,
+    StallSuppressorConfig,
+    StickConfig,
+    StickProcessor,
+    build_curve_lut,
+)
+from profiles import Profile, ProfileManager
+from widgets import (
+    ResponseCurveWidget,
+    SegmentedControl,
+    StatusDot,
+    StickVisualizerWidget,
+    TelemetryBadge,
+    ToggleSwitch,
+    ValueSliderRow,
+    create_app_icon,
+)
+
+APP_DIR = Path(__file__).resolve().parent
+ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
+CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
+STYLE_PATH = APP_DIR / "style.qss"
+
+
+def format_proton_launch_env(vendor: int, product: int) -> str:
+    """Format the Proton/SDL launch env string that hides the physical pad from winebus/SDL."""
+    return f"SDL_GAMECONTROLLER_IGNORE_DEVICES=0x{vendor:04x}/0x{product:04x} SDL_JOYSTICK_HIDAPI=0"
+
+
+def load_stylesheet() -> str:
+    """Read style.qss and resolve asset paths cleanly."""
+    if not STYLE_PATH.exists():
+        return ""
+    css = STYLE_PATH.read_text(encoding="utf-8")
+    return css.replace("__CHEVRON_PATH__", CHEVRON_PATH.as_posix())
+
+
+def _make_divider(parent: QWidget | None = None) -> QFrame:
+    div = QFrame(parent)
+    div.setObjectName("SubDivider")
+    div.setFrameShape(QFrame.Shape.HLine)
+    return div
+
+
+def _make_section_label(text: str, parent: QWidget | None = None) -> QLabel:
+    lbl = QLabel(text, parent)
+    lbl.setObjectName("SectionHeader")
+    return lbl
+
+
+def _set_pill_state(pill: QLabel, text: str, state: str) -> None:
+    pill.setText(text)
+    pill.setProperty("state", state)
+    pill.style().unpolish(pill)
+    pill.style().polish(pill)
+
+
+class MainWindow(QMainWindow):
+    """Balanced 2-column HybriDynamiX-inspired desktop UI for HybriStick Linux."""
+
+    def __init__(
+        self,
+        worker: InputWorker,
+        profile_manager: ProfileManager,
+        *,
+        macro_config=None,
+        macro_engine=None,
+        enable_tray: bool = True,
+        start_minimized: bool = False,
+    ) -> None:
+        super().__init__()
+        self._worker = worker
+        self._profiles = profile_manager
+        self._macro_config = macro_config
+        self._macro_engine = macro_engine
+        self.macro_tab = None
+        self._settings = self._profiles.load_settings()
+
+        self._app_icon = create_app_icon(ICON_PATH)
+        self.setWindowTitle("HybriStick Linux")
+        self.setWindowIcon(self._app_icon)
+        self.setMinimumSize(1020, 680)
+        self.resize(1140, 740)
+
+        self._editing_stick = "left"  # "left" | "right"
+        self._left_cfg = StickConfig()
+        self._right_cfg = StickConfig()
+        self._right_enabled = False
+        self._stall_cfg = StallSuppressorConfig()
+        self._binding_stall_btn = False
+        self._current_profile_name = ""
+        self._active = True
+        self._exclusive_grab = bool(self._settings.get("exclusive_grab", True))
+        self._minimize_to_tray = bool(self._settings.get("minimize_to_tray", True))
+        self._tray_notified = False
+        self._force_quit = False
+        self._syncing_controls = False
+
+        # Dedicated UI-side processor for mouse drag-to-test preview on the canvas.
+        self._sim_proc = StickProcessor()
+        self._sim_active = False
+        self._sim_raw_x = 0.0
+        self._sim_raw_y = 0.0
+
+        self._tray: QSystemTrayIcon | None = None
+        self._tray_active_action: QAction | None = None
+        self._tray_profile_menu: QMenu | None = None
+        self._detected_devices: dict[str, GamepadInfo] = {}
+        self._copy_feedback_timer = QTimer(self)
+        self._copy_feedback_timer.setSingleShot(True)
+        self._copy_feedback_timer.setInterval(3000)
+        self._copy_feedback_timer.timeout.connect(self._clear_proton_feedback)
+
+        self._build_ui()
+        self._load_initial_profile()
+        self._refresh_controllers(select_saved=True)
+        self._apply_pipeline_to_worker()
+
+        if enable_tray:
+            self._setup_tray()
+
+        # High-FPS (~83 FPS) UI snapshot polling timer decoupled from input thread.
+        self._ui_timer = QTimer(self)
+        self._ui_timer.setInterval(12)
+        self._ui_timer.timeout.connect(self._on_ui_tick)
+        self._ui_timer.start()
+
+        # Periodic controller hotplug indicator check (no blocking in UI loop).
+        self._last_device_error = ""
+
+        if start_minimized and self._tray is not None and self._tray.isVisible():
+            self.hide()
+
+    # ------------------------------------------------------------------
+    # UI Construction
+    # ------------------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        central = QWidget(self)
+        central.setObjectName("CentralRoot")
+        self.setCentralWidget(central)
+
+        root = QVBoxLayout(central)
+        root.setContentsMargins(16, 14, 16, 16)
+        root.setSpacing(12)
+
+        root.addWidget(self._build_header_bar())
+
+        columns = QHBoxLayout()
+        columns.setContentsMargins(0, 0, 0, 0)
+        columns.setSpacing(12)
+
+        left_col = self._build_left_column()
+        right_col = self._build_right_column()
+        columns.addLayout(left_col, 45)
+        columns.addLayout(right_col, 55)
+        root.addLayout(columns, 1)
+
+    def _build_header_bar(self) -> QFrame:
+        bar = QFrame(self)
+        bar.setObjectName("HeaderBar")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(10)
+
+        # Brand emblem + title.
+        icon_lbl = QLabel(bar)
+        icon_lbl.setPixmap(self._app_icon.pixmap(26, 26))
+        layout.addWidget(icon_lbl)
+
+        title_lbl = QLabel("HYBRISTICK", bar)
+        title_lbl.setObjectName("BrandTitle")
+        layout.addWidget(title_lbl)
+
+        badge_lbl = QLabel("LINUX", bar)
+        badge_lbl.setObjectName("BrandBadge")
+        layout.addWidget(badge_lbl)
+
+        layout.addSpacing(8)
+
+        # Status dot + Controller selector dropdown + Refresh button.
+        self.status_dot = StatusDot(10, bar)
+        self.status_dot.setToolTip("Controller connection status")
+        layout.addWidget(self.status_dot)
+
+        self.device_combo = QComboBox(bar)
+        self.device_combo.setMinimumWidth(210)
+        self.device_combo.setMaximumWidth(280)
+        self.device_combo.setToolTip("Select physical gamepad (/dev/input/event*)")
+        self.device_combo.currentIndexChanged.connect(self._on_device_selected)
+        layout.addWidget(self.device_combo)
+
+        self.refresh_btn = QPushButton("↻", bar)
+        self.refresh_btn.setObjectName("IconBtn")
+        self.refresh_btn.setToolTip("Rescan connected controllers")
+        self.refresh_btn.clicked.connect(lambda: self._refresh_controllers(select_saved=False))
+        layout.addWidget(self.refresh_btn)
+
+        layout.addStretch(1)
+
+        # Profile quick-selector pill.
+        prof_lbl = QLabel("PROFILE", bar)
+        prof_lbl.setObjectName("SectionHeader")
+        layout.addWidget(prof_lbl)
+
+        self.header_profile_combo = QComboBox(bar)
+        self.header_profile_combo.setMinimumWidth(185)
+        self.header_profile_combo.setMaximumWidth(240)
+        self.header_profile_combo.setToolTip("Quick-switch active profile")
+        self.header_profile_combo.currentIndexChanged.connect(self._on_header_profile_changed)
+        layout.addWidget(self.header_profile_combo)
+
+        layout.addSpacing(4)
+
+        # Master active/grabbed toggle button.
+        self.master_btn = QPushButton("ACTIVE / GRABBED", bar)
+        self.master_btn.setObjectName("MasterToggle")
+        self.master_btn.setCheckable(True)
+        self.master_btn.setChecked(True)
+        self.master_btn.setMinimumWidth(155)
+        self.master_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.master_btn.clicked.connect(self._on_master_toggled)
+        layout.addWidget(self.master_btn)
+
+        # Minimize to tray button.
+        self.tray_btn = QPushButton("▾", bar)
+        self.tray_btn.setObjectName("IconBtn")
+        self.tray_btn.setToolTip("Minimize to system tray")
+        self.tray_btn.clicked.connect(self._hide_to_tray_or_minimize)
+        layout.addWidget(self.tray_btn)
+
+        return bar
+
+    def _build_left_column(self) -> QVBoxLayout:
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(12)
+
+        # Top card: Live 2D Stick Visualizer.
+        vis_card = QFrame(self)
+        vis_card.setObjectName("Card")
+        vis_layout = QVBoxLayout(vis_card)
+        vis_layout.setContentsMargins(14, 12, 14, 14)
+        vis_layout.setSpacing(10)
+
+        vis_head = QHBoxLayout()
+        vis_head.addWidget(_make_section_label("LIVE STICK VISUALIZER", vis_card))
+        vis_head.addStretch(1)
+
+        self.stick_selector = SegmentedControl(
+            [("left", "Left Stick"), ("right", "Right Stick")],
+            vis_card,
+        )
+        self.stick_selector.setFixedWidth(196)
+        self.stick_selector.changed.connect(self._on_stick_selected)
+        vis_head.addWidget(self.stick_selector)
+        vis_layout.addLayout(vis_head)
+
+        self.visualizer = StickVisualizerWidget(vis_card)
+        self.visualizer.simulated_raw_changed.connect(self._on_simulated_raw)
+        vis_layout.addWidget(self.visualizer, 1)
+
+        # Error / status hint bar under visualizer.
+        self.status_message_lbl = QLabel("No physical controller detected — drag visualizer to preview curves.", vis_card)
+        self.status_message_lbl.setObjectName("MutedText")
+        self.status_message_lbl.setWordWrap(True)
+        self.status_message_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        vis_layout.addWidget(self.status_message_lbl)
+
+        col.addWidget(vis_card, 1)
+
+        # Bottom card: Compact Live Telemetry Strip.
+        tele_card = QFrame(self)
+        tele_card.setObjectName("TelemetryStrip")
+        tele_layout = QHBoxLayout(tele_card)
+        tele_layout.setContentsMargins(10, 10, 10, 10)
+        tele_layout.setSpacing(8)
+
+        self.badge_raw = TelemetryBadge("RAW X / Y", "+0.00, +0.00", tele_card)
+        self.badge_out = TelemetryBadge("OUT X / Y", "+0.00, +0.00", tele_card)
+        self.badge_mag = TelemetryBadge("MAGNITUDE", "0.000", tele_card)
+        self.badge_hz = TelemetryBadge("POLLING", "0 Hz", tele_card)
+        self.badge_lat = TelemetryBadge("LATENCY", "0 µs", tele_card)
+
+        for badge in (
+            self.badge_raw,
+            self.badge_out,
+            self.badge_mag,
+            self.badge_hz,
+            self.badge_lat,
+        ):
+            tele_layout.addWidget(badge)
+
+        col.addWidget(tele_card, 0)
+        return col
+
+    def _build_right_column(self) -> QVBoxLayout:
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(12)
+
+        # Segmented pill tab bar.
+        self.tab_bar = SegmentedControl(
+            [
+                ("deadzone", "Deadzone && Shape"),
+                ("curve", "Response Curve"),
+                ("smoothing", "Smoothing && Axes"),
+                ("macros", "Macros"),
+                ("profiles", "Profiles"),
+            ],
+            self,
+            button_object_name="TabPill",
+        )
+        self.tab_bar.changed.connect(self._on_tab_changed)
+        col.addWidget(self.tab_bar)
+
+        # Right stick enable toggle banner (visible only while editing Right Stick on tabs 0-2).
+        self.right_stick_banner = QFrame(self)
+        self.right_stick_banner.setObjectName("RightStickBanner")
+        rb_layout = QHBoxLayout(self.right_stick_banner)
+        rb_layout.setContentsMargins(14, 9, 14, 9)
+        rb_layout.setSpacing(10)
+
+        rb_text = QVBoxLayout()
+        rb_text.setSpacing(1)
+        rb_title = QLabel("Right Stick Processing", self.right_stick_banner)
+        rb_title.setObjectName("ControlLabel")
+        rb_sub = QLabel(
+            "When disabled, Right Stick passes straight through unmodified.",
+            self.right_stick_banner,
+        )
+        rb_sub.setObjectName("MutedText")
+        rb_text.addWidget(rb_title)
+        rb_text.addWidget(rb_sub)
+        rb_layout.addLayout(rb_text, 1)
+
+        self.right_enable_toggle = ToggleSwitch(self.right_stick_banner)
+        self.right_enable_toggle.toggled.connect(self._on_right_stick_enabled_toggled)
+        rb_layout.addWidget(self.right_enable_toggle)
+        self.right_stick_banner.setVisible(False)
+        col.addWidget(self.right_stick_banner)
+
+        # Stacked content pages.
+        self.tab_stack = QStackedWidget(self)
+        self.tab_stack.addWidget(self._wrap_scroll(self._build_deadzone_tab()))
+        self.tab_stack.addWidget(self._wrap_scroll(self._build_curve_tab()))
+        self.tab_stack.addWidget(self._wrap_scroll(self._build_smoothing_tab()))
+        if self._macro_config is not None and self._macro_engine is not None:
+            from macro_tab import MacroTabWidget
+
+            self.macro_tab = MacroTabWidget(self._macro_config, self._macro_engine, self)
+            self.tab_stack.addWidget(self.macro_tab)
+        else:
+            empty_macros = QWidget(self)
+            self.tab_stack.addWidget(empty_macros)
+        self.tab_stack.addWidget(self._wrap_scroll(self._build_profiles_tab()))
+        col.addWidget(self.tab_stack, 1)
+
+        return col
+
+    def _wrap_scroll(self, content: QWidget) -> QScrollArea:
+        area = QScrollArea(self)
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.Shape.NoFrame)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        content.setObjectName("ScrollContent")
+        area.setWidget(content)
+        return area
+
+    def _build_deadzone_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 2, 0)
+        layout.setSpacing(12)
+
+        # Inner deadzone card.
+        inner_card = QFrame(page)
+        inner_card.setObjectName("Card")
+        il = QVBoxLayout(inner_card)
+        il.setContentsMargins(16, 14, 16, 14)
+        il.setSpacing(10)
+
+        il.addWidget(_make_section_label("INNER DEADZONE SHAPING", inner_card))
+        self.inner_shape_seg = SegmentedControl(
+            [("circle", "Circle"), ("cross", "Cross (Axial)"), ("hybrid", "Hybrid")],
+            inner_card,
+        )
+        self.inner_shape_seg.changed.connect(self._on_control_changed)
+        il.addWidget(self.inner_shape_seg)
+
+        self.inner_dz_slider = ValueSliderRow(
+            "Inner Deadzone Radius",
+            0.00,
+            0.30,
+            step=0.01,
+            decimals=2,
+            subtitle="Smoothly rescaled from 0.0 at edge",
+            parent=inner_card,
+        )
+        self.inner_dz_slider.valueChanged.connect(self._on_control_changed)
+        il.addWidget(self.inner_dz_slider)
+
+        self.inner_blend_slider = ValueSliderRow(
+            "Radial ↔ Axial Blend",
+            0.00,
+            1.00,
+            step=0.01,
+            decimals=2,
+            subtitle="0.00 Circle  ·  1.00 Cross",
+            parent=inner_card,
+        )
+        self.inner_blend_slider.valueChanged.connect(self._on_control_changed)
+        il.addWidget(self.inner_blend_slider)
+
+        self._inner_card = inner_card
+        layout.addWidget(inner_card)
+
+        # Outer boundary shaping card.
+        outer_card = QFrame(page)
+        outer_card.setObjectName("Card")
+        ol = QVBoxLayout(outer_card)
+        ol.setContentsMargins(16, 14, 16, 14)
+        ol.setSpacing(10)
+
+        ol.addWidget(_make_section_label("OUTER BOUNDARY SHAPING (CIRCLE → SQUARE)", outer_card))
+        self.outer_shape_seg = SegmentedControl(
+            [("circle", "Circle"), ("square", "Square"), ("hybrid", "Hybrid")],
+            outer_card,
+        )
+        self.outer_shape_seg.changed.connect(self._on_control_changed)
+        ol.addWidget(self.outer_shape_seg)
+
+        self.sq_blend_slider = ValueSliderRow(
+            "Square Blend",
+            0.00,
+            1.00,
+            step=0.01,
+            decimals=2,
+            subtitle="1.00 reaches (±1.0, ±1.0) at 45°",
+            parent=outer_card,
+        )
+        self.sq_blend_slider.valueChanged.connect(self._on_control_changed)
+        ol.addWidget(self.sq_blend_slider)
+
+        self.sq_width_slider = ValueSliderRow(
+            "Square Edge Width",
+            0.05,
+            1.00,
+            step=0.01,
+            decimals=2,
+            subtitle="Width of diagonal boost rim zone",
+            parent=outer_card,
+        )
+        self.sq_width_slider.valueChanged.connect(self._on_control_changed)
+        ol.addWidget(self.sq_width_slider)
+
+        self._outer_card = outer_card
+        layout.addWidget(outer_card)
+
+        # Virtual output & exclusive grab card.
+        grab_card = QFrame(page)
+        grab_card.setObjectName("Card")
+        gl = QVBoxLayout(grab_card)
+        gl.setContentsMargins(16, 13, 16, 13)
+        gl.setSpacing(8)
+
+        gl_head = QHBoxLayout()
+        gl_head.addWidget(_make_section_label("VIRTUAL CONTROLLER & EVIOCGRAB", grab_card))
+        gl_head.addStretch(1)
+        self.uinput_pill = QLabel("UINPUT: STANDBY", grab_card)
+        self.uinput_pill.setObjectName("StatusPill")
+        gl_head.addWidget(self.uinput_pill)
+        gl.addLayout(gl_head)
+
+        gl_row = QHBoxLayout()
+        gl_text = QVBoxLayout()
+        gl_text.setSpacing(1)
+        gt = QLabel("Exclusive Grab (Hide Physical Gamepad)", grab_card)
+        gt.setObjectName("ControlLabel")
+        gs = QLabel(
+            "Prevents double-input in Steam/Proton/Rocket League by exposing only the virtual Xbox One pad.",
+            grab_card,
+        )
+        gs.setObjectName("MutedText")
+        gs.setWordWrap(True)
+        gl_text.addWidget(gt)
+        gl_text.addWidget(gs)
+        gl_row.addLayout(gl_text, 1)
+
+        self.grab_toggle = ToggleSwitch(grab_card)
+        self.grab_toggle.setChecked(self._exclusive_grab)
+        self.grab_toggle.toggled.connect(self._on_grab_toggled)
+        gl_row.addWidget(self.grab_toggle)
+        gl.addLayout(gl_row)
+
+        gl.addWidget(_make_divider(grab_card))
+
+        proton_row = QHBoxLayout()
+        proton_row.setSpacing(8)
+        p_lbl = QLabel("Proton / Heroic Single-Player Fix", grab_card)
+        p_lbl.setObjectName("ControlLabel")
+        proton_row.addWidget(p_lbl)
+
+        self.vid_pid_pill = QLabel("NO DEVICE", grab_card)
+        self.vid_pid_pill.setObjectName("StatusPill")
+        _set_pill_state(self.vid_pid_pill, "NO DEVICE", "")
+        proton_row.addWidget(self.vid_pid_pill)
+
+        proton_row.addStretch(1)
+
+        self.copy_proton_btn = QPushButton("Copy Proton Launch Env", grab_card)
+        self.copy_proton_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.copy_proton_btn.setEnabled(False)
+        self.copy_proton_btn.setToolTip(
+            "Copies SDL_GAMECONTROLLER_IGNORE_DEVICES=0xVID/0xPID SDL_JOYSTICK_HIDAPI=0"
+        )
+        self.copy_proton_btn.clicked.connect(self._on_copy_proton_env)
+        proton_row.addWidget(self.copy_proton_btn)
+        gl.addLayout(proton_row)
+
+        self.proton_copy_feedback = QLabel("", grab_card)
+        self.proton_copy_feedback.setObjectName("MutedText")
+        self.proton_copy_feedback.setStyleSheet("color: #00E5FF; font-weight: 600;")
+        self.proton_copy_feedback.setVisible(False)
+        gl.addWidget(self.proton_copy_feedback)
+
+        layout.addWidget(grab_card)
+        layout.addStretch(1)
+        return page
+
+    def _build_curve_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 2, 0)
+        layout.setSpacing(12)
+
+        card = QFrame(page)
+        card.setObjectName("Card")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(16, 14, 16, 14)
+        cl.setSpacing(10)
+
+        head = QHBoxLayout()
+        head.addWidget(_make_section_label("RESPONSE CURVE EDITOR", card))
+        head.addStretch(1)
+        self.curve_mode_seg = SegmentedControl(
+            [("power", "Power"), ("custom", "Custom Bezier")],
+            card,
+        )
+        self.curve_mode_seg.setFixedWidth(210)
+        self.curve_mode_seg.changed.connect(self._on_control_changed)
+        head.addWidget(self.curve_mode_seg)
+        cl.addLayout(head)
+
+        self.curve_widget = ResponseCurveWidget(card)
+        self.curve_widget.points_changed.connect(self._on_curve_points_dragged)
+        cl.addWidget(self.curve_widget, 1)
+
+        self.curve_exp_slider = ValueSliderRow(
+            "Exponent / Power",
+            0.25,
+            3.00,
+            step=0.01,
+            decimals=2,
+            subtitle="< 1.0 Snappy  ·  1.0 Linear  ·  > 1.0 Precise",
+            parent=card,
+        )
+        self.curve_exp_slider.valueChanged.connect(self._on_curve_exponent_changed)
+        cl.addWidget(self.curve_exp_slider)
+
+        cl.addWidget(_make_divider(card))
+
+        preset_lbl = _make_section_label("QUICK CURVE PRESETS", card)
+        cl.addWidget(preset_lbl)
+
+        presets_row = QHBoxLayout()
+        presets_row.setSpacing(8)
+        for label, cb in (
+            ("Linear 1.00", lambda: self._apply_power_preset(1.00)),
+            ("Precision 1.25", lambda: self._apply_power_preset(1.25)),
+            ("Dynamic S", self._apply_dynamic_s_curve),
+            ("Snappy 0.80", lambda: self._apply_power_preset(0.80)),
+            ("Reset Linear", self._reset_curve_linear),
+        ):
+            btn = QPushButton(label, card)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(cb)
+            presets_row.addWidget(btn)
+        cl.addLayout(presets_row)
+
+        tip = QLabel(
+            "Drag any control node directly on the graph to sculpt a smooth monotone cubic Hermite response curve.",
+            card,
+        )
+        tip.setObjectName("MutedText")
+        tip.setWordWrap(True)
+        cl.addWidget(tip)
+
+        self._curve_card = card
+        layout.addWidget(card, 1)
+        return page
+
+    def _build_smoothing_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 2, 0)
+        layout.setSpacing(12)
+
+        # Independent X / Y outer scaling card.
+        axis_card = QFrame(page)
+        axis_card.setObjectName("Card")
+        al = QVBoxLayout(axis_card)
+        al.setContentsMargins(16, 14, 16, 14)
+        al.setSpacing(10)
+
+        a_head = QHBoxLayout()
+        a_head.addWidget(_make_section_label("INDEPENDENT X / Y OUTER SCALING", axis_card))
+        a_head.addStretch(1)
+        reset_xy = QPushButton("Reset 1.00×", axis_card)
+        reset_xy.setCursor(Qt.CursorShape.PointingHandCursor)
+        reset_xy.clicked.connect(self._reset_axis_scales)
+        a_head.addWidget(reset_xy)
+        al.addLayout(a_head)
+
+        self.x_scale_slider = ValueSliderRow(
+            "X-Axis Outer Scale",
+            0.50,
+            1.50,
+            step=0.01,
+            decimals=2,
+            suffix="×",
+            subtitle="Ground steer & horizontal control",
+            parent=axis_card,
+        )
+        self.x_scale_slider.valueChanged.connect(self._on_control_changed)
+        al.addWidget(self.x_scale_slider)
+
+        self.y_scale_slider = ValueSliderRow(
+            "Y-Axis Outer Scale",
+            0.50,
+            1.50,
+            step=0.01,
+            decimals=2,
+            suffix="×",
+            subtitle="Aerial pitch & vertical speed",
+            parent=axis_card,
+        )
+        self.y_scale_slider.valueChanged.connect(self._on_control_changed)
+        al.addWidget(self.y_scale_slider)
+
+        self._axis_card = axis_card
+        layout.addWidget(axis_card)
+
+        # Diagonal stability card.
+        diag_card = QFrame(page)
+        diag_card.setObjectName("Card")
+        dl = QVBoxLayout(diag_card)
+        dl.setContentsMargins(16, 14, 16, 14)
+        dl.setSpacing(10)
+
+        dl.addWidget(_make_section_label("DIAGONAL STABILITY", diag_card))
+        self.diag_stab_slider = ValueSliderRow(
+            "45° Diagonal Lock Assist",
+            0.00,
+            1.00,
+            step=0.01,
+            decimals=2,
+            subtitle="Subtle rim-weighted pull toward 45° for clean flips/aerials",
+            parent=diag_card,
+        )
+        self.diag_stab_slider.valueChanged.connect(self._on_control_changed)
+        dl.addWidget(self.diag_stab_slider)
+
+        self._diag_card = diag_card
+        layout.addWidget(diag_card)
+
+        # Cardinal axis snap card (Stall & Flip Cancel).
+        snap_card = QFrame(page)
+        snap_card.setObjectName("Card")
+        snl = QVBoxLayout(snap_card)
+        snl.setContentsMargins(16, 14, 16, 14)
+        snl.setSpacing(10)
+
+        sn_head = QHBoxLayout()
+        sn_head.addWidget(_make_section_label("CARDINAL AXIS SNAP (STALL & FLIP CANCEL)", snap_card))
+        sn_head.addStretch(1)
+        self.cardinal_snap_pill = QLabel("OFF", snap_card)
+        self.cardinal_snap_pill.setObjectName("StatusPill")
+        _set_pill_state(self.cardinal_snap_pill, "OFF", "")
+        sn_head.addWidget(self.cardinal_snap_pill)
+        snl.addLayout(sn_head)
+
+        sn_toggle_row = QHBoxLayout()
+        sn_text = QVBoxLayout()
+        sn_text.setSpacing(1)
+        sn_title = QLabel("Enable Cardinal Axis Snap", snap_card)
+        sn_title.setObjectName("ControlLabel")
+        sn_sub = QLabel(
+            "Snaps near-cardinal rim inputs cleanly to 0.00; keeps center dribbling raw",
+            snap_card,
+        )
+        sn_sub.setObjectName("MutedText")
+        sn_sub.setWordWrap(True)
+        sn_text.addWidget(sn_title)
+        sn_text.addWidget(sn_sub)
+        sn_toggle_row.addLayout(sn_text, 1)
+
+        self.cardinal_snap_toggle = ToggleSwitch(snap_card)
+        self.cardinal_snap_toggle.setChecked(False)
+        self.cardinal_snap_toggle.toggled.connect(self._on_control_changed)
+        sn_toggle_row.addWidget(self.cardinal_snap_toggle)
+        snl.addLayout(sn_toggle_row)
+
+        self.cardinal_thresh_slider = ValueSliderRow(
+            "Activation Threshold",
+            0.50,
+            0.95,
+            step=0.01,
+            decimals=2,
+            subtitle="Smooth 0.05 ramp-in above threshold; center untouched",
+            parent=snap_card,
+        )
+        self.cardinal_thresh_slider.valueChanged.connect(self._on_control_changed)
+        snl.addWidget(self.cardinal_thresh_slider)
+
+        self.cardinal_h_slider = ValueSliderRow(
+            "Horizontal Snap Angle (Stall Assist)",
+            0.0,
+            15.0,
+            step=0.5,
+            decimals=1,
+            suffix="°",
+            subtitle="Snaps Y → 0.00 within ±angle of Left/Right",
+            parent=snap_card,
+        )
+        self.cardinal_h_slider.valueChanged.connect(self._on_control_changed)
+        snl.addWidget(self.cardinal_h_slider)
+
+        self.cardinal_v_slider = ValueSliderRow(
+            "Vertical Snap Angle (Flip Cancel Assist)",
+            0.0,
+            15.0,
+            step=0.5,
+            decimals=1,
+            suffix="°",
+            subtitle="Snaps X → 0.00 within ±angle of Up/Down",
+            parent=snap_card,
+        )
+        self.cardinal_v_slider.valueChanged.connect(self._on_control_changed)
+        snl.addWidget(self.cardinal_v_slider)
+
+        self._cardinal_card = snap_card
+        layout.addWidget(snap_card)
+
+        # Stall Bind Y-Axis Suppressor (Auto-Level) card.
+        stall_card = QFrame(page)
+        stall_card.setObjectName("Card")
+        stl = QVBoxLayout(stall_card)
+        stl.setContentsMargins(16, 14, 16, 14)
+        stl.setSpacing(10)
+
+        st_head = QHBoxLayout()
+        st_head.addWidget(_make_section_label("STALL BIND Y-AXIS SUPPRESSOR (AUTO-LEVEL)", stall_card))
+        st_head.addStretch(1)
+        self.stall_status_pill = QLabel("OFF", stall_card)
+        self.stall_status_pill.setObjectName("StatusPill")
+        _set_pill_state(self.stall_status_pill, "OFF", "")
+        st_head.addWidget(self.stall_status_pill)
+        stl.addLayout(st_head)
+
+        st_toggle_row = QHBoxLayout()
+        st_text = QVBoxLayout()
+        st_text.setSpacing(1)
+        st_title = QLabel("Enable Stall Y-Suppressor", stall_card)
+        st_title.setObjectName("ControlLabel")
+        st_sub = QLabel(
+            "Suppresses Left Stick Y (or X & Y) the instant your stall macro button is pressed.",
+            stall_card,
+        )
+        st_sub.setObjectName("MutedText")
+        st_sub.setWordWrap(True)
+        st_text.addWidget(st_title)
+        st_text.addWidget(st_sub)
+        st_toggle_row.addLayout(st_text, 1)
+
+        self.stall_enable_toggle = ToggleSwitch(stall_card)
+        self.stall_enable_toggle.setChecked(False)
+        self.stall_enable_toggle.toggled.connect(self._on_stall_control_changed)
+        st_toggle_row.addWidget(self.stall_enable_toggle)
+        stl.addLayout(st_toggle_row)
+
+        bind_row = QHBoxLayout()
+        bind_row.setSpacing(8)
+        bind_lbl = QLabel("Bind Button", stall_card)
+        bind_lbl.setObjectName("ControlLabel")
+        bind_row.addWidget(bind_lbl)
+
+        self.stall_bind_btn = QPushButton("Click to Bind Gamepad Button...", stall_card)
+        self.stall_bind_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stall_bind_btn.clicked.connect(self._on_stall_bind_clicked)
+        bind_row.addWidget(self.stall_bind_btn, 1)
+
+        self.stall_clear_btn = QPushButton("Clear", stall_card)
+        self.stall_clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.stall_clear_btn.clicked.connect(self._on_stall_clear_clicked)
+        bind_row.addWidget(self.stall_clear_btn)
+        stl.addLayout(bind_row)
+
+        self.stall_mode_seg = SegmentedControl(
+            [("y_only", "Y-Axis Only (Heli Mode)"), ("xy", "Both X && Y (Pure KBM Stall)")],
+            stall_card,
+        )
+        self.stall_mode_seg.changed.connect(self._on_stall_control_changed)
+        stl.addWidget(self.stall_mode_seg)
+
+        self.stall_duration_slider = ValueSliderRow(
+            "Duration",
+            20,
+            150,
+            step=1,
+            decimals=0,
+            suffix=" ms",
+            subtitle="Minimum pulse window on trigger press",
+            parent=stall_card,
+        )
+        self.stall_duration_slider.set_value(50, emit=False)
+        self.stall_duration_slider.valueChanged.connect(self._on_stall_control_changed)
+        stl.addWidget(self.stall_duration_slider)
+
+        held_row = QHBoxLayout()
+        held_lbl = QLabel("Active While Held", stall_card)
+        held_lbl.setObjectName("ControlLabel")
+        held_sub = QLabel("(keeps suppressing while held, min Duration ms floor)", stall_card)
+        held_sub.setObjectName("MutedText")
+        held_row.addWidget(held_lbl)
+        held_row.addWidget(held_sub, 1)
+        self.stall_held_toggle = ToggleSwitch(stall_card)
+        self.stall_held_toggle.setChecked(False)
+        self.stall_held_toggle.toggled.connect(self._on_stall_control_changed)
+        held_row.addWidget(self.stall_held_toggle)
+        stl.addLayout(held_row)
+
+        swallow_row = QHBoxLayout()
+        sw_lbl = QLabel("Swallow Button from Virtual Pad", stall_card)
+        sw_lbl.setObjectName("ControlLabel")
+        sw_sub = QLabel("(prevents in-game action on the bound button)", stall_card)
+        sw_sub.setObjectName("MutedText")
+        swallow_row.addWidget(sw_lbl)
+        swallow_row.addWidget(sw_sub, 1)
+        self.stall_swallow_toggle = ToggleSwitch(stall_card)
+        self.stall_swallow_toggle.setChecked(False)
+        self.stall_swallow_toggle.toggled.connect(self._on_stall_control_changed)
+        swallow_row.addWidget(self.stall_swallow_toggle)
+        stl.addLayout(swallow_row)
+
+        self._stall_card = stall_card
+        layout.addWidget(stall_card)
+
+        # Selective smoothing card.
+        sm_card = QFrame(page)
+        sm_card.setObjectName("Card")
+        sl = QVBoxLayout(sm_card)
+        sl.setContentsMargins(16, 14, 16, 14)
+        sl.setSpacing(10)
+
+        s_head = QHBoxLayout()
+        s_head.addWidget(_make_section_label("SELECTIVE SIGNAL SMOOTHING", sm_card))
+        s_head.addStretch(1)
+        self.smoothing_pill = QLabel("ZERO-LAG RAW", sm_card)
+        self.smoothing_pill.setObjectName("StatusPill")
+        _set_pill_state(self.smoothing_pill, "ZERO-LAG RAW", "raw")
+        s_head.addWidget(self.smoothing_pill)
+        sl.addLayout(s_head)
+
+        self.center_smooth_slider = ValueSliderRow(
+            "Center Smoothing",
+            0.00,
+            1.00,
+            step=0.01,
+            decimals=2,
+            subtitle="Default 0.00 bypasses filter completely",
+            parent=sm_card,
+        )
+        self.center_smooth_slider.valueChanged.connect(self._on_control_changed)
+        sl.addWidget(self.center_smooth_slider)
+
+        self.outer_smooth_slider = ValueSliderRow(
+            "Outer Edge Smoothing",
+            0.00,
+            1.00,
+            step=0.01,
+            decimals=2,
+            subtitle="Dampens jitter near the outer gate",
+            parent=sm_card,
+        )
+        self.outer_smooth_slider.valueChanged.connect(self._on_control_changed)
+        sl.addWidget(self.outer_smooth_slider)
+
+        self._smoothing_card = sm_card
+        layout.addWidget(sm_card)
+        layout.addStretch(1)
+        return page
+
+    def _build_profiles_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(0, 0, 2, 0)
+        layout.setSpacing(12)
+
+        card = QFrame(page)
+        card.setObjectName("Card")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(16, 14, 16, 14)
+        cl.setSpacing(10)
+
+        cl.addWidget(_make_section_label("SAVED TUNING PROFILES", card))
+
+        self.profile_list = QListWidget(card)
+        self.profile_list.setObjectName("ProfileList")
+        self.profile_list.setMinimumHeight(210)
+        self.profile_list.currentItemChanged.connect(self._on_profile_list_selection)
+        self.profile_list.itemDoubleClicked.connect(lambda _item: self._load_selected_profile())
+        cl.addWidget(self.profile_list, 1)
+
+        self.profile_desc_lbl = QLabel("", card)
+        self.profile_desc_lbl.setObjectName("MutedText")
+        self.profile_desc_lbl.setWordWrap(True)
+        cl.addWidget(self.profile_desc_lbl)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(8)
+        self.btn_prof_load = QPushButton("Load", card)
+        self.btn_prof_load.setObjectName("PrimaryBtn")
+        self.btn_prof_load.clicked.connect(self._load_selected_profile)
+        self.btn_prof_save = QPushButton("Save", card)
+        self.btn_prof_save.clicked.connect(self._save_current_profile)
+        self.btn_prof_save_as = QPushButton("Save As...", card)
+        self.btn_prof_save_as.clicked.connect(self._save_profile_as)
+        for btn in (self.btn_prof_load, self.btn_prof_save, self.btn_prof_save_as):
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            row1.addWidget(btn)
+        cl.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(8)
+        self.btn_prof_rename = QPushButton("Rename", card)
+        self.btn_prof_rename.clicked.connect(self._rename_selected_profile)
+        self.btn_prof_default = QPushButton("Set Default", card)
+        self.btn_prof_default.clicked.connect(self._set_selected_default)
+        self.btn_prof_delete = QPushButton("Delete", card)
+        self.btn_prof_delete.setObjectName("DangerBtn")
+        self.btn_prof_delete.clicked.connect(self._delete_selected_profile)
+        for btn in (self.btn_prof_rename, self.btn_prof_default, self.btn_prof_delete):
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            row2.addWidget(btn)
+        cl.addLayout(row2)
+
+        layout.addWidget(card, 1)
+
+        # Preferences card.
+        pref_card = QFrame(page)
+        pref_card.setObjectName("Card")
+        pl = QVBoxLayout(pref_card)
+        pl.setContentsMargins(16, 13, 16, 13)
+        pl.setSpacing(8)
+        pl.addWidget(_make_section_label("APPLICATION SETTINGS", pref_card))
+
+        tray_row = QHBoxLayout()
+        t_lbl = QLabel("Minimize to System Tray on Close", pref_card)
+        t_lbl.setObjectName("ControlLabel")
+        tray_row.addWidget(t_lbl, 1)
+        self.tray_close_toggle = ToggleSwitch(pref_card)
+        self.tray_close_toggle.setChecked(self._minimize_to_tray)
+        self.tray_close_toggle.toggled.connect(self._on_minimize_to_tray_toggled)
+        tray_row.addWidget(self.tray_close_toggle)
+        pl.addLayout(tray_row)
+
+        path_lbl = QLabel(f"Profiles directory: {self._profiles.profiles_dir}", pref_card)
+        path_lbl.setObjectName("MutedText")
+        path_lbl.setWordWrap(True)
+        pl.addWidget(path_lbl)
+
+        layout.addWidget(pref_card)
+        return page
+
+    # ------------------------------------------------------------------
+    # System Tray
+    # ------------------------------------------------------------------
+
+    def _setup_tray(self) -> None:
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+
+        tray = QSystemTrayIcon(self._app_icon, self)
+        tray.setToolTip("HybriStick Linux")
+
+        menu = QMenu(self)
+        show_action = QAction("Show / Hide Window", menu)
+        show_action.triggered.connect(self._toggle_window_visibility)
+        menu.addAction(show_action)
+
+        active_action = QAction("Active / Grab Controller", menu)
+        active_action.setCheckable(True)
+        active_action.setChecked(self._active)
+        active_action.triggered.connect(self._on_tray_active_toggled)
+        menu.addAction(active_action)
+
+        menu.addSeparator()
+        prof_menu = QMenu("Switch Profile", menu)
+        menu.addMenu(prof_menu)
+        menu.addSeparator()
+
+        quit_action = QAction("Quit (Ungrab && Exit)", menu)
+        quit_action.triggered.connect(self.quit_application)
+        menu.addAction(quit_action)
+
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+
+        self._tray = tray
+        self._tray_active_action = active_action
+        self._tray_profile_menu = prof_menu
+        self._rebuild_tray_profiles()
+
+    def _rebuild_tray_profiles(self) -> None:
+        if self._tray_profile_menu is None:
+            return
+        self._tray_profile_menu.clear()
+        for prof in self._profiles.list_profiles():
+            act = QAction(prof.name, self._tray_profile_menu)
+            act.setCheckable(True)
+            act.setChecked(prof.name == self._current_profile_name)
+            act.triggered.connect(lambda _checked=False, n=prof.name: self.load_profile_by_name(n))
+            self._tray_profile_menu.addAction(act)
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self._toggle_window_visibility()
+
+    def _toggle_window_visibility(self) -> None:
+        if self.isVisible() and not self.isMinimized():
+            self.hide()
+        else:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
+    def _hide_to_tray_or_minimize(self) -> None:
+        if self._tray is not None and self._tray.isVisible():
+            self.hide()
+        else:
+            self.showMinimized()
+
+    def _on_tray_active_toggled(self, checked: bool) -> None:
+        self.master_btn.setChecked(checked)
+        self._on_master_toggled(checked)
+
+    # ------------------------------------------------------------------
+    # State & Config Synchronization
+    # ------------------------------------------------------------------
+
+    def _active_stick_config(self) -> StickConfig:
+        return self._left_cfg if self._editing_stick == "left" else self._right_cfg
+
+    def _set_active_stick_config(self, cfg: StickConfig) -> None:
+        if self._editing_stick == "left":
+            self._left_cfg = cfg
+        else:
+            self._right_cfg = cfg
+
+    def _sync_controls_from_active_stick(self) -> None:
+        cfg = self._active_stick_config()
+        self._syncing_controls = True
+        try:
+            self.inner_shape_seg.set_current_key(cfg.inner_shape, emit=False)
+            self.inner_dz_slider.set_value(cfg.inner_deadzone, emit=False)
+            self.inner_blend_slider.set_value(cfg.inner_hybrid_blend, emit=False)
+
+            self.outer_shape_seg.set_current_key(cfg.outer_shape, emit=False)
+            self.sq_blend_slider.set_value(cfg.square_blend, emit=False)
+            self.sq_width_slider.set_value(cfg.square_edge_width, emit=False)
+
+            self.curve_mode_seg.set_current_key(cfg.curve_mode, emit=False)
+            self.curve_exp_slider.set_value(cfg.curve_exponent, emit=False)
+
+            self.x_scale_slider.set_value(cfg.x_outer_scale, emit=False)
+            self.y_scale_slider.set_value(cfg.y_outer_scale, emit=False)
+            self.diag_stab_slider.set_value(cfg.diagonal_stability, emit=False)
+            self.cardinal_snap_toggle.blockSignals(True)
+            self.cardinal_snap_toggle.setChecked(cfg.cardinal_snap_enabled)
+            self.cardinal_snap_toggle.blockSignals(False)
+            self.cardinal_thresh_slider.set_value(cfg.cardinal_snap_threshold, emit=False)
+            self.cardinal_h_slider.set_value(cfg.cardinal_snap_h_deg, emit=False)
+            self.cardinal_v_slider.set_value(cfg.cardinal_snap_v_deg, emit=False)
+            self.center_smooth_slider.set_value(cfg.center_smoothing, emit=False)
+            self.outer_smooth_slider.set_value(cfg.outer_smoothing, emit=False)
+
+            self.right_enable_toggle.blockSignals(True)
+            self.right_enable_toggle.setChecked(self._right_enabled)
+            self.right_enable_toggle.blockSignals(False)
+        finally:
+            self._syncing_controls = False
+
+        self._sync_stall_controls()
+        self._update_control_enablement()
+        self.visualizer.set_config(cfg)
+        self.curve_widget.set_config(cfg)
+
+    def _sync_stall_controls(self) -> None:
+        st = self._stall_cfg
+        self._syncing_controls = True
+        try:
+            self.stall_enable_toggle.blockSignals(True)
+            self.stall_enable_toggle.setChecked(st.enabled)
+            self.stall_enable_toggle.blockSignals(False)
+            self.stall_mode_seg.set_current_key(st.mode, emit=False)
+            self.stall_duration_slider.set_value(st.duration_ms, emit=False)
+            self.stall_held_toggle.blockSignals(True)
+            self.stall_held_toggle.setChecked(st.active_while_held)
+            self.stall_held_toggle.blockSignals(False)
+            self.stall_swallow_toggle.blockSignals(True)
+            self.stall_swallow_toggle.setChecked(st.swallow_button)
+            self.stall_swallow_toggle.blockSignals(False)
+        finally:
+            self._syncing_controls = False
+        self._update_stall_bind_label()
+
+    def _update_stall_bind_label(self) -> None:
+        if self._binding_stall_btn:
+            self.stall_bind_btn.setText("Listening... Press any gamepad button")
+            return
+        if self._stall_cfg.button_code >= 0 and self._stall_cfg.button_name:
+            self.stall_bind_btn.setText(self._stall_cfg.button_name)
+        elif self._stall_cfg.button_code >= 0:
+            self.stall_bind_btn.setText(f"KEY_{self._stall_cfg.button_code}")
+        else:
+            self.stall_bind_btn.setText("Click to Bind Gamepad Button...")
+
+    def _on_stall_bind_clicked(self) -> None:
+        if self._binding_stall_btn:
+            self._binding_stall_btn = False
+            self._worker.cancel_button_capture()
+        else:
+            self._binding_stall_btn = True
+            self._worker.start_button_capture()
+        self._update_stall_bind_label()
+
+    def _on_stall_clear_clicked(self) -> None:
+        self._binding_stall_btn = False
+        self._worker.cancel_button_capture()
+        self._stall_cfg = replace(self._stall_cfg, button_code=-1, button_name="")
+        self._update_stall_bind_label()
+        self._update_control_enablement()
+        self._apply_pipeline_to_worker()
+
+    def _on_stall_control_changed(self, _value=None) -> None:
+        if self._syncing_controls:
+            return
+        self._stall_cfg = StallSuppressorConfig(
+            enabled=self.stall_enable_toggle.isChecked(),
+            button_code=self._stall_cfg.button_code,
+            button_name=self._stall_cfg.button_name,
+            mode=self.stall_mode_seg.current_key(),
+            duration_ms=self.stall_duration_slider.value(),
+            active_while_held=self.stall_held_toggle.isChecked(),
+            swallow_button=self.stall_swallow_toggle.isChecked(),
+        )
+        self._update_control_enablement()
+        self._apply_pipeline_to_worker()
+
+    def _update_control_enablement(self) -> None:
+        cfg = self._active_stick_config()
+        stick_editable = self._editing_stick == "left" or self._right_enabled
+
+        for card in (
+            self._inner_card,
+            self._outer_card,
+            self._curve_card,
+            self._axis_card,
+            self._diag_card,
+            self._cardinal_card,
+            self._smoothing_card,
+        ):
+            card.setEnabled(stick_editable)
+
+        # Conditional enablement inside active stick cards.
+        self.inner_blend_slider.setEnabled(stick_editable and cfg.inner_shape == "hybrid")
+        hybrid_outer = stick_editable and cfg.outer_shape == "hybrid"
+        self.sq_blend_slider.setEnabled(hybrid_outer)
+        self.sq_width_slider.setEnabled(hybrid_outer)
+        self.curve_exp_slider.setEnabled(stick_editable and cfg.curve_mode == "power")
+
+        snap_active = stick_editable and cfg.cardinal_snap_enabled
+        self.cardinal_thresh_slider.setEnabled(snap_active)
+        self.cardinal_h_slider.setEnabled(snap_active)
+        self.cardinal_v_slider.setEnabled(snap_active)
+        if cfg.cardinal_snap_enabled:
+            _set_pill_state(self.cardinal_snap_pill, "ACTIVE", "ok")
+        else:
+            _set_pill_state(self.cardinal_snap_pill, "OFF", "")
+
+        st_on = self._stall_cfg.enabled
+        self.stall_bind_btn.setEnabled(st_on)
+        self.stall_clear_btn.setEnabled(st_on and self._stall_cfg.button_code >= 0)
+        self.stall_mode_seg.setEnabled(st_on)
+        self.stall_duration_slider.setEnabled(st_on)
+        self.stall_held_toggle.setEnabled(st_on)
+        self.stall_swallow_toggle.setEnabled(st_on)
+        if st_on and self._stall_cfg.button_code >= 0:
+            _set_pill_state(self.stall_status_pill, "ACTIVE", "ok")
+        elif st_on:
+            _set_pill_state(self.stall_status_pill, "UNBOUND", "warn")
+        else:
+            _set_pill_state(self.stall_status_pill, "OFF", "")
+
+        if cfg.center_smoothing <= 1e-6 and cfg.outer_smoothing <= 1e-6:
+            _set_pill_state(self.smoothing_pill, "ZERO-LAG RAW", "raw")
+        else:
+            _set_pill_state(self.smoothing_pill, "FILTER ACTIVE", "warn")
+
+        tab_key = self.tab_bar.current_key()
+        self.right_stick_banner.setVisible(
+            self._editing_stick == "right" and tab_key != "profiles"
+        )
+
+    def _apply_pipeline_to_worker(self) -> None:
+        pipeline = PipelineConfig.build(
+            left=self._left_cfg,
+            right=self._right_cfg,
+            right_stick_enabled=self._right_enabled,
+            stall_suppressor=self._stall_cfg,
+        )
+        self._worker.set_config(pipeline)
+
+    def _on_control_changed(self, _value=None) -> None:
+        if self._syncing_controls:
+            return
+        prev = self._active_stick_config()
+        updated = StickConfig(
+            inner_shape=self.inner_shape_seg.current_key(),
+            inner_deadzone=self.inner_dz_slider.value(),
+            inner_hybrid_blend=self.inner_blend_slider.value(),
+            outer_shape=self.outer_shape_seg.current_key(),
+            square_blend=self.sq_blend_slider.value(),
+            square_edge_width=self.sq_width_slider.value(),
+            x_outer_scale=self.x_scale_slider.value(),
+            y_outer_scale=self.y_scale_slider.value(),
+            diagonal_stability=self.diag_stab_slider.value(),
+            cardinal_snap_enabled=self.cardinal_snap_toggle.isChecked(),
+            cardinal_snap_threshold=self.cardinal_thresh_slider.value(),
+            cardinal_snap_h_deg=self.cardinal_h_slider.value(),
+            cardinal_snap_v_deg=self.cardinal_v_slider.value(),
+            center_smoothing=self.center_smooth_slider.value(),
+            outer_smoothing=self.outer_smooth_slider.value(),
+            curve_mode=self.curve_mode_seg.current_key(),
+            curve_exponent=self.curve_exp_slider.value(),
+            curve_points=prev.curve_points,
+        )
+        self._set_active_stick_config(updated)
+        self._update_control_enablement()
+        self.visualizer.set_config(updated)
+        self.curve_widget.set_config(updated)
+        self._apply_pipeline_to_worker()
+
+    def _on_curve_exponent_changed(self, val: float) -> None:
+        if self._syncing_controls:
+            return
+        self.curve_mode_seg.set_current_key("power", emit=False)
+        cfg = replace(self._active_stick_config(), curve_mode="power", curve_exponent=val)
+        self._set_active_stick_config(cfg)
+        self._update_control_enablement()
+        self.curve_widget.set_config(cfg)
+        self.visualizer.set_config(cfg)
+        self._apply_pipeline_to_worker()
+
+    def _on_curve_points_dragged(self, points: tuple) -> None:
+        cfg = replace(
+            self._active_stick_config(),
+            curve_mode="custom",
+            curve_points=tuple((float(x), float(y)) for x, y in points),
+        )
+        self._set_active_stick_config(cfg)
+        self._syncing_controls = True
+        self.curve_mode_seg.set_current_key("custom", emit=False)
+        self._syncing_controls = False
+        self._update_control_enablement()
+        self.curve_widget.set_config(cfg)
+        self._apply_pipeline_to_worker()
+
+    def _apply_power_preset(self, exp: float) -> None:
+        cfg = replace(self._active_stick_config(), curve_mode="power", curve_exponent=exp)
+        self._set_active_stick_config(cfg)
+        self._sync_controls_from_active_stick()
+        self._apply_pipeline_to_worker()
+
+    def _apply_dynamic_s_curve(self) -> None:
+        cfg = replace(
+            self._active_stick_config(),
+            curve_mode="custom",
+            curve_points=((0.25, 0.17), (0.50, 0.50), (0.75, 0.85)),
+        )
+        self._set_active_stick_config(cfg)
+        self._sync_controls_from_active_stick()
+        self._apply_pipeline_to_worker()
+
+    def _reset_curve_linear(self) -> None:
+        cfg = replace(
+            self._active_stick_config(),
+            curve_mode="power",
+            curve_exponent=1.00,
+            curve_points=DEFAULT_CURVE_POINTS,
+        )
+        self._set_active_stick_config(cfg)
+        self._sync_controls_from_active_stick()
+        self._apply_pipeline_to_worker()
+
+    def _reset_axis_scales(self) -> None:
+        cfg = replace(self._active_stick_config(), x_outer_scale=1.00, y_outer_scale=1.00)
+        self._set_active_stick_config(cfg)
+        self._sync_controls_from_active_stick()
+        self._apply_pipeline_to_worker()
+
+    def _on_stick_selected(self, key: str) -> None:
+        self._editing_stick = key
+        self._sim_proc.reset()
+        self.visualizer.clear_trail()
+        self._sync_controls_from_active_stick()
+
+    def _on_tab_changed(self, key: str) -> None:
+        order = {"deadzone": 0, "curve": 1, "smoothing": 2, "macros": 3, "profiles": 4}
+        self.tab_stack.setCurrentIndex(order.get(key, 0))
+        self.right_stick_banner.setVisible(
+            self._editing_stick == "right" and key not in ("macros", "profiles")
+        )
+
+    def _on_right_stick_enabled_toggled(self, checked: bool) -> None:
+        self._right_enabled = bool(checked)
+        self._update_control_enablement()
+        self._apply_pipeline_to_worker()
+
+    def _on_master_toggled(self, checked: bool) -> None:
+        self._active = bool(checked)
+        self._worker.set_active(self._active)
+        if self._tray_active_action is not None:
+            self._tray_active_action.blockSignals(True)
+            self._tray_active_action.setChecked(self._active)
+            self._tray_active_action.blockSignals(False)
+        self._update_master_label(self._worker.get_snapshot())
+
+    def _on_grab_toggled(self, checked: bool) -> None:
+        self._exclusive_grab = bool(checked)
+        self._worker.set_exclusive_grab(self._exclusive_grab)
+        self._profiles.save_settings({"exclusive_grab": self._exclusive_grab})
+
+    def _on_minimize_to_tray_toggled(self, checked: bool) -> None:
+        self._minimize_to_tray = bool(checked)
+        self._profiles.save_settings({"minimize_to_tray": self._minimize_to_tray})
+
+    def _on_simulated_raw(self, rx: float, ry: float, active: bool) -> None:
+        self._sim_active = active
+        self._sim_raw_x = rx
+        self._sim_raw_y = ry
+        if not active:
+            self._sim_proc.reset()
+
+    # ------------------------------------------------------------------
+    # Devices
+    # ------------------------------------------------------------------
+
+    def _refresh_controllers(self, select_saved: bool = False) -> None:
+        self._set_detected_devices(list_gamepads(), select_saved=select_saved)
+
+    def _set_detected_devices(self, devices: list[GamepadInfo], select_saved: bool = False) -> None:
+        saved_path = str(self._settings.get("last_device_path", "")) if select_saved else ""
+        prev_data = self.device_combo.currentData()
+        target_path = saved_path or (str(prev_data) if prev_data else "")
+
+        self._detected_devices = {dev.path: dev for dev in devices}
+        self.device_combo.blockSignals(True)
+        self.device_combo.clear()
+        if not devices:
+            self.device_combo.addItem("No controllers detected", "")
+        else:
+            for dev in devices:
+                self.device_combo.addItem(f"{dev.name}  ({Path(dev.path).name})", dev.path)
+
+        selected_idx = 0
+        if target_path:
+            for i in range(self.device_combo.count()):
+                if self.device_combo.itemData(i) == target_path:
+                    selected_idx = i
+                    break
+        self.device_combo.setCurrentIndex(selected_idx)
+        self.device_combo.blockSignals(False)
+
+        chosen = str(self.device_combo.currentData() or "")
+        self._worker.set_device(chosen or None)
+        self._update_proton_helper()
+
+    def _selected_gamepad_info(self) -> GamepadInfo | None:
+        path = str(self.device_combo.currentData() or "")
+        return self._detected_devices.get(path)
+
+    def _update_proton_helper(self) -> None:
+        dev = self._selected_gamepad_info()
+        if dev is None:
+            _set_pill_state(self.vid_pid_pill, "NO DEVICE", "")
+            self.copy_proton_btn.setEnabled(False)
+            self.copy_proton_btn.setToolTip("Select a physical controller to copy its ignore env.")
+        else:
+            vid_pid = f"0x{dev.vendor:04x}/0x{dev.product:04x}"
+            _set_pill_state(self.vid_pid_pill, vid_pid, "ok")
+            self.copy_proton_btn.setEnabled(True)
+            env_str = format_proton_launch_env(dev.vendor, dev.product)
+            self.copy_proton_btn.setToolTip(f"Copies: {env_str}")
+
+    def _on_copy_proton_env(self) -> None:
+        dev = self._selected_gamepad_info()
+        if dev is None:
+            return
+        env_str = format_proton_launch_env(dev.vendor, dev.product)
+        clipboard = QApplication.clipboard()
+        if clipboard is not None:
+            clipboard.setText(env_str)
+        msg = "Copied! Paste into Heroic / Steam Launch Options"
+        QToolTip.showText(
+            self.copy_proton_btn.mapToGlobal(self.copy_proton_btn.rect().topLeft()),
+            msg,
+            self.copy_proton_btn,
+        )
+        self.proton_copy_feedback.setText(msg)
+        self.proton_copy_feedback.setVisible(True)
+        self._copy_feedback_timer.start()
+
+    def _clear_proton_feedback(self) -> None:
+        self.proton_copy_feedback.setVisible(False)
+        self.proton_copy_feedback.setText("")
+
+    def _on_device_selected(self, _index: int) -> None:
+        path = str(self.device_combo.currentData() or "")
+        self._worker.set_device(path or None)
+        if path:
+            self._profiles.save_settings({"last_device_path": path})
+        self._update_proton_helper()
+
+    # ------------------------------------------------------------------
+    # Profiles
+    # ------------------------------------------------------------------
+
+    def _load_initial_profile(self) -> None:
+        default_name = self._profiles.get_default_profile_name()
+        self._refresh_profile_views(select_name=default_name)
+        if default_name:
+            self.load_profile_by_name(default_name)
+        else:
+            self._sync_controls_from_active_stick()
+
+    def _refresh_profile_views(self, select_name: str = "") -> None:
+        profiles = self._profiles.list_profiles()
+        default_name = self._profiles.get_default_profile_name()
+        target = select_name or self._current_profile_name
+
+        self.header_profile_combo.blockSignals(True)
+        self.header_profile_combo.clear()
+        combo_idx = 0
+        for idx, prof in enumerate(profiles):
+            self.header_profile_combo.addItem(prof.name, prof.name)
+            if prof.name == target:
+                combo_idx = idx
+        if profiles:
+            self.header_profile_combo.setCurrentIndex(combo_idx)
+        self.header_profile_combo.blockSignals(False)
+
+        self.profile_list.blockSignals(True)
+        self.profile_list.clear()
+        list_row = 0
+        for idx, prof in enumerate(profiles):
+            suffix = ""
+            if prof.name == default_name:
+                suffix = "   [DEFAULT]"
+            elif prof.builtin:
+                suffix = "   [BUILT-IN]"
+            item = QListWidgetItem(f"{prof.name}{suffix}")
+            item.setData(Qt.ItemDataRole.UserRole, prof.name)
+            item.setData(Qt.ItemDataRole.UserRole + 1, prof.description)
+            self.profile_list.addItem(item)
+            if prof.name == target:
+                list_row = idx
+        if profiles:
+            self.profile_list.setCurrentRow(list_row)
+            self._update_profile_description(self.profile_list.currentItem())
+        else:
+            self.profile_desc_lbl.setText("")
+        self.profile_list.blockSignals(False)
+        self._rebuild_tray_profiles()
+
+    def _update_profile_description(self, item: QListWidgetItem | None) -> None:
+        if item is None:
+            self.profile_desc_lbl.setText("")
+            return
+        desc = str(item.data(Qt.ItemDataRole.UserRole + 1) or "")
+        self.profile_desc_lbl.setText(desc or "Custom user tuning profile.")
+
+    def _on_profile_list_selection(
+        self,
+        current: QListWidgetItem | None,
+        _previous: QListWidgetItem | None,
+    ) -> None:
+        self._update_profile_description(current)
+
+    def _on_header_profile_changed(self, _index: int) -> None:
+        name = str(self.header_profile_combo.currentData() or "")
+        if name:
+            self.load_profile_by_name(name)
+
+    def load_profile_by_name(self, name: str) -> None:
+        try:
+            prof = self._profiles.load_profile(name)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            QMessageBox.warning(self, "Load Profile Failed", str(exc))
+            return
+        self._current_profile_name = prof.name
+        self._left_cfg = prof.left_stick
+        self._right_cfg = prof.right_stick
+        self._right_enabled = prof.right_stick_enabled
+        self._stall_cfg = prof.stall_suppressor
+        self._binding_stall_btn = False
+        self._worker.cancel_button_capture()
+        self._sync_controls_from_active_stick()
+        self._apply_pipeline_to_worker()
+        self._refresh_profile_views(select_name=prof.name)
+
+    def _selected_list_profile_name(self) -> str:
+        item = self.profile_list.currentItem()
+        if item is None:
+            return ""
+        return str(item.data(Qt.ItemDataRole.UserRole) or "")
+
+    def _load_selected_profile(self) -> None:
+        name = self._selected_list_profile_name()
+        if name:
+            self.load_profile_by_name(name)
+
+    def _build_profile_from_ui(self, name: str, description: str = "", builtin: bool = False) -> Profile:
+        return Profile(
+            name=name,
+            description=description,
+            left_stick=self._left_cfg,
+            right_stick=self._right_cfg,
+            right_stick_enabled=self._right_enabled,
+            builtin=builtin,
+            stall_suppressor=self._stall_cfg,
+        )
+
+    def _save_current_profile(self) -> None:
+        name = self._current_profile_name or self._selected_list_profile_name()
+        if not name:
+            self._save_profile_as()
+            return
+        desc = ""
+        builtin = False
+        try:
+            existing = self._profiles.load_profile(name)
+            desc = existing.description
+            builtin = existing.builtin
+        except FileNotFoundError:
+            pass
+        prof = self._build_profile_from_ui(name, description=desc, builtin=builtin)
+        self._profiles.save_profile(prof)
+        self._refresh_profile_views(select_name=name)
+
+    def _save_profile_as(self) -> None:
+        name, ok = QInputDialog.getText(
+            self,
+            "Save Profile As",
+            "Enter a name for the new profile:",
+            text=f"{self._current_profile_name} Custom".strip(),
+        )
+        if not ok or not name.strip():
+            return
+        desc, _ = QInputDialog.getText(
+            self,
+            "Profile Description",
+            "Optional description:",
+        )
+        clean_name = name.strip()
+        prof = self._build_profile_from_ui(clean_name, description=desc.strip(), builtin=False)
+        self._profiles.save_profile(prof)
+        self._current_profile_name = clean_name
+        self._refresh_profile_views(select_name=clean_name)
+
+    def _rename_selected_profile(self) -> None:
+        old_name = self._selected_list_profile_name()
+        if not old_name:
+            return
+        new_name, ok = QInputDialog.getText(
+            self,
+            "Rename Profile",
+            f"New name for '{old_name}':",
+            text=old_name,
+        )
+        if not ok or not new_name.strip() or new_name.strip() == old_name:
+            return
+        try:
+            renamed = self._profiles.rename_profile(old_name, new_name.strip())
+        except (FileNotFoundError, ValueError) as exc:
+            QMessageBox.warning(self, "Rename Failed", str(exc))
+            return
+        if self._current_profile_name == old_name:
+            self._current_profile_name = renamed.name
+        self._refresh_profile_views(select_name=renamed.name)
+
+    def _set_selected_default(self) -> None:
+        name = self._selected_list_profile_name()
+        if not name:
+            return
+        self._profiles.set_default_profile(name)
+        self._refresh_profile_views(select_name=name)
+
+    def _delete_selected_profile(self) -> None:
+        name = self._selected_list_profile_name()
+        if not name:
+            return
+        ans = QMessageBox.question(
+            self,
+            "Delete Profile",
+            f"Delete profile '{name}' permanently?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._profiles.delete_profile(name)
+        except FileNotFoundError as exc:
+            QMessageBox.warning(self, "Delete Failed", str(exc))
+            return
+        next_default = self._profiles.get_default_profile_name()
+        self._refresh_profile_views(select_name=next_default)
+        if self._current_profile_name == name and next_default:
+            self.load_profile_by_name(next_default)
+
+    # ------------------------------------------------------------------
+    # High-FPS Snapshot Loop
+    # ------------------------------------------------------------------
+
+    def _update_master_label(self, snap) -> None:
+        if not self._active:
+            self.master_btn.setText("PAUSED / UNGRABBED")
+        elif snap.grabbed:
+            self.master_btn.setText("ACTIVE / GRABBED")
+        elif snap.connected and not self._exclusive_grab:
+            self.master_btn.setText("ACTIVE / SHARED")
+        else:
+            self.master_btn.setText("ACTIVE / STANDBY")
+
+    def _on_ui_tick(self) -> None:
+        if self._binding_stall_btn:
+            captured = self._worker.poll_captured_button()
+            if captured is not None:
+                code, name = captured
+                self._binding_stall_btn = False
+                self._stall_cfg = replace(self._stall_cfg, button_code=code, button_name=name)
+                self._update_stall_bind_label()
+                self._update_control_enablement()
+                self._apply_pipeline_to_worker()
+
+        snap = self._worker.get_snapshot()
+
+        if snap.stall_suppressed:
+            _set_pill_state(self.stall_status_pill, "SUPPRESSING", "err")
+        elif self._stall_cfg.enabled and self._stall_cfg.button_code >= 0:
+            if self.stall_status_pill.text() != "ACTIVE":
+                _set_pill_state(self.stall_status_pill, "ACTIVE", "ok")
+        elif self._stall_cfg.enabled:
+            if self.stall_status_pill.text() != "UNBOUND":
+                _set_pill_state(self.stall_status_pill, "UNBOUND", "warn")
+        elif self.stall_status_pill.text() != "OFF":
+            _set_pill_state(self.stall_status_pill, "OFF", "")
+
+        # Connection status dot.
+        if snap.connected and snap.grabbed and self._active:
+            self.status_dot.set_color("#36E080")
+        elif snap.connected and self._active:
+            self.status_dot.set_color("#FFB647")
+        elif snap.connected:
+            self.status_dot.set_color("#00E5FF")
+        else:
+            self.status_dot.set_color("#FF2E4C")
+
+        self._update_master_label(snap)
+
+        if snap.uinput_ready:
+            _set_pill_state(self.uinput_pill, "UINPUT: READY", "ok")
+        elif snap.error_message:
+            _set_pill_state(self.uinput_pill, "UINPUT: ERROR", "err")
+        else:
+            _set_pill_state(self.uinput_pill, "UINPUT: STANDBY", "")
+
+        if snap.error_message:
+            self.status_message_lbl.setText(snap.error_message)
+            self.status_message_lbl.setStyleSheet("color: #FF6E83;")
+        elif snap.connected:
+            mode = "Grabbed exclusively" if snap.grabbed else ("Paused (ungrabbed)" if not self._active else "Shared (not grabbed)")
+            self.status_message_lbl.setText(f"{snap.device_name}  ·  {mode}")
+            self.status_message_lbl.setStyleSheet("color: #7A8299;")
+        else:
+            self.status_message_lbl.setText(
+                "No physical controller detected — drag visualizer to preview curves."
+            )
+            self.status_message_lbl.setStyleSheet("color: #7A8299;")
+
+        # Select telemetry coordinates (convert evdev Y-down to Cartesian Y-up for display).
+        if self._sim_active:
+            rx, ry = self._sim_raw_x, self._sim_raw_y
+            cfg = self._active_stick_config()
+            if self._editing_stick == "right" and not self._right_enabled:
+                ox, oy = rx, ry
+            else:
+                lut = build_curve_lut(cfg)
+                ox, oy = self._sim_proc.process(rx, ry, cfg, lut, dt=0.012)
+        elif self._editing_stick == "left":
+            rx, ry = snap.raw_lx, -snap.raw_ly
+            ox, oy = snap.out_lx, -snap.out_ly
+        else:
+            rx, ry = snap.raw_rx, -snap.raw_ry
+            ox, oy = snap.out_rx, -snap.out_ry
+
+        self.visualizer.set_state(rx, ry, ox, oy)
+
+        raw_mag = min(1.0, math.hypot(rx, ry))
+        out_mag = math.hypot(ox, oy)
+        self.curve_widget.set_operating_point(raw_mag, min(1.0, out_mag))
+
+        self.badge_raw.set_value(f"{rx:+.2f}, {ry:+.2f}", "#00E5FF")
+        self.badge_out.set_value(f"{ox:+.2f}, {oy:+.2f}", "#FF4D67")
+        self.badge_mag.set_value(f"{out_mag:.3f}", "#E8ECF5")
+        self.badge_hz.set_value(f"{snap.polling_hz:.0f} Hz", "#36E080" if snap.polling_hz > 0 else "#7A8299")
+        lat_text = f"{snap.latency_us:.0f} µs" if snap.latency_us >= 10 else f"{snap.latency_us:.1f} µs"
+        self.badge_lat.set_value(lat_text, "#00E5FF" if snap.connected else "#7A8299")
+
+    # ------------------------------------------------------------------
+    # Lifecycle & Clean Shutdown
+    # ------------------------------------------------------------------
+
+    def quit_application(self) -> None:
+        self._force_quit = True
+        self._ui_timer.stop()
+        if self._tray is not None:
+            self._tray.hide()
+        self._worker.stop()
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if (
+            not self._force_quit
+            and self._minimize_to_tray
+            and self._tray is not None
+            and self._tray.isVisible()
+        ):
+            event.ignore()
+            self.hide()
+            if not self._tray_notified:
+                self._tray_notified = True
+                self._tray.showMessage(
+                    "HybriStick Linux",
+                    "Still running in the system tray. Right-click the tray icon to switch profiles or quit.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    2500,
+                )
+            return
+
+        self._ui_timer.stop()
+        if self._tray is not None:
+            self._tray.hide()
+        self._worker.stop()
+        super().closeEvent(event)

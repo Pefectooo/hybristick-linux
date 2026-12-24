@@ -1,0 +1,169 @@
+# HybriStick Linux
+
+A native Linux desktop application combining **low-latency analog thumbstick tuning** (deadzone shaping, hybrid circle-to-square outer boundaries, custom response curves, cardinal snapping, stall suppression, and selective smoothing) with an **integrated keyboard/mouse macro engine** — all sharing a single `EVIOCGRAB` connection to your physical controller.
+
+Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible with any Linux or Proton game that supports XInput controllers.
+
+---
+
+## Key Highlights
+
+- **All-in-One Input Pipeline:** One app exclusively grabs your physical gamepad (`EVIOCGRAB`), emits a clean virtual **Xbox One S** controller (`0x045e:0x02ea`, `v0x0301`) via `/dev/uinput`, and simultaneously dispatches button and D-pad transitions to the built-in KBM macro engine over a separate virtual KBM `/dev/uinput` device.
+- **Zero UI-Induced Latency:** Kernel `/dev/input/event*` epoll polling (`selectors.DefaultSelector`), stick math (`~5 µs` avg), and `uinput` writes run in a dedicated high-priority background thread decoupled from the PyQt6 UI via lock-free atomic snapshot swaps.
+- **Crash-Safe Ungrab:** Automatically releases `EVIOCGRAB` and any held virtual keys on pause, toggle-off, controller disconnect, window quit, `SIGINT`, `SIGTERM`, and uncaught exceptions.
+- **Single-Player Proton/Heroic Fix:** Uses a distinct virtual Xbox One S identity and includes a one-click **`Copy Proton Launch Env`** button to hide the physical controller from `winebus`/SDL so you never get the "Player 1 dead / Player 2 split-screen" bug.
+- **Built-in Rocket League Macro Suite:** 24 preconfigured macros (simple, 2-stage, repeating, and stick-direction conditional) with editable millisecond delay variables, key mappings, live hotkey binding, and an activity log.
+
+---
+
+## Complete Feature & Function Reference
+
+### 1. Header Bar & System Tray
+- **Controller Selector & Status Dot:** Scans `/dev/input/event*` (automatically filtering out its own virtual devices and non-gamepad motion/touchpad nodes). Status dot shows live state (green = grabbed, amber = connected/shared, cyan = paused, red = disconnected).
+- **Profile Quick-Switcher:** Instantly swap between saved JSON profiles from the header bar or system tray menu.
+- **Master `ACTIVE / GRABBED` Toggle:** Enables/pauses virtual processing and immediately grabs or ungrabs the physical controller.
+- **System Tray (`QSystemTrayIcon`):** Minimize to tray while gaming, toggle Active/Grabbed, switch profiles, or quit cleanly.
+
+### 2. Live 2D Stick Visualizer & Telemetry
+- **Antialiased `QPainter` Canvas:** Renders the radar grid, 45° diagonal guides, central inner deadzone polygon (+ axial snap strips when enabled), outer hybrid boundary curve, shaded diagonal boost zone, rim-level cardinal snap wedges, raw physical stick position (cyan dot), and processed output (glowing crimson dot with fading motion trail).
+- **Interactive Preview:** Drag inside the visualizer with the left mouse button to preview curves and boundaries without a controller attached. Right-click to pin/clear a test point.
+- **Left / Right Stick Selector:** Tune the Left Stick independently, and optionally enable processing for the Right Stick (when disabled, the Right Stick passes straight through unmodified).
+- **Live Telemetry Strip:** Real-time tabular monospace readouts for `RAW X/Y`, `OUT X/Y`, `MAGNITUDE`, `POLLING (Hz)`, and `LATENCY (µs)`.
+
+### 3. Tab: `Deadzone & Shape`
+- **Inner Deadzone Shaping:**
+  - Base shapes: `Circle` (radial), `Cross (Axial)`, or `Hybrid` (continuous `0.00–1.00` radial-to-axial blend).
+  - `Inner Deadzone Radius` (`0.00–0.30`): Smoothly rescaled so output starts at `0.0` right at the deadzone edge with zero jump.
+- **Outer Boundary Shaping (Circle → Square):**
+  - Base shapes: `Circle`, `Square`, or `Hybrid`.
+  - `Square Blend` (`0.00–1.00`): Controls diagonal boost strength (`1.00` reaches `(±1.0, ±1.0)` at 45°).
+  - `Square Edge Width` (`0.05–1.00`): Controls the radial width of the diagonal boost zone near the outer rim.
+- **Virtual Controller & `EVIOCGRAB`:**
+  - `Exclusive Grab (Hide Physical Gamepad)` toggle switch.
+  - Live `UINPUT: READY / STANDBY / ERROR` pill.
+  - **`Proton / Heroic Single-Player Fix`:** Displays your selected controller's `VID/PID` (`0xXXXX/0xXXXX`) and a one-click **`Copy Proton Launch Env`** button that copies:
+    ```text
+    SDL_GAMECONTROLLER_IGNORE_DEVICES=0x<vid>/0x<pid> SDL_JOYSTICK_HIDAPI=0
+    ```
+    Paste that into your Steam Launch Options or Heroic Game Wrapper/Environment variables to guarantee single-player recognition.
+
+### 4. Tab: `Response Curve`
+- **Interactive Curve Editor:** Maps input magnitude `[0.0, 1.0]` to output magnitude `[0.0, 1.0]` with a 1:1 dashed reference line and a live operating-point dot.
+- **Two Modes:**
+  - `Power`: Smooth exponent curve (`0.25–3.00`, `< 1.0` snappy, `1.0` linear, `> 1.0` precise center).
+  - `Custom Bezier`: Drag any control node directly on the graph to sculpt a monotone cubic Hermite (Fritsch-Carlson) curve with zero overshoot.
+- **Quick Presets:** `Linear 1.00`, `Precision 1.25`, `Dynamic S`, `Snappy 0.80`, and `Reset Linear`.
+
+### 5. Tab: `Smoothing & Axes`
+- **Independent X / Y Outer Scaling:**
+  - Separate `X-Axis Outer Scale` and `Y-Axis Outer Scale` multipliers (`0.50×–1.50×`) with a `Reset 1.00×` button.
+- **Diagonal Stability:**
+  - `45° Diagonal Lock Assist` (`0.00–1.00`): Subtle rim-weighted stabilization toward 45° while preserving exact cardinal axes and monotonic angle mapping.
+- **Cardinal Axis Snap (Stall & Flip Cancel):**
+  - Master toggle (`OFF` by default so existing profiles remain 100% raw).
+  - `Activation Threshold` (`0.50–0.95`, default `0.85`): Only engages past this threshold with a smooth `0.05` Hermite ramp-in, keeping center dribbling untouched.
+  - `Horizontal Snap Angle (Stall Assist)` (`0.0°–15.0°`, step `0.5°`, default `5.0°`): Snaps `Y → 0.00` within ±angle of Left/Right using zero-trig slope math and smooth angular feathering.
+  - `Vertical Snap Angle (Flip Cancel Assist)` (`0.0°–15.0°`, step `0.5°`, default `3.0°`): Snaps `X → 0.00` within ±angle of Up/Down.
+  - Displays thin low-opacity cyan rim wedges on the 2D visualizer (highlighting the active wedge when entered).
+- **Stall Bind Y-Axis Suppressor (Auto-Level):**
+  - Master toggle (`OFF` by default).
+  - `Bind Button`: Click to capture the next physical gamepad button press (`BTN_THUMBL`, `BTN_TR`, etc.), plus `Clear`.
+  - Suppression Mode:
+    - `Y-Axis Only (Heli Mode)`: Forces Left Stick `OUT Y = 0.00` while preserving `OUT X` yaw.
+    - `Both X & Y (Pure KBM Stall)`: Forces both `OUT X = 0.00` and `OUT Y = 0.00`.
+  - `Duration` (`20–150 ms`, default `50 ms`): Minimum pulse window triggered immediately on button press via `time.perf_counter()`.
+  - `Active While Held`: Keeps suppressing as long as the button is held (with the `Duration` minimum floor).
+  - `Swallow Button from Virtual Pad`: Optionally prevents the bound button from triggering an in-game action on the virtual controller.
+- **Selective Signal Smoothing:**
+  - `Center Smoothing` and `Outer Edge Smoothing` (`0.00–1.00`, default `0.00`). When both are `0.00`, smoothing is completely bypassed (`ZERO-LAG RAW`).
+
+### 6. Tab: `Macros` (Integrated KBM Macro Suite)
+Shares the single `EVIOCGRAB` controller connection and dispatches physical `EV_KEY` buttons **and** Xbox `ABS_HAT0X` / `ABS_HAT0Y` D-pad hat transitions directly to a dedicated high-precision macro engine using hybrid sleep + `perf_counter()` spin-wait timing.
+
+- **Header Controls:** Master `Enable Macros` toggle, `RL Focus Only` toggle (default OFF for reliable Wayland/Proton/Heroic operation; enable to restrict macros to active Rocket League window detection), `Stop All` button, and live `KBM UINPUT` / `MOCK KBM` + `ACTIVE` / `PAUSED` pills.
+- **Sub-tab: `Library` (24 Built-in Macros):**
+  - Includes `Half Flip`, `Musty (2-Stage)`, `Stall (Left side)`, `Stall (Right side)`, `Stall (Both)`, `Speed Flip Right`, `Speed Flip Left`, `Speed Flip (Both)`, `Wall Dash Right`, `Wall Dash Right (Tight)`, `Wall Dash Left`, `Wall Dash Left (Tight)`, `Wave Dash`, `Kuxir Pinch Setup`, `Breezi Flick (2-Stage)`, `Mawkzy Flick (2-Stage)`, `SF Zap R (2-Stage)`, `SF Zap L (2-Stage)`, `Horse Dash (2-Stage)`, `OLD - Wall Dash Right`, `OLD - Wall Dash Left`, `Pop Resets`, `Pop Resets Right`, and `Pop Resets Left`.
+  - Each macro has an enable toggle, type/repeat badges (`SIMPLE`, `STAGED`, `CONDITIONAL`, `REPEAT`), one-click hotkey bind/clear, and a `Test` button.
+- **Sub-tab: `Timings`:**
+  - Engine settings (`stage2_window_ms`, `humanize_variance_percent`, conditional `stick_deadzone`).
+  - All 12 editable millisecond delay variables (`breezi_jump_delay_ms`, `mawkzy_jump_delay_ms`, `zap_jump_delay_ms`, `horse_dash_car_angle`, `horse_dash_dashing_speed`, `horse_dash_time_betwwen_stages`, `repeat_delay_ms`, `wd_jump_hold_ms`, `wd_gap_ms`, `wd_dodge_hold_ms`, `wd_dir_hold_after_ms`, `wd_recover_ms`) plus `Reset Macro Defaults`.
+- **Sub-tab: `Key Mappings`:**
+  - Editable Rocket League KBM bindings (`jump`, `boost`, `move_forward`, `backward`, `air_steer_left`, `air_steer_right`, `air_roll_left`, `air_roll_right`, `powerslide`) defaulting to `comma`, `period`, `w`, `s`, `a`, `d`, `q`, `e`, and `shift`.
+- **Sub-tab: `Activity`:** Live log of macro executions, toggles, and stops with a `Clear` button.
+
+### 7. Tab: `Profiles`
+- JSON profiles stored in `~/.config/hybristick-linux/profiles/` (plus `settings.json` and `macros.json`).
+- Full CRUD: `Load`, `Save`, `Save As...`, `Rename`, `Set Default`, and `Delete`.
+- Includes 3 starter profiles seeded automatically on first launch:
+  1. `Raw Default`
+  2. `Comp Hybrid (Circle Center + Square Diagonals)` (default)
+  3. `Freestyle Aggressive`
+- Toggle `Minimize to System Tray on Close`.
+
+---
+
+## Installation
+
+### One-Command Install (Recommended)
+
+```bash
+git clone https://github.com/Pefectooo/hybristick-linux.git
+cd hybristick-linux
+chmod +x run.sh install.sh uninstall.sh
+./install.sh
+```
+
+What `install.sh` does:
+1. Gracefully stops any running instance (cleanly ungrabbing your controller) and removes older installed versions **while preserving your profiles** in `~/.config/hybristick-linux/`.
+2. Detects `pacman`, `apt-get`, or `dnf` and installs Python 3, PyQt6, `python-evdev`, and SVG/desktop utilities (or pass `--venv` to install into an isolated venv at `~/.local/share/hybristick-linux/venv`).
+3. Loads `uinput`, persists `/etc/modules-load.d/uinput.conf`, installs `/etc/udev/rules.d/99-hybristick-uinput.rules`, and adds your user to the `input` group.
+4. Copies the app (including `macros/` and `run.sh`) to `~/.local/share/hybristick-linux/` and creates `~/.local/bin/hybristick-linux`.
+5. Installs the SVG icon and `.desktop` launcher under `~/.local/share/applications/hybristick-linux.desktop`.
+
+> **Note:** If you were newly added to the `input` group, **log out and back in (or reboot)** once so `/dev/uinput` and `/dev/input/event*` permissions take effect.
+
+### Installer Options
+- `./install.sh --venv` — Install Python dependencies into an isolated virtual environment.
+- `./install.sh --no-system` — Copy user files, launcher, icon, and `.desktop` entry without modifying system packages, `uinput`, or groups.
+
+### Run Without Installing
+```bash
+./run.sh
+```
+Both `run.sh` and the installed launcher automatically check `xdg-user-dir DESKTOP` / `$XDG_DESKTOP_DIR` / `~/Desktop/hybristick-linux` first, then fall back to the script directory and `~/.local/share/hybristick-linux`.
+
+### Uninstall
+```bash
+./uninstall.sh          # Removes app files, launcher, icon, and desktop shortcut (keeps profiles)
+./uninstall.sh --purge  # Also removes udev/modprobe rules and ~/.config/hybristick-linux/
+```
+
+---
+
+## Architecture
+
+| File | Purpose |
+| :--- | :--- |
+| `main.py` | Entry point wiring `QApplication`, `InputWorker`, `MacroEngine`, `ActiveProfileDetector`, signals, `atexit`, and crash-safe cleanup |
+| `math_engine.py` | Pure-stdlib 6-stage stick math pipeline, Fritsch-Carlson Hermite spline, LUT cache, `Cardinal Axis Snap`, `StallSuppressorConfig`, and boundary geometry helpers |
+| `input_worker.py` | High-priority epoll `evdev` → virtual Xbox One S `uinput` worker thread with `EVIOCGRAB`, Stall Y/XY suppression, and macro button/D-pad event bridging |
+| `profiles.py` | Atomic JSON profile manager (`~/.config/hybristick-linux/profiles/`) with starter presets and settings persistence |
+| `widgets.py` | Custom antialiased PyQt6 widgets (`StickVisualizerWidget`, `ResponseCurveWidget`, `ToggleSwitch`, `SegmentedControl`, `ValueSliderRow`, `TelemetryBadge`) |
+| `gui.py` | Balanced 2-column main window, header bar, Proton launch env helper, and `QSystemTrayIcon` integration |
+| `macro_tab.py` | Native dark-mode `Macros` tab (`Library`, `Timings`, `Key Mappings`, `Activity`) |
+| `macros/` | Integrated KBM macro engine (`engine.py`, `config.py`, `keymaps.py`, `uinput_out.py`, `window_detect.py`, `sound.py`, `default_config.json`) |
+| `style.qss` | Matte obsidian (`#0B0C10`), crimson (`#FF2E4C`), and cyan (`#00E5FF`) Qt stylesheet |
+| `install.sh` / `uninstall.sh` / `run.sh` | One-command installer (with auto-upgrade cleanup), uninstaller, and Desktop-aware launcher |
+| `tests/` | Unit and headless GUI test suites (`test_math_engine.py`, `test_profiles.py`, `test_input_worker.py`, `test_macros_integration.py`, `test_gui_headless.py`) |
+
+---
+
+## Running Tests
+
+```bash
+python3 -m unittest discover -s tests -p "test_math_engine.py" -v
+python3 -m unittest discover -s tests -p "test_profiles.py" -v
+python3 -m unittest discover -s tests -p "test_input_worker.py" -v
+python3 -m unittest discover -s tests -p "test_macros_integration.py" -v
+xvfb-run -a python3 -m unittest discover -s tests -p "test_gui_headless.py" -v
+```

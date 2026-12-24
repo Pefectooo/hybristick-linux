@@ -1,0 +1,228 @@
+"""Integration tests verifying 100% parity with game-macro-assistant-linux + InputWorker bridge."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from input_worker import (
+    ABS_HAT0X,
+    ABS_X,
+    ABS_Y,
+    BTN_SOUTH,
+    BTN_THUMBL,
+    BTN_TR,
+    EV_ABS,
+    EV_KEY,
+    EV_SYN,
+    InputWorker,
+    SYN_REPORT,
+)
+from macros.config import ConfigManager as MacroConfigManager
+from macros.engine import MacroEngine
+from macros.uinput_out import MockVirtualInput
+
+
+@dataclass
+class _FakeEvent:
+    type: int
+    code: int
+    value: int
+
+
+@dataclass
+class _FakeAbsInfo:
+    value: int
+    min: int
+    max: int
+
+
+class _FakeDevice:
+    def __init__(self) -> None:
+        self.name = "Mock Xbox One Pad"
+        self._r, self._w = os.pipe()
+        os.set_blocking(self._r, False)
+        os.set_blocking(self._w, False)
+        self._q: list[_FakeEvent] = []
+        self._lock = threading.Lock()
+        self._ranges = {
+            ABS_X: (-32768, 32767),
+            ABS_Y: (-32768, 32767),
+            ABS_HAT0X: (-1, 1),
+        }
+
+    @property
+    def fd(self) -> int:
+        return self._r
+
+    def capabilities(self, absinfo: bool = False, verbose: bool = False):
+        if absinfo:
+            return {
+                EV_KEY: [BTN_SOUTH, BTN_THUMBL, BTN_TR],
+                EV_ABS: [(c, _FakeAbsInfo(0, mn, mx)) for c, (mn, mx) in self._ranges.items()],
+            }
+        return {EV_KEY: [BTN_SOUTH, BTN_THUMBL, BTN_TR], EV_ABS: list(self._ranges.keys())}
+
+    def absinfo(self, code: int) -> _FakeAbsInfo:
+        mn, mx = self._ranges[code]
+        return _FakeAbsInfo(0, mn, mx)
+
+    def push(self, events: list[_FakeEvent]) -> None:
+        with self._lock:
+            self._q.extend(events)
+        os.write(self._w, b"x")
+
+    def read(self) -> list[_FakeEvent]:
+        try:
+            while os.read(self._r, 64):
+                pass
+        except OSError:
+            pass
+        with self._lock:
+            out = list(self._q)
+            self._q.clear()
+        return out
+
+    def grab(self) -> None:
+        pass
+
+    def ungrab(self) -> None:
+        pass
+
+    def close(self) -> None:
+        for fd in (self._r, self._w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+class _FakeUInput:
+    def write(self, _t: int, _c: int, _v: int) -> None:
+        pass
+
+    def syn(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+class TestMacrosIntegration(unittest.TestCase):
+    def test_default_config_matches_exact_macros_and_timings(self) -> None:
+        cfg_path = ROOT / "macros" / "default_config.json"
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(data["macros"]), 24)
+        self.assertEqual(len(data["delay_vars"]), 12)
+        self.assertEqual(data["delay_vars"]["breezi_jump_delay_ms"], 260)
+        self.assertEqual(data["delay_vars"]["mawkzy_jump_delay_ms"], 200)
+        self.assertEqual(data["delay_vars"]["zap_jump_delay_ms"], 180)
+        self.assertEqual(data["delay_vars"]["horse_dash_car_angle"], 20)
+        self.assertEqual(data["delay_vars"]["horse_dash_dashing_speed"], 155)
+        self.assertEqual(data["delay_vars"]["horse_dash_time_betwwen_stages"], 930)
+        self.assertEqual(data["delay_vars"]["repeat_delay_ms"], 27)
+        self.assertEqual(data["delay_vars"]["wd_jump_hold_ms"], 12)
+
+        by_id = {m["id"]: m for m in data["macros"]}
+        self.assertEqual(by_id["stall (right)"]["name"], "Stall (Right side)")
+        self.assertEqual(by_id["stall (right)"]["hotkey"], ["gamepad_l3"])
+        self.assertTrue(by_id["stall (right)"]["enabled"])
+        self.assertEqual(by_id["speed_flip_right_simple"]["hotkey"], ["gamepad_rb"])
+        self.assertEqual(by_id["wall_dash_right"]["hotkey"], ["gamepad_dpad_right"])
+        self.assertEqual(by_id["wall_dash_left"]["hotkey"], ["gamepad_dpad_left"])
+
+        rl_prof = next(p for p in data["profiles"] if p["id"] == "rocket_league")
+        self.assertEqual(rl_prof["mappings"]["jump"], "comma")
+        self.assertEqual(rl_prof["mappings"]["boost"], "period")
+
+    def test_input_worker_bridges_buttons_and_xbox_hat_dpad_to_macro_engine(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = MacroConfigManager(config_path=Path(tmp) / "macros.json")
+            out = MockVirtualInput()
+            recorded_sleeps: list[float] = []
+
+            def _fast_sleep(ms: float, stop_ev=None) -> bool:
+                recorded_sleeps.append(ms)
+                return not (stop_ev is not None and stop_ev.is_set())
+
+            engine = MacroEngine(
+                config=cfg,
+                virtual_input=out,
+                get_active_profiles=lambda: ["global", "rocket_league"],
+                sleep_fn=_fast_sleep,
+            )
+            dev = _FakeDevice()
+            worker = InputWorker(
+                device_factory=lambda _p: dev,
+                uinput_factory=_FakeUInput,
+                exclusive_grab=True,
+                active=True,
+            )
+            engine.attach_input_monitor(worker)  # type: ignore[arg-type]
+            worker.set_button_callback(engine.handle_key_event)
+            worker.start()
+            worker.set_device("/dev/input/event99")
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not worker.get_snapshot().connected:
+                time.sleep(0.01)
+
+            # 1. Trigger Stall (Right side) via gamepad_l3 (BTN_THUMBL)
+            dev.push(
+                [
+                    _FakeEvent(EV_KEY, BTN_THUMBL, 1),
+                    _FakeEvent(EV_SYN, SYN_REPORT, 0),
+                    _FakeEvent(EV_KEY, BTN_THUMBL, 0),
+                    _FakeEvent(EV_SYN, SYN_REPORT, 0),
+                ]
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and len(out.events) < 6:
+                time.sleep(0.01)
+
+            # Exact Rocket League mapping: air_steer_right=d, air_roll_left=q, jump=comma
+            self.assertIn(("press", "d"), out.events)
+            self.assertIn(("press", "q"), out.events)
+            self.assertIn(("press", "comma"), out.events)
+            self.assertIn(("release", "comma"), out.events)
+            self.assertIn(5.0, recorded_sleeps)
+
+            # 2. Trigger Wall Dash Left via Xbox ABS_HAT0X = -1 -> release 0
+            out.clear_events()
+            dev.push([_FakeEvent(EV_ABS, ABS_HAT0X, -1), _FakeEvent(EV_SYN, SYN_REPORT, 0)])
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and len(out.events) < 4:
+                time.sleep(0.01)
+            # Release hat immediately stops repeating wall dash
+            dev.push([_FakeEvent(EV_ABS, ABS_HAT0X, 0), _FakeEvent(EV_SYN, SYN_REPORT, 0)])
+            time.sleep(0.05)
+
+            self.assertIn(("press", "a"), out.events)
+            self.assertIn(("press", "w"), out.events)
+            self.assertIn(("press", "comma"), out.events)
+
+            # 3. Verify conditional macro reads left-stick X from InputWorker
+            dev.push([_FakeEvent(EV_ABS, ABS_X, -25000), _FakeEvent(EV_SYN, SYN_REPORT, 0)])
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and worker.get_left_stick_x() > -0.5:
+                time.sleep(0.01)
+            self.assertLess(worker.get_left_stick_x(), -0.5)
+
+            engine.stop_all_macros()
+            worker.stop()
+            worker.close_fds()
+
+
+if __name__ == "__main__":
+    unittest.main()

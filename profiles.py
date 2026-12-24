@@ -1,0 +1,347 @@
+"""JSON profile manager and built-in starter presets for HybriStick Linux."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+from typing import Any
+
+from math_engine import StallSuppressorConfig, StickConfig
+
+DEFAULT_PROFILE_NAME = "Comp Hybrid (Circle Center + Square Diagonals)"
+
+
+def _slugify(name: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "-", name.strip().lower()).strip("-")
+    return cleaned or "profile"
+
+
+@dataclass(frozen=True)
+class Profile:
+    """Serializable tuning profile covering left and right thumbsticks."""
+
+    name: str
+    description: str
+    left_stick: StickConfig
+    right_stick: StickConfig
+    right_stick_enabled: bool = False
+    builtin: bool = False
+    stall_suppressor: StallSuppressorConfig = StallSuppressorConfig()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "name": self.name,
+            "description": self.description,
+            "builtin": self.builtin,
+            "right_stick_enabled": self.right_stick_enabled,
+            "left_stick": self.left_stick.to_dict(),
+            "right_stick": self.right_stick.to_dict(),
+            "stall_suppressor": self.stall_suppressor.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any], fallback_name: str = "Untitled") -> Profile:
+        name = str(data.get("name", fallback_name)).strip() or fallback_name
+        description = str(data.get("description", "")).strip()
+        builtin = bool(data.get("builtin", False))
+        right_enabled = bool(data.get("right_stick_enabled", False))
+        left_raw = data.get("left_stick")
+        right_raw = data.get("right_stick")
+        stall_raw = data.get("stall_suppressor")
+        return cls(
+            name=name,
+            description=description,
+            left_stick=StickConfig.from_dict(left_raw if isinstance(left_raw, dict) else None),
+            right_stick=StickConfig.from_dict(right_raw if isinstance(right_raw, dict) else None),
+            right_stick_enabled=right_enabled,
+            builtin=builtin,
+            stall_suppressor=StallSuppressorConfig.from_dict(
+                stall_raw if isinstance(stall_raw, dict) else None
+            ),
+        )
+
+
+def build_builtin_profiles() -> list[Profile]:
+    """Construct the 3 built-in starter profiles."""
+    raw_default = Profile(
+        name="Raw Default",
+        description="Unmodified 1:1 circular response with clean 0.05 inner deadzone and zero lag.",
+        left_stick=StickConfig(
+            inner_shape="circle",
+            inner_deadzone=0.05,
+            inner_hybrid_blend=0.0,
+            outer_shape="circle",
+            square_blend=0.0,
+            square_edge_width=0.35,
+            x_outer_scale=1.00,
+            y_outer_scale=1.00,
+            diagonal_stability=0.0,
+            center_smoothing=0.0,
+            outer_smoothing=0.0,
+            curve_mode="power",
+            curve_exponent=1.00,
+        ),
+        right_stick=StickConfig(
+            inner_shape="circle",
+            inner_deadzone=0.08,
+            outer_shape="circle",
+            curve_mode="power",
+            curve_exponent=1.00,
+        ),
+        right_stick_enabled=False,
+        builtin=True,
+    )
+
+    comp_hybrid = Profile(
+        name=DEFAULT_PROFILE_NAME,
+        description="Balanced competitive Rocket League preset: circle-biased center precision with smooth square diagonal boost and subtle pitch gain.",
+        left_stick=StickConfig(
+            inner_shape="hybrid",
+            inner_deadzone=0.05,
+            inner_hybrid_blend=0.20,
+            outer_shape="hybrid",
+            square_blend=0.85,
+            square_edge_width=0.40,
+            x_outer_scale=1.00,
+            y_outer_scale=1.06,
+            diagonal_stability=0.25,
+            center_smoothing=0.0,
+            outer_smoothing=0.0,
+            curve_mode="power",
+            curve_exponent=1.05,
+        ),
+        right_stick=StickConfig(
+            inner_shape="circle",
+            inner_deadzone=0.08,
+            outer_shape="circle",
+            curve_mode="power",
+            curve_exponent=1.00,
+        ),
+        right_stick_enabled=False,
+        builtin=True,
+    )
+
+    freestyle = Profile(
+        name="Freestyle Aggressive",
+        description="Snappy custom Bezier ramp with full hybrid square corners, wider boost zone, and boosted X/Y outer gain for fast aerial mechanics.",
+        left_stick=StickConfig(
+            inner_shape="circle",
+            inner_deadzone=0.04,
+            inner_hybrid_blend=0.0,
+            outer_shape="hybrid",
+            square_blend=1.00,
+            square_edge_width=0.65,
+            x_outer_scale=1.08,
+            y_outer_scale=1.15,
+            diagonal_stability=0.15,
+            center_smoothing=0.0,
+            outer_smoothing=0.0,
+            curve_mode="custom",
+            curve_exponent=1.00,
+            curve_points=((0.25, 0.30), (0.50, 0.58), (0.75, 0.84)),
+        ),
+        right_stick=StickConfig(
+            inner_shape="circle",
+            inner_deadzone=0.07,
+            outer_shape="circle",
+            curve_mode="power",
+            curve_exponent=1.00,
+        ),
+        right_stick_enabled=False,
+        builtin=True,
+    )
+
+    return [raw_default, comp_hybrid, freestyle]
+
+
+class ProfileManager:
+    """Manages JSON tuning profiles and persistent app settings on disk."""
+
+    def __init__(self, config_dir: Path | None = None) -> None:
+        self.config_dir = Path(config_dir) if config_dir is not None else (
+            Path.home() / ".config" / "hybristick-linux"
+        )
+        self.profiles_dir = self.config_dir / "profiles"
+        self.settings_path = self.config_dir / "settings.json"
+        self.config_dir.mkdir(parents=True, exist_ok=True)
+        self.profiles_dir.mkdir(parents=True, exist_ok=True)
+        self._ensure_seeded()
+
+    def _ensure_seeded(self) -> None:
+        """Seed built-in profiles if the profiles directory is empty."""
+        existing = list(self.profiles_dir.glob("*.json"))
+        if not existing:
+            self.restore_builtins()
+        if not self.settings_path.exists():
+            self.save_settings(
+                {
+                    "default_profile": DEFAULT_PROFILE_NAME,
+                    "minimize_to_tray": True,
+                    "exclusive_grab": True,
+                    "last_device_path": "",
+                }
+            )
+
+    def _find_path_for_name(self, name: str) -> Path | None:
+        target = name.strip()
+        for path in sorted(self.profiles_dir.glob("*.json")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if isinstance(data, dict) and str(data.get("name", "")).strip() == target:
+                return path
+        return None
+
+    def _path_for_new_name(self, name: str) -> Path:
+        base = _slugify(name)
+        candidate = self.profiles_dir / f"{base}.json"
+        if not candidate.exists():
+            return candidate
+        existing_match = self._find_path_for_name(name)
+        if existing_match is not None:
+            return existing_match
+        idx = 2
+        while True:
+            alt = self.profiles_dir / f"{base}-{idx}.json"
+            if not alt.exists():
+                return alt
+            idx += 1
+
+    def restore_builtins(self) -> None:
+        """Write all 3 built-in starter profiles if missing (preserving user edits if named differently)."""
+        for profile in build_builtin_profiles():
+            if self._find_path_for_name(profile.name) is None:
+                self.save_profile(profile)
+
+    def list_profiles(self) -> list[Profile]:
+        """Return all valid profiles sorted with built-ins first, then alphabetically."""
+        profiles: list[Profile] = []
+        for path in sorted(self.profiles_dir.glob("*.json")):
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                profiles.append(Profile.from_dict(data, fallback_name=path.stem))
+            except (OSError, json.JSONDecodeError):
+                continue
+        profiles.sort(key=lambda p: (0 if p.builtin else 1, p.name.lower()))
+        return profiles
+
+    def load_profile(self, name: str) -> Profile:
+        """Load a profile by exact name; raises FileNotFoundError if absent."""
+        path = self._find_path_for_name(name)
+        if path is None:
+            raise FileNotFoundError(f"Profile not found: {name}")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return Profile.from_dict(data, fallback_name=path.stem)
+
+    def save_profile(self, profile: Profile) -> Path:
+        """Save or overwrite a profile JSON atomically."""
+        clean_name = profile.name.strip()
+        if not clean_name:
+            raise ValueError("Profile name cannot be empty.")
+        normalized = Profile(
+            name=clean_name,
+            description=profile.description.strip(),
+            left_stick=profile.left_stick,
+            right_stick=profile.right_stick,
+            right_stick_enabled=profile.right_stick_enabled,
+            builtin=profile.builtin,
+            stall_suppressor=profile.stall_suppressor,
+        )
+        existing = self._find_path_for_name(clean_name)
+        target = existing if existing is not None else self._path_for_new_name(clean_name)
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(normalized.to_dict(), indent=2) + "\n", encoding="utf-8")
+        tmp.replace(target)
+        return target
+
+    def rename_profile(self, old_name: str, new_name: str) -> Profile:
+        """Rename an existing profile and keep default-profile setting synchronized."""
+        old_clean = old_name.strip()
+        new_clean = new_name.strip()
+        if not new_clean:
+            raise ValueError("New profile name cannot be empty.")
+        if old_clean == new_clean:
+            return self.load_profile(old_clean)
+        if self._find_path_for_name(new_clean) is not None:
+            raise ValueError(f"A profile named '{new_clean}' already exists.")
+
+        old_path = self._find_path_for_name(old_clean)
+        if old_path is None:
+            raise FileNotFoundError(f"Profile not found: {old_clean}")
+
+        old_profile = Profile.from_dict(json.loads(old_path.read_text(encoding="utf-8")), old_clean)
+        renamed = Profile(
+            name=new_clean,
+            description=old_profile.description,
+            left_stick=old_profile.left_stick,
+            right_stick=old_profile.right_stick,
+            right_stick_enabled=old_profile.right_stick_enabled,
+            builtin=False,
+            stall_suppressor=old_profile.stall_suppressor,
+        )
+        new_path = self._path_for_new_name(new_clean)
+        tmp = new_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(renamed.to_dict(), indent=2) + "\n", encoding="utf-8")
+        tmp.replace(new_path)
+        if new_path != old_path:
+            old_path.unlink(missing_ok=True)
+
+        if str(self.load_settings().get("default_profile", "")).strip() == old_clean:
+            self.set_default_profile(new_clean)
+
+        return renamed
+
+    def delete_profile(self, name: str) -> None:
+        """Delete a profile JSON file; falls back default setting if deleted."""
+        target = self._find_path_for_name(name)
+        if target is None:
+            raise FileNotFoundError(f"Profile not found: {name}")
+        target.unlink()
+        if str(self.load_settings().get("default_profile", "")).strip() == name.strip():
+            remaining = self.list_profiles()
+            fallback = remaining[0].name if remaining else ""
+            self.set_default_profile(fallback)
+
+    def load_settings(self) -> dict[str, Any]:
+        """Read persistent settings dictionary with safe defaults."""
+        defaults: dict[str, Any] = {
+            "default_profile": DEFAULT_PROFILE_NAME,
+            "minimize_to_tray": True,
+            "exclusive_grab": True,
+            "last_device_path": "",
+        }
+        try:
+            data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                defaults.update(data)
+        except (OSError, json.JSONDecodeError):
+            pass
+        return defaults
+
+    def save_settings(self, settings: dict[str, Any]) -> None:
+        """Write persistent settings dictionary atomically."""
+        current = self.load_settings() if self.settings_path.exists() else {}
+        merged = dict(current)
+        merged.update(settings)
+        tmp = self.settings_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(self.settings_path)
+
+    def get_default_profile_name(self) -> str:
+        """Return configured default profile name, falling back to first available."""
+        settings = self.load_settings()
+        candidate = str(settings.get("default_profile", "")).strip()
+        if candidate and self._find_path_for_name(candidate) is not None:
+            return candidate
+        profiles = self.list_profiles()
+        return profiles[0].name if profiles else ""
+
+    def set_default_profile(self, name: str) -> None:
+        """Persist the default startup profile name."""
+        self.save_settings({"default_profile": name.strip()})

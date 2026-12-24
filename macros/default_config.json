@@ -1,0 +1,1794 @@
+{
+  "version": 1,
+  "delay_vars": {
+    "breezi_jump_delay_ms": 260,
+    "mawkzy_jump_delay_ms": 200,
+    "zap_jump_delay_ms": 180,
+    "horse_dash_car_angle": 20,
+    "horse_dash_dashing_speed": 155,
+    "horse_dash_time_betwwen_stages": 930,
+    "repeat_delay_ms": 27,
+    "wd_jump_hold_ms": 12,
+    "wd_gap_ms": 10,
+    "wd_dodge_hold_ms": 12,
+    "wd_dir_hold_after_ms": 10,
+    "wd_recover_ms": 30
+  },
+  "settings": {
+    "listening": true,
+    "stage2_window_ms": 100,
+    "humanize_variance_percent": 8,
+    "stick_deadzone": 0.35,
+    "master_toggle_key": "f8",
+    "close_to_tray": true,
+    "sound_cues": true,
+    "record_hotkey": [
+      "ctrl",
+      "shift",
+      "r"
+    ],
+    "tray_hint_shown": true,
+    "autostart": false
+  },
+  "macros": [
+    {
+      "id": "half_flip",
+      "name": "Half Flip",
+      "enabled": false,
+      "hotkey": [
+        "gamepad_dpad_down"
+      ],
+      "type": "simple",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "backward"
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 40
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 100
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 200
+        },
+        {
+          "type": "release",
+          "key": "backward"
+        },
+        {
+          "type": "delay",
+          "ms": 100
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 150
+        },
+        {
+          "type": "press",
+          "key": "air_roll_left"
+        },
+        {
+          "type": "delay",
+          "ms": 300
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 150
+        },
+        {
+          "type": "release",
+          "key": "air_roll_left"
+        }
+      ],
+      "stage1_repeat_while_held": false,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "musty_staged",
+      "name": "Musty (2-Stage)",
+      "enabled": false,
+      "hotkey": [],
+      "type": "staged",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "press",
+          "key": "backward"
+        },
+        {
+          "type": "delay",
+          "ms": 500
+        },
+        {
+          "type": "release",
+          "key": "backward"
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        }
+      ],
+      "stage1_repeat_while_held": false,
+      "stage2": [
+        {
+          "type": "press",
+          "key": "backward"
+        },
+        {
+          "type": "delay",
+          "ms": 800
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "release",
+          "key": "backward"
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        }
+      ],
+      "stage2_repeat_while_held": false,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "stall (left)",
+      "name": "Stall (Left side)",
+      "enabled": false,
+      "hotkey": [],
+      "type": "simple",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "press",
+          "key": "air_roll_right"
+        },
+        {
+          "type": "delay",
+          "ms": 5
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 5
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 1
+        },
+        {
+          "type": "release",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "release",
+          "key": "air_roll_right"
+        },
+        {
+          "type": "delay",
+          "ms": 10
+        }
+      ],
+      "stage1_repeat_while_held": false,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "stall (right)",
+      "name": "Stall (Right side)",
+      "enabled": true,
+      "hotkey": [
+        "gamepad_l3"
+      ],
+      "type": "simple",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "press",
+          "key": "air_roll_left"
+        },
+        {
+          "type": "delay",
+          "ms": 5
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 5
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 1
+        },
+        {
+          "type": "release",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "release",
+          "key": "air_roll_left"
+        },
+        {
+          "type": "delay",
+          "ms": 10
+        }
+      ],
+      "stage1_repeat_while_held": false,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "speed_flip_right_simple",
+      "name": "Speed Flip Right",
+      "enabled": true,
+      "hotkey": [
+        "gamepad_rb"
+      ],
+      "type": "simple",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 55
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 11
+        },
+        {
+          "type": "press",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 6
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 11
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 11
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "release",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "delay",
+          "ms": 11
+        },
+        {
+          "type": "press",
+          "key": "backward"
+        },
+        {
+          "type": "press",
+          "key": "air_roll_right"
+        },
+        {
+          "type": "delay",
+          "ms": 555
+        },
+        {
+          "type": "press",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "delay",
+          "ms": 138
+        },
+        {
+          "type": "release",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "release",
+          "key": "backward"
+        },
+        {
+          "type": "delay",
+          "ms": 150
+        },
+        {
+          "type": "release",
+          "key": "air_roll_right"
+        }
+      ],
+      "stage1_repeat_while_held": false,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "speed_flip_left_simple",
+      "name": "Speed Flip Left",
+      "enabled": false,
+      "hotkey": [],
+      "type": "simple",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 55
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 11
+        },
+        {
+          "type": "press",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 6
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 11
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 11
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "release",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "delay",
+          "ms": 11
+        },
+        {
+          "type": "press",
+          "key": "backward"
+        },
+        {
+          "type": "press",
+          "key": "air_roll_left"
+        },
+        {
+          "type": "delay",
+          "ms": 555
+        },
+        {
+          "type": "press",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "delay",
+          "ms": 138
+        },
+        {
+          "type": "release",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "release",
+          "key": "backward"
+        },
+        {
+          "type": "delay",
+          "ms": 150
+        },
+        {
+          "type": "release",
+          "key": "air_roll_left"
+        }
+      ],
+      "stage1_repeat_while_held": false,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "speed_flip_both",
+      "name": "Speed Flip (Both)",
+      "enabled": false,
+      "hotkey": [
+        "gamepad_rb"
+      ],
+      "type": "conditional",
+      "left": "speed_flip_left_simple",
+      "right": "speed_flip_right_simple",
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "wall_dash_right",
+      "name": "Wall Dash Right",
+      "enabled": true,
+      "hotkey": [
+        "gamepad_dpad_right"
+      ],
+      "type": "simple",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "press",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 1
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 15
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 0
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 0
+        },
+        {
+          "type": "release",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "delay_var",
+          "var": "repeat_delay_ms",
+          "default_ms": 100
+        }
+      ],
+      "stage1_repeat_while_held": true,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "wall_dash_right_tight",
+      "name": "Wall Dash Right (Tight)",
+      "type": "simple",
+      "enabled": false,
+      "hotkey": [],
+      "humanize": false,
+      "stage1_repeat_while_held": true,
+      "stage1": [
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "press",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay_var",
+          "var": "wd_jump_hold_ms",
+          "default_ms": 12
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay_var",
+          "var": "wd_gap_ms",
+          "default_ms": 10
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay_var",
+          "var": "wd_dodge_hold_ms",
+          "default_ms": 12
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay_var",
+          "var": "wd_dir_hold_after_ms",
+          "default_ms": 10
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "release",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "delay_var",
+          "var": "wd_recover_ms",
+          "default_ms": 30
+        }
+      ],
+      "profile": "rocket_league"
+    },
+    {
+      "id": "wall_dash_left",
+      "name": "Wall Dash Left",
+      "enabled": true,
+      "hotkey": [
+        "gamepad_dpad_left"
+      ],
+      "type": "simple",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "press",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 1
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 15
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 0
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 0
+        },
+        {
+          "type": "release",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "delay_var",
+          "var": "repeat_delay_ms",
+          "default_ms": 100
+        }
+      ],
+      "stage1_repeat_while_held": true,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "wall_dash_left_tight",
+      "name": "Wall Dash Left (Tight)",
+      "type": "simple",
+      "enabled": false,
+      "hotkey": [],
+      "humanize": false,
+      "stage1_repeat_while_held": true,
+      "stage1": [
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "press",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay_var",
+          "var": "wd_jump_hold_ms",
+          "default_ms": 12
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay_var",
+          "var": "wd_gap_ms",
+          "default_ms": 10
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay_var",
+          "var": "wd_dodge_hold_ms",
+          "default_ms": 12
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay_var",
+          "var": "wd_dir_hold_after_ms",
+          "default_ms": 10
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "release",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "delay_var",
+          "var": "wd_recover_ms",
+          "default_ms": 30
+        }
+      ],
+      "profile": "rocket_league"
+    },
+    {
+      "id": "wave_dash",
+      "name": "Wave Dash",
+      "enabled": false,
+      "hotkey": [
+        "gamepad_dpad_up"
+      ],
+      "type": "simple",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 1
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 300
+        },
+        {
+          "type": "press",
+          "key": "backward"
+        },
+        {
+          "type": "delay",
+          "ms": 150
+        },
+        {
+          "type": "release",
+          "key": "backward"
+        },
+        {
+          "type": "delay",
+          "ms": 400
+        },
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 100
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        }
+      ],
+      "stage1_repeat_while_held": false,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "kuxir_pinch",
+      "name": "Kuxir Pinch Setup",
+      "enabled": false,
+      "hotkey": [],
+      "type": "simple",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 15
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 10
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 1
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 1
+        },
+        {
+          "type": "press",
+          "key": "backward"
+        },
+        {
+          "type": "delay",
+          "ms": 650
+        },
+        {
+          "type": "release",
+          "key": "backward"
+        }
+      ],
+      "stage1_repeat_while_held": false,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "breezi_staged",
+      "name": "Breezi Flick (2-Stage)",
+      "enabled": false,
+      "hotkey": [],
+      "type": "staged",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay_var",
+          "var": "breezi_jump_delay_ms",
+          "default_ms": 260
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "press",
+          "key": "backward"
+        },
+        {
+          "type": "press",
+          "key": "air_roll_left"
+        },
+        {
+          "type": "delay",
+          "ms": 50
+        },
+        {
+          "type": "press",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "delay",
+          "ms": 400
+        },
+        {
+          "type": "release",
+          "key": "backward"
+        },
+        {
+          "type": "release",
+          "key": "air_roll_left"
+        },
+        {
+          "type": "delay",
+          "ms": 300
+        },
+        {
+          "type": "release",
+          "key": "air_steer_right"
+        }
+      ],
+      "stage1_repeat_while_held": false,
+      "stage2": [
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "press",
+          "key": "backward"
+        },
+        {
+          "type": "delay",
+          "ms": 50
+        },
+        {
+          "type": "release",
+          "key": "backward"
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        }
+      ],
+      "stage2_repeat_while_held": false,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "mawkzy_staged",
+      "name": "Mawkzy Flick (2-Stage)",
+      "enabled": false,
+      "hotkey": [],
+      "type": "staged",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "delay",
+          "ms": 55
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "press",
+          "key": "air_roll_left"
+        },
+        {
+          "type": "delay_var",
+          "var": "mawkzy_jump_delay_ms",
+          "default_ms": 200
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "release",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "release",
+          "key": "air_roll_left"
+        }
+      ],
+      "stage1_repeat_while_held": false,
+      "stage2": [
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "press",
+          "key": "backward"
+        },
+        {
+          "type": "press",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "delay",
+          "ms": 100
+        },
+        {
+          "type": "release",
+          "key": "backward"
+        },
+        {
+          "type": "release",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 50
+        }
+      ],
+      "stage2_repeat_while_held": false,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "speed_flip_zap_right_staged",
+      "name": "SF Zap R (2-Stage)",
+      "enabled": false,
+      "hotkey": [],
+      "type": "staged",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 55
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 11
+        },
+        {
+          "type": "press",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 6
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 11
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 11
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "release",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "delay",
+          "ms": 11
+        },
+        {
+          "type": "press",
+          "key": "backward"
+        },
+        {
+          "type": "press",
+          "key": "air_roll_right"
+        },
+        {
+          "type": "delay",
+          "ms": 555
+        },
+        {
+          "type": "press",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "delay",
+          "ms": 138
+        },
+        {
+          "type": "release",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "release",
+          "key": "backward"
+        },
+        {
+          "type": "delay",
+          "ms": 150
+        },
+        {
+          "type": "release",
+          "key": "air_roll_right"
+        },
+        {
+          "type": "delay_var",
+          "var": "zap_jump_delay_ms",
+          "default_ms": 180
+        }
+      ],
+      "stage1_repeat_while_held": false,
+      "stage2": [
+        {
+          "type": "press",
+          "key": "shift"
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "press",
+          "key": "backward"
+        },
+        {
+          "type": "delay",
+          "ms": 1
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 300
+        },
+        {
+          "type": "release",
+          "key": "backward"
+        },
+        {
+          "type": "delay",
+          "ms": 75
+        },
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 5
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 1
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "release",
+          "key": "shift"
+        }
+      ],
+      "stage2_repeat_while_held": false,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "speed_flip_zap_left_staged",
+      "name": "SF Zap L (2-Stage)",
+      "enabled": false,
+      "hotkey": [],
+      "type": "staged",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 55
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 11
+        },
+        {
+          "type": "press",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 6
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 11
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 11
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "release",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "delay",
+          "ms": 11
+        },
+        {
+          "type": "press",
+          "key": "backward"
+        },
+        {
+          "type": "press",
+          "key": "air_roll_left"
+        },
+        {
+          "type": "delay",
+          "ms": 555
+        },
+        {
+          "type": "press",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "delay",
+          "ms": 138
+        },
+        {
+          "type": "release",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "release",
+          "key": "backward"
+        },
+        {
+          "type": "delay",
+          "ms": 150
+        },
+        {
+          "type": "release",
+          "key": "air_roll_left"
+        },
+        {
+          "type": "delay_var",
+          "var": "zap_jump_delay_ms",
+          "default_ms": 180
+        }
+      ],
+      "stage1_repeat_while_held": false,
+      "stage2": [
+        {
+          "type": "press",
+          "key": "shift"
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "press",
+          "key": "backward"
+        },
+        {
+          "type": "delay",
+          "ms": 1
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 300
+        },
+        {
+          "type": "release",
+          "key": "backward"
+        },
+        {
+          "type": "delay",
+          "ms": 75
+        },
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 5
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 1
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "release",
+          "key": "shift"
+        }
+      ],
+      "stage2_repeat_while_held": false,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "horse_dash_staged",
+      "name": "Horse Dash (2-Stage)",
+      "enabled": false,
+      "hotkey": [],
+      "type": "staged",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "press",
+          "key": "air_roll_left"
+        },
+        {
+          "type": "delay",
+          "ms": 75
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay_var",
+          "var": "horse_dash_car_angle",
+          "default_ms": 35
+        },
+        {
+          "type": "release",
+          "key": "air_roll_left"
+        },
+        {
+          "type": "delay_var",
+          "var": "horse_dash_car_angle",
+          "default_ms": 35
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 10
+        },
+        {
+          "type": "delay_var",
+          "var": "horse_dash_time_betwwen_stages",
+          "default_ms": 924
+        }
+      ],
+      "stage1_repeat_while_held": false,
+      "stage2": [
+        {
+          "type": "press",
+          "key": "backward"
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay_var",
+          "var": "horse_dash_dashing_speed",
+          "default_ms": 150
+        },
+        {
+          "type": "release",
+          "key": "backward"
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 10
+        },
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "delay_var",
+          "var": "horse_dash_dashing_speed",
+          "default_ms": 150
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay",
+          "ms": 40
+        }
+      ],
+      "stage2_repeat_while_held": true,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "stall_both",
+      "name": "Stall (Both)",
+      "enabled": false,
+      "hotkey": [
+        "gamepad_dpad_right"
+      ],
+      "type": "conditional",
+      "left": "stall (left)",
+      "right": "stall (right)",
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "OLD - wall_dash_right",
+      "name": "OLD - Wall Dash Right",
+      "enabled": false,
+      "hotkey": [],
+      "type": "simple",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "press",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 15
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "release",
+          "key": "air_steer_right"
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay_var",
+          "var": "repeat_delay_ms",
+          "default_ms": 100
+        }
+      ],
+      "stage1_repeat_while_held": true,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "OLD - wall_dash_left",
+      "name": "OLD - Wall Dash Left",
+      "enabled": false,
+      "hotkey": [],
+      "type": "simple",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "press",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 15
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "release",
+          "key": "air_steer_left"
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "delay_var",
+          "var": "repeat_delay_ms",
+          "default_ms": 100
+        }
+      ],
+      "stage1_repeat_while_held": true,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "pop-resets",
+      "name": "Pop Resets",
+      "enabled": false,
+      "hotkey": [],
+      "type": "simple",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "press",
+          "key": "air_roll_right"
+        },
+        {
+          "type": "delay",
+          "ms": 15
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 1
+        },
+        {
+          "type": "release",
+          "key": "air_roll_right"
+        }
+      ],
+      "stage1_repeat_while_held": false,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "pop-resets-right",
+      "name": "Pop Resets Right",
+      "enabled": false,
+      "hotkey": [],
+      "type": "simple",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "press",
+          "key": "air_roll_right"
+        },
+        {
+          "type": "delay",
+          "ms": 15
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 1
+        },
+        {
+          "type": "release",
+          "key": "air_roll_right"
+        }
+      ],
+      "stage1_repeat_while_held": false,
+      "humanize": false,
+      "profile": "rocket_league"
+    },
+    {
+      "id": "pop-resets-left",
+      "name": "Pop Resets Left",
+      "enabled": false,
+      "hotkey": [],
+      "type": "simple",
+      "stage1": [
+        {
+          "type": "press",
+          "key": "move_forward"
+        },
+        {
+          "type": "press",
+          "key": "air_roll_left"
+        },
+        {
+          "type": "delay",
+          "ms": 15
+        },
+        {
+          "type": "press",
+          "key": "jump"
+        },
+        {
+          "type": "release",
+          "key": "jump"
+        },
+        {
+          "type": "release",
+          "key": "move_forward"
+        },
+        {
+          "type": "delay",
+          "ms": 1
+        },
+        {
+          "type": "release",
+          "key": "air_roll_left"
+        }
+      ],
+      "stage1_repeat_while_held": false,
+      "humanize": false,
+      "profile": "rocket_league"
+    }
+  ],
+  "profiles": [
+    {
+      "id": "global",
+      "name": "Global",
+      "exes": [],
+      "enabled": true,
+      "mappings": {}
+    },
+    {
+      "id": "rocket_league",
+      "name": "Rocket League",
+      "exes": [
+        "RocketLeague.exe"
+      ],
+      "enabled": true,
+      "mappings": {
+        "jump": "comma",
+        "boost": "period",
+        "move_forward": "w",
+        "backward": "s",
+        "air_steer_left": "a",
+        "air_steer_right": "d",
+        "air_roll_left": "q",
+        "air_roll_right": "e",
+        "powerslide": "shift"
+      }
+    }
+  ]
+}
