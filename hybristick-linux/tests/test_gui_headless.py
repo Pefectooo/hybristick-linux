@@ -1,0 +1,196 @@
+"""Headless PyQt6 GUI verification and screenshot generator for visual inspection."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from PyQt6.QtWidgets import QApplication
+
+from gui import MainWindow, format_proton_launch_env, load_stylesheet
+from input_worker import GamepadInfo, InputWorker
+from profiles import ProfileManager
+
+
+class TestGuiHeadless(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.app = QApplication.instance() or QApplication([])
+        css = load_stylesheet()
+        if css:
+            cls.app.setStyleSheet(css)
+
+    def _pump(self, count: int = 8) -> None:
+        for _ in range(count):
+            self.app.processEvents()
+
+    def test_tabs_controls_and_screenshots(self) -> None:
+        self.assertEqual(
+            format_proton_launch_env(0x045E, 0x028E),
+            "SDL_GAMECONTROLLER_IGNORE_DEVICES=0x045e/0x028e SDL_JOYSTICK_HIDAPI=0",
+        )
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as shot_tmp:
+            screenshot_dir = Path(shot_tmp)
+            from macros.config import ConfigManager as MacroConfigManager
+            from macros.engine import MacroEngine
+            from macros.uinput_out import MockVirtualInput
+
+            mgr = ProfileManager(config_dir=Path(tmp))
+            macro_cfg = MacroConfigManager(config_path=Path(tmp) / "macros.json")
+            macro_engine = MacroEngine(config=macro_cfg, virtual_input=MockVirtualInput())
+            worker = InputWorker(active=True, exclusive_grab=True)
+            with patch("gui.list_gamepads", return_value=[]):
+                win = MainWindow(
+                    worker=worker,
+                    profile_manager=mgr,
+                    macro_config=macro_cfg,
+                    macro_engine=macro_engine,
+                    enable_tray=False,
+                )
+            win.show()
+            self._pump(12)
+
+            # Simulate a 45° diagonal stick push so both dots, trail, and boost zone shine clearly.
+            win._on_simulated_raw(0.45, 0.45, True)
+            win._on_ui_tick()
+            win._on_simulated_raw(0.60, 0.60, True)
+            win._on_ui_tick()
+            win._on_simulated_raw(0.707, 0.707, True)
+            win._on_ui_tick()
+            self._pump(6)
+
+            # Tab 1: Deadzone & Shape (no controller detected)
+            win.tab_bar.set_current_key("deadzone", emit=True)
+            self._pump(6)
+            self.assertEqual(win.tab_stack.currentIndex(), 0)
+            self.assertFalse(win.copy_proton_btn.isEnabled())
+            win.grab().save(str(screenshot_dir / "tab_deadzone.png"))
+
+            # Inject mock Xbox 360 physical pad, click Copy Proton Launch Env, and screenshot
+            mock_pad = GamepadInfo(
+                path="/dev/input/event5",
+                name="Xbox 360 Controller",
+                phys="usb-0",
+                vendor=0x045E,
+                product=0x028E,
+            )
+            win._set_detected_devices([mock_pad])
+            self._pump(4)
+            self.assertEqual(win.vid_pid_pill.text(), "0x045e/0x028e")
+            self.assertTrue(win.copy_proton_btn.isEnabled())
+            win.copy_proton_btn.click()
+            self._pump(6)
+            self.assertEqual(
+                QApplication.clipboard().text(),
+                "SDL_GAMECONTROLLER_IGNORE_DEVICES=0x045e/0x028e SDL_JOYSTICK_HIDAPI=0",
+            )
+            self.assertTrue(win.proton_copy_feedback.isVisible())
+            self.assertEqual(
+                win.proton_copy_feedback.text(),
+                "Copied! Paste into Heroic / Steam Launch Options",
+            )
+            win.grab().save(str(screenshot_dir / "tab_deadzone_proton_fix.png"))
+
+            # Tab 2: Response Curve (load Freestyle to showcase custom Bezier spline)
+            win.load_profile_by_name("Freestyle Aggressive")
+            win.tab_bar.set_current_key("curve", emit=True)
+            win._on_ui_tick()
+            self._pump(6)
+            self.assertEqual(win.tab_stack.currentIndex(), 1)
+            win.grab().save(str(screenshot_dir / "tab_curve.png"))
+
+            # Tab 3: Smoothing & Axes (default Cardinal Axis Snap OFF)
+            win.tab_bar.set_current_key("smoothing", emit=True)
+            self._pump(6)
+            self.assertEqual(win.tab_stack.currentIndex(), 2)
+            self.assertFalse(win.cardinal_snap_toggle.isChecked())
+            self.assertFalse(win.cardinal_thresh_slider.isEnabled())
+            self.assertEqual(win.cardinal_snap_pill.text(), "OFF")
+            win.grab().save(str(screenshot_dir / "tab_smoothing.png"))
+
+            # Enable Cardinal Axis Snap, adjust sliders, test horizontal rim stall snap
+            win.cardinal_snap_toggle.setChecked(True)
+            win.cardinal_thresh_slider.set_value(0.82, emit=True)
+            win.cardinal_h_slider.set_value(7.5, emit=True)
+            win.cardinal_v_slider.set_value(4.5, emit=True)
+            self.assertTrue(win.cardinal_thresh_slider.isEnabled())
+            self.assertEqual(win.cardinal_snap_pill.text(), "ACTIVE")
+            win._on_simulated_raw(0.95, 0.05, True)
+            win._on_ui_tick()
+            self._pump(6)
+            self.assertIn(", +0.00", win.badge_out._value.text())
+            win.grab().save(str(screenshot_dir / "tab_smoothing_cardinal.png"))
+
+            # Tab 4: Macros (all 24 Rocket League macros loaded)
+            win.tab_bar.set_current_key("macros", emit=True)
+            self._pump(6)
+            self.assertEqual(win.tab_stack.currentIndex(), 3)
+            self.assertIsNotNone(win.macro_tab)
+            self.assertEqual(len(win.macro_tab._bind_buttons), 24)
+            # Instant search & filter toggles card visibility without recreating widgets
+            win.macro_tab.search_edit.setText("musty")
+            self._pump(2)
+            visible_cards = [e for e in win.macro_tab._macro_cards if e["card"].isVisible()]
+            self.assertEqual(len(visible_cards), 1)
+            win.macro_tab.search_edit.setText("")
+            self._pump(2)
+            # Record hotkey saves cleanly as a list of tokens
+            win.macro_tab.record_key_edit.setText("ctrl, shift, f9")
+            win.macro_tab._on_record_hotkey_edited()
+            self.assertEqual(macro_cfg.get_settings()["record_hotkey"], ["ctrl", "shift", "f9"])
+            win.grab().save(str(screenshot_dir / "tab_macros.png"))
+
+            # Right stick banner stays hidden on Macros tab even when Right Stick is selected
+            win.stick_selector.set_current_key("right", emit=True)
+            self._pump(4)
+            self.assertFalse(win.right_stick_banner.isVisible())
+            win.stick_selector.set_current_key("left", emit=True)
+            self._pump(4)
+
+            # Tab 5: Profiles
+            win.tab_bar.set_current_key("profiles", emit=True)
+            self._pump(6)
+            self.assertEqual(win.tab_stack.currentIndex(), 4)
+            win.grab().save(str(screenshot_dir / "tab_profiles.png"))
+
+            # Exercise Right Stick toggle & verify cards disable/enable cleanly
+            win.tab_bar.set_current_key("deadzone", emit=True)
+            win.stick_selector.set_current_key("right", emit=True)
+            self._pump(4)
+            self.assertFalse(win._inner_card.isEnabled())
+            self.assertTrue(win.right_stick_banner.isVisible())
+            win.right_enable_toggle.setChecked(True)
+            self._pump(4)
+            self.assertTrue(win._inner_card.isEnabled())
+
+            # Exercise curve drag signal
+            win._on_curve_points_dragged(((0.25, 0.18), (0.50, 0.50), (0.75, 0.86)))
+            self.assertEqual(win._right_cfg.curve_mode, "custom")
+
+            macro_engine.stop_all_macros()
+            win.quit_application()
+            worker.close_fds()
+
+            for fname in (
+                "tab_deadzone.png",
+                "tab_deadzone_proton_fix.png",
+                "tab_curve.png",
+                "tab_smoothing.png",
+                "tab_smoothing_cardinal.png",
+                "tab_macros.png",
+                "tab_profiles.png",
+            ):
+                p = screenshot_dir / fname
+                self.assertTrue(p.exists(), f"Missing screenshot {p}")
+                self.assertGreater(p.stat().st_size, 15_000, f"Screenshot unexpectedly small: {p}")
+
+
+if __name__ == "__main__":
+    unittest.main()

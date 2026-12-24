@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <radialGradient id="bgGlow" cx="50%" cy="50%" r="58%">
+      <stop offset="0%" stop-color="#191D28"/>
+      <stop offset="100%" stop-color="#0B0C10"/>
+    </radialGradient>
+    <filter id="crimsonGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="3.2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="cyanGlow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="2.2" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- Obsidian Rounded Card -->
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bgGlow)" stroke="#232734" stroke-width="2.5"/>
+
+  <!-- Subtle diagonal and axis crosshairs -->
+  <g stroke="#00E5FF" stroke-opacity="0.24" stroke-width="1.5">
+    <line x1="64" y1="22" x2="64" y2="106"/>
+    <line x1="22" y1="64" x2="106" y2="64"/>
+  </g>
+  <g stroke="#00E5FF" stroke-opacity="0.16" stroke-width="1.2" stroke-dasharray="4 4">
+    <line x1="28" y1="28" x2="100" y2="100"/>
+    <line x1="100" y1="28" x2="28" y2="100"/>
+  </g>
+
+  <!-- Reference outer circle -->
+  <circle cx="64" cy="64" r="38" fill="none" stroke="#303647" stroke-width="1.5" stroke-dasharray="3 3"/>
+
+  <!-- Hybrid square outer boundary -->
+  <rect x="24" y="24" width="80" height="80" rx="20" fill="#FF2E4C" fill-opacity="0.06"
+        stroke="#FF2E4C" stroke-width="3.2" filter="url(#crimsonGlow)"/>
+
+  <!-- Inner deadzone circle -->
+  <circle cx="64" cy="64" r="14" fill="#00E5FF" fill-opacity="0.08"
+          stroke="#00E5FF" stroke-opacity="0.7" stroke-width="1.8"/>
+
+  <!-- Raw input dot -->
+  <line x1="64" y1="64" x2="90" y2="38" stroke="#2D3344" stroke-width="1.8"/>
+  <circle cx="84" cy="44" r="5" fill="#00E5FF" fill-opacity="0.75" filter="url(#cyanGlow)"/>
+
+  <!-- Processed output dot -->
+  <circle cx="94" cy="34" r="7.5" fill="#FF2E4C" filter="url(#crimsonGlow)"/>
+  <circle cx="94" cy="34" r="3" fill="#FFFFFF"/>
+</svg>
