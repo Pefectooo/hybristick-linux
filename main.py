@@ -90,9 +90,14 @@ def main(argv: list[str] | None = None) -> int:
         on_event=_on_macro_event,
         get_active_profiles=_get_active_macro_profiles,
     )
-    # Bridge physical gamepad button/D-pad events & left-stick X directly from InputWorker.
+    # Bridge physical gamepad button/D-pad events, left-stick X, and macro stick neutralization.
     macro_engine.attach_input_monitor(worker)  # type: ignore[arg-type]
+    macro_engine.set_active_macro_callback(worker.set_macro_stick_suppress)
     worker.set_button_callback(macro_engine.handle_key_event)
+    worker.set_macro_hooks(
+        should_swallow=macro_engine.should_swallow_gamepad_token,
+        should_pre_suppress=macro_engine.should_pre_suppress_stick,
+    )
 
     # Guarantee physical controller ungrab & macro key release on exit, signals, or crash.
     def _cleanup() -> None:

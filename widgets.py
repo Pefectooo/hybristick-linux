@@ -563,6 +563,7 @@ class StickVisualizerWidget(QWidget):
         self._out_x = 0.0
         self._out_y = 0.0
         self._stall_suppressed = False
+        self._macro_suppressed = False
         self._trail: deque[tuple[float, float]] = deque(maxlen=22)
 
         self._dragging = False
@@ -622,6 +623,11 @@ class StickVisualizerWidget(QWidget):
     def set_stall_suppressed(self, suppressed: bool) -> None:
         if bool(suppressed) != self._stall_suppressed:
             self._stall_suppressed = bool(suppressed)
+            self.update()
+
+    def set_macro_suppressed(self, suppressed: bool) -> None:
+        if bool(suppressed) != self._macro_suppressed:
+            self._macro_suppressed = bool(suppressed)
             self.update()
 
     def set_state(self, raw_x: float, raw_y: float, out_x: float, out_y: float) -> None:
@@ -908,7 +914,14 @@ class StickVisualizerWidget(QWidget):
         p.setPen(QColor("#8C96B0"))
         p.drawText(QRectF(rect.left() + 58, leg_y, 34, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "OUT")
 
-        if self._stall_suppressed:
+        if self._macro_suppressed:
+            pill_r = QRectF(center.x() - 46, leg_y, 92, 15)
+            p.setPen(QPen(QColor("#00E5FF"), 1.0))
+            p.setBrush(QColor(0, 229, 255, 42))
+            p.drawRoundedRect(pill_r, 4, 4)
+            p.setPen(QColor("#7BF2FF"))
+            p.drawText(pill_r, Qt.AlignmentFlag.AlignCenter, "MACRO LOCK")
+        elif self._stall_suppressed:
             pill_r = QRectF(center.x() - 44, leg_y, 88, 15)
             p.setPen(QPen(QColor("#FF2E4C"), 1.0))
             p.setBrush(QColor(255, 46, 76, 48))

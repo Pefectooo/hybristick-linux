@@ -889,6 +889,45 @@ class MacroTabWidget(QWidget):
         self.sound_toggle.toggled.connect(self._on_sound_toggled)
         snd_row.addWidget(self.sound_toggle)
         gl.addLayout(snd_row)
+
+        sup_row = QHBoxLayout()
+        sup_text = QVBoxLayout()
+        sup_text.setSpacing(1)
+        sup_lbl = QLabel("Neutralize Left Stick During Macros", gen_card)
+        sup_lbl.setObjectName("ControlLabel")
+        sup_sub = QLabel(
+            "Zeros virtual Left Stick (0, 0) while a KBM macro runs so Speedflip/Stall work identically to keyboard.",
+            gen_card,
+        )
+        sup_sub.setObjectName("MutedText")
+        sup_sub.setWordWrap(True)
+        sup_text.addWidget(sup_lbl)
+        sup_text.addWidget(sup_sub)
+        sup_row.addLayout(sup_text, 1)
+        self.suppress_stick_toggle = ToggleSwitch(gen_card)
+        self.suppress_stick_toggle.toggled.connect(self._on_suppress_stick_toggled)
+        sup_row.addWidget(self.suppress_stick_toggle)
+        gl.addLayout(sup_row)
+
+        sw_row = QHBoxLayout()
+        sw_text = QVBoxLayout()
+        sw_text.setSpacing(1)
+        sw_lbl = QLabel("Swallow Macro Hotkey Buttons", gen_card)
+        sw_lbl.setObjectName("ControlLabel")
+        sw_sub = QLabel(
+            "Hides macro-bound gamepad buttons (e.g. RB) from the virtual pad so they don't double-fire in-game.",
+            gen_card,
+        )
+        sw_sub.setObjectName("MutedText")
+        sw_sub.setWordWrap(True)
+        sw_text.addWidget(sw_lbl)
+        sw_text.addWidget(sw_sub)
+        sw_row.addLayout(sw_text, 1)
+        self.swallow_btns_toggle = ToggleSwitch(gen_card)
+        self.swallow_btns_toggle.toggled.connect(self._on_swallow_btns_toggled)
+        sw_row.addWidget(self.swallow_btns_toggle)
+        gl.addLayout(sw_row)
+
         layout.addWidget(gen_card)
 
         # Delay vars card
@@ -1037,6 +1076,14 @@ class MacroTabWidget(QWidget):
             self.sound_toggle.blockSignals(True)
             self.sound_toggle.setChecked(bool(settings.get("sound_cues", True)))
             self.sound_toggle.blockSignals(False)
+
+            self.suppress_stick_toggle.blockSignals(True)
+            self.suppress_stick_toggle.setChecked(bool(settings.get("suppress_stick_during_macro", True)))
+            self.suppress_stick_toggle.blockSignals(False)
+
+            self.swallow_btns_toggle.blockSignals(True)
+            self.swallow_btns_toggle.setChecked(bool(settings.get("swallow_macro_buttons", True)))
+            self.swallow_btns_toggle.blockSignals(False)
 
             self.stage2_spin.blockSignals(True)
             self.stage2_spin.setValue(int(settings.get("stage2_window_ms", 100)))
@@ -1400,6 +1447,16 @@ class MacroTabWidget(QWidget):
         if self._syncing:
             return
         self._cfg.update_settings({"sound_cues": bool(checked)})
+
+    def _on_suppress_stick_toggled(self, checked: bool) -> None:
+        if self._syncing:
+            return
+        self._cfg.update_settings({"suppress_stick_during_macro": bool(checked)})
+
+    def _on_swallow_btns_toggled(self, checked: bool) -> None:
+        if self._syncing:
+            return
+        self._cfg.update_settings({"swallow_macro_buttons": bool(checked)})
 
     def _on_external_state_change(self, listening: bool) -> None:
         self._syncing = True

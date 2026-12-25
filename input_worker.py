@@ -173,6 +173,7 @@ class TelemetrySnapshot:
     error_message: str = ""
     timestamp_ns: int = 0
     stall_suppressed: bool = False
+    macro_suppressed: bool = False
 
 
 def _make_absinfo(value: int, min_val: int, max_val: int) -> Any:
@@ -417,6 +418,15 @@ class InputWorker:
         self._capturing_button: bool = False
         self._captured_button: tuple[int, str] | None = None
 
+        # Macro controller-parity hooks (neutralize Left Stick & swallow macro hotkey buttons).
+        self._on_should_swallow: Callable[[str], bool] | None = None
+        self._on_should_pre_suppress: Callable[[str], bool] | None = None
+        self._macro_stick_suppressed: bool = False
+        self._macro_suppress_prev: bool = False
+        self._swallowed_buttons: set[int] = set()
+        self._swallowed_hat_x: bool = False
+        self._swallowed_hat_y: bool = False
+
         self._snapshot = TelemetrySnapshot(
             active=self._active,
             timestamp_ns=time.monotonic_ns(),
@@ -425,6 +435,24 @@ class InputWorker:
     def set_button_callback(self, callback: Callable[[str, bool], None] | None) -> None:
         """Attach or replace the macro engine gamepad button transition callback."""
         self._on_button_event = callback
+
+    def set_macro_hooks(
+        self,
+        *,
+        should_swallow: Callable[[str], bool] | None = None,
+        should_pre_suppress: Callable[[str], bool] | None = None,
+    ) -> None:
+        """Attach fast O(1) MacroEngine predicates for button swallowing and pre-SYN stick zeroing."""
+        self._on_should_swallow = should_swallow
+        self._on_should_pre_suppress = should_pre_suppress
+
+    def set_macro_stick_suppress(self, suppressed: bool) -> None:
+        """Enable or release macro-driven Left Stick neutralization and wake the worker immediately."""
+        want = bool(suppressed)
+        if want == self._macro_stick_suppressed:
+            return
+        self._macro_stick_suppressed = want
+        self._wake()
 
     def get_left_stick_x(self) -> float:
         """Return latest normalized raw left-stick X coordinate (for conditional macros)."""
@@ -606,6 +634,11 @@ class InputWorker:
         self._stall_until_s = 0.0
         self._stall_btn_held = False
         self._stall_active_prev = False
+        self._macro_stick_suppressed = False
+        self._macro_suppress_prev = False
+        self._swallowed_buttons.clear()
+        self._swallowed_hat_x = False
+        self._swallowed_hat_y = False
         self._prev_hat_x = 0
         self._prev_hat_y = 0
         for key in self._dpad_state:
@@ -773,6 +806,7 @@ class InputWorker:
             error_message=error_message,
             timestamp_ns=now_ns,
             stall_suppressed=suppressed,
+            macro_suppressed=self._macro_stick_suppressed if self._device is not None else False,
         )
 
     def _emit_sticks(
@@ -792,7 +826,12 @@ class InputWorker:
             )
             stall_now = self._is_stall_suppressed(cfg)
             self._stall_active_prev = stall_now
-            if stall_now:
+            macro_now = self._macro_stick_suppressed
+            self._macro_suppress_prev = macro_now
+            if macro_now:
+                olx = 0.0
+                oly = 0.0
+            elif stall_now:
                 oly = 0.0
                 if cfg.stall_suppressor.mode == "xy":
                     olx = 0.0
@@ -894,10 +933,10 @@ class InputWorker:
                     other_dirty = True
                 elif ev_code in (ABS_HAT0X, ABS_HAT0Y):
                     hat_v = -1 if ev_val < 0 else (1 if ev_val > 0 else 0)
-                    if ui is not None:
-                        ui.write(EV_ABS, ev_code, hat_v)
-                    other_dirty = True
+                    swallow_hat = False
                     if has_macro_cb:
+                        sw_fn = self._on_should_swallow
+                        pre_fn = self._on_should_pre_suppress
                         if ev_code == ABS_HAT0X:
                             prev = self._prev_hat_x
                             self._prev_hat_x = hat_v
@@ -907,9 +946,26 @@ class InputWorker:
                                 elif prev == 1:
                                     pending_macro_events.append(("gamepad_dpad_right", False))
                                 if hat_v == -1:
-                                    pending_macro_events.append(("gamepad_dpad_left", True))
+                                    tok_hat = "gamepad_dpad_left"
+                                    pending_macro_events.append((tok_hat, True))
+                                    if pre_fn is not None and pre_fn(tok_hat):
+                                        self._macro_stick_suppressed = True
+                                        left_dirty = True
+                                    if sw_fn is not None and sw_fn(tok_hat):
+                                        self._swallowed_hat_x = True
+                                        swallow_hat = True
                                 elif hat_v == 1:
-                                    pending_macro_events.append(("gamepad_dpad_right", True))
+                                    tok_hat = "gamepad_dpad_right"
+                                    pending_macro_events.append((tok_hat, True))
+                                    if pre_fn is not None and pre_fn(tok_hat):
+                                        self._macro_stick_suppressed = True
+                                        left_dirty = True
+                                    if sw_fn is not None and sw_fn(tok_hat):
+                                        self._swallowed_hat_x = True
+                                        swallow_hat = True
+                                elif self._swallowed_hat_x:
+                                    self._swallowed_hat_x = False
+                                    swallow_hat = True
                         else:
                             prev = self._prev_hat_y
                             self._prev_hat_y = hat_v
@@ -919,9 +975,30 @@ class InputWorker:
                                 elif prev == 1:
                                     pending_macro_events.append(("gamepad_dpad_down", False))
                                 if hat_v == -1:
-                                    pending_macro_events.append(("gamepad_dpad_up", True))
+                                    tok_hat = "gamepad_dpad_up"
+                                    pending_macro_events.append((tok_hat, True))
+                                    if pre_fn is not None and pre_fn(tok_hat):
+                                        self._macro_stick_suppressed = True
+                                        left_dirty = True
+                                    if sw_fn is not None and sw_fn(tok_hat):
+                                        self._swallowed_hat_y = True
+                                        swallow_hat = True
                                 elif hat_v == 1:
-                                    pending_macro_events.append(("gamepad_dpad_down", True))
+                                    tok_hat = "gamepad_dpad_down"
+                                    pending_macro_events.append((tok_hat, True))
+                                    if pre_fn is not None and pre_fn(tok_hat):
+                                        self._macro_stick_suppressed = True
+                                        left_dirty = True
+                                    if sw_fn is not None and sw_fn(tok_hat):
+                                        self._swallowed_hat_y = True
+                                        swallow_hat = True
+                                elif self._swallowed_hat_y:
+                                    self._swallowed_hat_y = False
+                                    swallow_hat = True
+                    if not swallow_hat:
+                        if ui is not None:
+                            ui.write(EV_ABS, ev_code, hat_v)
+                        other_dirty = True
 
             elif ev_type == EV_KEY:
                 # One-shot capture listener for "Click to Bind Gamepad Button...".
@@ -929,14 +1006,27 @@ class InputWorker:
                     self._captured_button = (ev_code, button_code_name(ev_code))
                     self._capturing_button = False
 
+                swallow = False
+
                 # Queue physical gamepad button transitions (ignore repeat=2) for post-SYN dispatch
                 # so virtual controller uinput writes are never delayed by macro engine logic.
                 if has_macro_cb and (ev_val == 0 or ev_val == 1) and _ECODE_TO_TOKEN is not None:
                     tok = _ECODE_TO_TOKEN(ev_code)
                     if tok:
                         pending_macro_events.append((tok, ev_val == 1))
+                        if ev_val == 1:
+                            pre_fn = self._on_should_pre_suppress
+                            if pre_fn is not None and pre_fn(tok):
+                                self._macro_stick_suppressed = True
+                                left_dirty = True
+                            sw_fn = self._on_should_swallow
+                            if sw_fn is not None and sw_fn(tok):
+                                self._swallowed_buttons.add(ev_code)
+                                swallow = True
+                        elif ev_code in self._swallowed_buttons:
+                            self._swallowed_buttons.discard(ev_code)
+                            swallow = True
 
-                swallow = False
                 if stall.enabled and stall.button_code >= 0 and ev_code == stall.button_code:
                     if ev_val == 1:
                         self._stall_btn_held = True
@@ -945,7 +1035,7 @@ class InputWorker:
                     elif ev_val == 0:
                         self._stall_btn_held = False
                         left_dirty = True
-                    swallow = stall.swallow_button
+                    swallow = swallow or stall.swallow_button
 
                 if swallow:
                     continue
@@ -1042,6 +1132,11 @@ class InputWorker:
                 cfg = self._config
                 stall_now = self._is_stall_suppressed(cfg) if (self._device is not None and self._active) else False
                 stall_transition = self._stall_active_prev and not stall_now
+                macro_transition = (
+                    self._device is not None
+                    and self._active
+                    and (self._macro_stick_suppressed != self._macro_suppress_prev)
+                )
                 smoothing_pending = (
                     self._device is not None
                     and self._active
@@ -1055,7 +1150,7 @@ class InputWorker:
                         )
                     )
                 )
-                if stall_transition:
+                if stall_transition or macro_transition:
                     timeout = 0.0
                 elif stall_now:
                     rem = self._stall_until_s - time.perf_counter()
@@ -1102,6 +1197,7 @@ class InputWorker:
                     cfg_now = self._config
                     stall_after = self._is_stall_suppressed(cfg_now) if self._active else False
                     emit_left_expire = self._stall_active_prev and not stall_after
+                    emit_left_macro = self._active and (self._macro_stick_suppressed != self._macro_suppress_prev)
                     emit_left_smooth = self._active and self._left_proc.needs_convergence_tick(
                         self._raw_lx, self._raw_ly, cfg_now.left
                     )
@@ -1112,20 +1208,25 @@ class InputWorker:
                             self._raw_rx, self._raw_ry, cfg_now.right
                         )
                     )
-                    if emit_left_expire or emit_left_smooth or emit_right_smooth:
+                    if emit_left_expire or emit_left_macro or emit_left_smooth or emit_right_smooth:
                         now_ns = time.monotonic_ns()
                         dt_s = 0.002 if self._last_syn_ns == 0 else (now_ns - self._last_syn_ns) * 1e-9
                         self._last_syn_ns = now_ns
                         self._emit_sticks(
                             cfg=cfg_now,
                             dt_s=dt_s,
-                            emit_left=emit_left_expire or emit_left_smooth,
+                            emit_left=emit_left_expire or emit_left_macro or emit_left_smooth,
                             emit_right=emit_right_smooth,
                             should_write_uinput=self._active and (self._uinput is not None),
                             t_start_ns=time.perf_counter_ns(),
                         )
                         self._publish_snapshot(error_message=err)
-                    elif self._packet_times or self._snapshot.polling_hz > 0.0 or self._snapshot.stall_suppressed != stall_after:
+                    elif (
+                        self._packet_times
+                        or self._snapshot.polling_hz > 0.0
+                        or self._snapshot.stall_suppressed != stall_after
+                        or self._snapshot.macro_suppressed != self._macro_stick_suppressed
+                    ):
                         # Keep rolling polling Hz decaying smoothly to 0 when idle without spinning when already 0.
                         self._publish_snapshot(error_message=err)
         finally:

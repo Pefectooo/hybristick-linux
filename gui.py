@@ -1929,6 +1929,7 @@ class MainWindow(QMainWindow):
             ox, oy = snap.out_rx, -snap.out_ry
 
         self.visualizer.set_stall_suppressed(snap.stall_suppressed and self._editing_stick == "left")
+        self.visualizer.set_macro_suppressed(snap.macro_suppressed and self._editing_stick == "left")
         self.visualizer.set_state(rx, ry, ox, oy)
 
         # Plot exact Stage 1 -> Stage 2 curve operating point so the dot rides directly on the curve.

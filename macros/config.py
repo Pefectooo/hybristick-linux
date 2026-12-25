@@ -126,6 +126,8 @@ class ConfigManager:
         settings.setdefault("tray_hint_shown", True)
         settings.setdefault("autostart", False)
         settings.setdefault("only_when_rl_focused", False)
+        settings.setdefault("suppress_stick_during_macro", True)
+        settings.setdefault("swallow_macro_buttons", True)
         data.setdefault("macros", [])
         profiles = data.setdefault("profiles", [])
         if not any(p.get("id") == "global" for p in profiles):

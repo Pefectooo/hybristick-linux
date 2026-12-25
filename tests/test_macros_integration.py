@@ -109,11 +109,18 @@ class _FakeDevice:
 
 
 class _FakeUInput:
-    def write(self, _t: int, _c: int, _v: int) -> None:
-        pass
+    def __init__(self) -> None:
+        self.writes: list[tuple[int, int, int]] = []
+        self.syn_count = 0
+        self._lock = threading.Lock()
+
+    def write(self, t: int, c: int, v: int) -> None:
+        with self._lock:
+            self.writes.append((t, c, v))
 
     def syn(self) -> None:
-        pass
+        with self._lock:
+            self.syn_count += 1
 
     def close(self) -> None:
         pass
@@ -306,6 +313,101 @@ class TestMacrosIntegration(unittest.TestCase):
                 time.sleep(0.01)
             self.assertIn(("press", "d"), out.events)
             engine.stop_all_macros()
+
+    def test_controller_speedflip_neutralizes_stick_and_swallows_trigger_button(self) -> None:
+        """Pressing RB while tilting Left Stick forward neutralizes virtual (X, Y) to (0, 0)
+        and swallows RB so Speedflip behaves identically to keyboard execution, then restores stick."""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = MacroConfigManager(config_path=Path(tmp) / "macros.json")
+            out = MockVirtualInput()
+            release_gate = threading.Event()
+            entered_macro = threading.Event()
+
+            def _gated_sleep(ms: float, stop_ev=None) -> bool:
+                entered_macro.set()
+                release_gate.wait(timeout=2.0)
+                return not (stop_ev is not None and stop_ev.is_set())
+
+            engine = MacroEngine(
+                config=cfg,
+                virtual_input=out,
+                get_active_profiles=lambda: ["global", "rocket_league"],
+                sleep_fn=_gated_sleep,
+            )
+            dev = _FakeDevice()
+            ui = _FakeUInput()
+            worker = InputWorker(
+                device_factory=lambda _p: dev,
+                uinput_factory=lambda: ui,
+                exclusive_grab=True,
+                active=True,
+            )
+            engine.attach_input_monitor(worker)  # type: ignore[arg-type]
+            engine.set_active_macro_callback(worker.set_macro_stick_suppress)
+            worker.set_button_callback(engine.handle_key_event)
+            worker.set_macro_hooks(
+                should_swallow=engine.should_swallow_gamepad_token,
+                should_pre_suppress=engine.should_pre_suppress_stick,
+            )
+            worker.start()
+            worker.set_device("/dev/input/event99")
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not worker.get_snapshot().uinput_ready:
+                time.sleep(0.01)
+
+            # 1. User drives forward holding Left Stick tilted forward/right
+            dev.push(
+                [
+                    _FakeEvent(EV_ABS, ABS_X, 8000),
+                    _FakeEvent(EV_ABS, ABS_Y, -32768),
+                    _FakeEvent(EV_SYN, SYN_REPORT, 0),
+                ]
+            )
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and worker.get_snapshot().out_ly > -0.5:
+                time.sleep(0.01)
+            self.assertLess(worker.get_snapshot().out_ly, -0.9)
+
+            # 2. User presses RB (BTN_TR) to execute Speed Flip Right while still holding Left Stick
+            ui.writes.clear()
+            dev.push(
+                [
+                    _FakeEvent(EV_KEY, BTN_TR, 1),
+                    _FakeEvent(EV_SYN, SYN_REPORT, 0),
+                ]
+            )
+            self.assertTrue(entered_macro.wait(timeout=2.0), "Speed Flip macro did not start")
+
+            # Virtual Left Stick must be neutralized to (0.0, 0.0) and BTN_TR swallowed
+            snap_mid = worker.get_snapshot()
+            self.assertTrue(snap_mid.macro_suppressed)
+            self.assertEqual(snap_mid.out_lx, 0.0)
+            self.assertEqual(snap_mid.out_ly, 0.0)
+            self.assertFalse(any(t == EV_KEY and c == BTN_TR for t, c, _v in ui.writes))
+            self.assertIn((EV_ABS, ABS_X, 0), ui.writes)
+            self.assertIn((EV_ABS, ABS_Y, 0), ui.writes)
+
+            # 3. Allow macro to finish -> Left Stick must automatically restore to held forward tilt
+            release_gate.set()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and (
+                worker.get_snapshot().macro_suppressed or worker.get_snapshot().out_ly > -0.5
+            ):
+                time.sleep(0.01)
+
+            snap_after = worker.get_snapshot()
+            self.assertFalse(snap_after.macro_suppressed)
+            self.assertLess(snap_after.out_ly, -0.9)
+            self.assertIn(("press", "comma"), out.events)
+            self.assertIn(("press", "d"), out.events)
+            self.assertIn(("press", "w"), out.events)
+            self.assertIn(("press", "s"), out.events)
+            self.assertIn(("press", "e"), out.events)
+
+            engine.stop_all_macros()
+            worker.stop()
+            worker.close_fds()
 
 
 if __name__ == "__main__":
