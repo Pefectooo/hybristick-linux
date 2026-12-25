@@ -74,7 +74,7 @@ from widgets import (
     create_app_icon,
 )
 
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 APP_DIR = Path(__file__).resolve().parent
 ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
 CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
