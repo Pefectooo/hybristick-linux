@@ -118,8 +118,26 @@ find_running_pids() {
 }
 
 RUNNING_PIDS="$(find_running_pids || true)"
+STALE_DESKTOP_DIRS=()
+src_real="$(realpath -m "${SOURCE_DIR}")"
+for d_cand in \
+  "$(command -v xdg-user-dir >/dev/null 2>&1 && xdg-user-dir DESKTOP 2>/dev/null || true)/${APP_ID}" \
+  "${XDG_DESKTOP_DIR:-}/${APP_ID}" \
+  "${HOME}/Desktop/${APP_ID}"; do
+  [ -n "${d_cand}" ] && [ "${d_cand}" != "/${APP_ID}" ] || continue
+  [ -d "${d_cand}" ] && [ -f "${d_cand}/main.py" ] || continue
+  d_real="$(realpath -m "${d_cand}")"
+  if [ "${d_real}" != "${src_real}" ]; then
+    already=0
+    for existing in "${STALE_DESKTOP_DIRS[@]:-}"; do
+      [ "${existing}" = "${d_real}" ] && already=1
+    done
+    [ "${already}" -eq 0 ] && STALE_DESKTOP_DIRS+=("${d_real}")
+  fi
+done
+
 HAS_OLD_INSTALL=0
-if [ -d "${INSTALL_DIR}" ] || [ -e "${LAUNCHER_PATH}" ] || [ -e "${ICON_PATH}" ] || [ -e "${DESKTOP_PATH}" ] || [ -n "${RUNNING_PIDS}" ]; then
+if [ -d "${INSTALL_DIR}" ] || [ -e "${LAUNCHER_PATH}" ] || [ -e "${ICON_PATH}" ] || [ -e "${DESKTOP_PATH}" ] || [ -n "${RUNNING_PIDS}" ] || [ "${#STALE_DESKTOP_DIRS[@]}" -gt 0 ]; then
   HAS_OLD_INSTALL=1
 fi
 
@@ -136,13 +154,18 @@ if [ "${HAS_OLD_INSTALL}" -eq 1 ]; then
     done
   fi
 
-  src_real="$(realpath -m "${SOURCE_DIR}")"
   inst_real="$(realpath -m "${INSTALL_DIR}")"
   if [ "${src_real}" != "${inst_real}" ]; then
     rm -rf "${INSTALL_DIR}"
   else
     rm -rf "${INSTALL_DIR}/__pycache__"
   fi
+  for stale_dir in "${STALE_DESKTOP_DIRS[@]:-}"; do
+    if [ -n "${stale_dir}" ] && [ -d "${stale_dir}" ]; then
+      echo "      Removing stale copy at ${stale_dir}..."
+      rm -rf "${stale_dir}"
+    fi
+  done
   rm -f "${LAUNCHER_PATH}" "${ICON_PATH}" "${DESKTOP_PATH}"
   rm -rf "${SOURCE_DIR}/__pycache__"
 
@@ -283,7 +306,7 @@ INSTALL_DIR="${INSTALL_DIR}"
 DEFAULT_PYTHON="${PYTHON_BIN}"
 
 resolve_app_dir() {
-  local candidates=()
+  local candidates=("\${INSTALL_DIR}")
   local xdg_desktop=""
 
   if command -v xdg-user-dir >/dev/null 2>&1; then
@@ -297,10 +320,7 @@ resolve_app_dir() {
     candidates+=("\${XDG_DESKTOP_DIR}/\${APP_ID}")
   fi
 
-  candidates+=(
-    "\${HOME}/Desktop/\${APP_ID}"
-    "\${INSTALL_DIR}"
-  )
+  candidates+=("\${HOME}/Desktop/\${APP_ID}")
 
   local dir=""
   for dir in "\${candidates[@]}"; do

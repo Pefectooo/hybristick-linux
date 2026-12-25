@@ -6,7 +6,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="${HOME}/.local/share/${APP_ID}"
 
 resolve_app_dir() {
-  local candidates=()
+  local candidates=(
+    "${SCRIPT_DIR}"
+    "${INSTALL_DIR}"
+  )
   local xdg_desktop=""
 
   if command -v xdg-user-dir >/dev/null 2>&1; then
@@ -20,11 +23,7 @@ resolve_app_dir() {
     candidates+=("${XDG_DESKTOP_DIR}/${APP_ID}")
   fi
 
-  candidates+=(
-    "${HOME}/Desktop/${APP_ID}"
-    "${SCRIPT_DIR}"
-    "${INSTALL_DIR}"
-  )
+  candidates+=("${HOME}/Desktop/${APP_ID}")
 
   local dir=""
   for dir in "${candidates[@]}"; do

@@ -125,7 +125,7 @@ chmod +x run.sh install.sh uninstall.sh
 ```
 
 What `install.sh` does:
-1. Gracefully stops any running instance (cleanly ungrabbing your controller) and removes older installed versions **while preserving your profiles** in `~/.config/hybristick-linux/`.
+1. Gracefully stops any running instance (cleanly ungrabbing your controller) and automatically removes older installed versions and stale `~/Desktop/hybristick-linux` copies **while preserving your profiles and macro configs** in `~/.config/hybristick-linux/`.
 2. Detects `pacman`, `apt-get`, or `dnf` and installs Python 3, PyQt6, `python-evdev`, and SVG/desktop utilities (or pass `--venv` to install into an isolated venv at `~/.local/share/hybristick-linux/venv`).
 3. Loads `uinput`, persists `/etc/modules-load.d/uinput.conf`, installs `/etc/udev/rules.d/99-hybristick-uinput.rules`, and adds your user to the `input` group.
 4. Copies the app (including `macros/` and `run.sh`) to `~/.local/share/hybristick-linux/` and creates `~/.local/bin/hybristick-linux`.
@@ -141,7 +141,7 @@ What `install.sh` does:
 ```bash
 ./run.sh
 ```
-Both `run.sh` and the installed launcher automatically check `xdg-user-dir DESKTOP` / `$XDG_DESKTOP_DIR` / `~/Desktop/hybristick-linux` first, then fall back to the script directory and `~/.local/share/hybristick-linux`.
+`./run.sh` runs directly from the folder it lives in first (falling back to `~/.local/share/hybristick-linux`), while the installed launcher (`hybristick-linux`) always prioritizes `~/.local/share/hybristick-linux` so upgrades take effect immediately.
 
 ### Uninstall
 ```bash
