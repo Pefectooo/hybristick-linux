@@ -249,6 +249,40 @@ class TestGuiHeadless(unittest.TestCase):
             self.assertNotIn("Only v1.3.0 changes", upd_dlg.notes_view.toPlainText())
             upd_dlg.close()
 
+            # Exercise v1.4.0 HealthDoctorDialog, ShortcutsDialog, Invert/Swap/Copy L->R, Bulk Library, & Angle readout
+            from dialogs import HealthDoctorDialog, ShortcutsDialog
+
+            hd = HealthDoctorDialog(
+                get_checks=win._get_speedflip_checks,
+                on_fix_all=win._apply_speedflip_fix_all,
+                get_system_checks=win._get_system_health_checks,
+                parent=win,
+            )
+            self.assertEqual(len(win._get_system_health_checks()), 4)
+            hd.close()
+
+            sc_dlg = ShortcutsDialog(win)
+            sc_dlg.close()
+
+            win.diag_btn.setChecked(True)
+            win._on_simulated_raw(0.7, 0.7, True)
+            win._on_ui_tick()
+            self.assertIn("45.0°", win.diag_ang_lbl.text())
+            win.diag_btn.setChecked(False)
+
+            win.invert_x_toggle.setChecked(True)
+            win.swap_sticks_toggle.setChecked(True)
+            self.assertTrue(win._left_cfg.invert_x)
+            self.assertTrue(win._swap_sticks)
+            win._on_copy_left_to_right()
+            self.assertTrue(win._right_cfg.invert_x)
+            self.assertTrue(win._right_enabled)
+
+            win.macro_tab.bulk_disable_all()
+            self.assertFalse(any(m.get("enabled") for m in macro_cfg.get_macros()))
+            win.macro_tab.bulk_enable_bound()
+            self.assertTrue(any(m.get("enabled") for m in macro_cfg.get_macros()))
+
             macro_engine.stop_all_macros()
             win.quit_application()
             worker.close_fds()

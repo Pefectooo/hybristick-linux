@@ -55,20 +55,23 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
         zf.extractall(dest_resolved)
 
 
-class SpeedflipReadinessDialog(QDialog):
-    """5-point controller Speedflip parity checklist with one-click Fix All & Save."""
+class HealthDoctorDialog(QDialog):
+    """Combined System & Input Health Doctor + Controller Speedflip Parity checklist."""
 
     def __init__(
         self,
         get_checks: Callable[[], list[tuple[str, str, bool]]],
         on_fix_all: Callable[[], None],
+        get_system_checks: Callable[[], list[tuple[str, str, bool]]] | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Controller Speedflip Readiness Check")
-        self.setMinimumWidth(520)
+        self.setWindowTitle("HybriStick Health Doctor & Speedflip Check")
+        self.setMinimumWidth(560)
         self._get_checks = get_checks
+        self._get_system_checks = get_system_checks
         self._on_fix_all = on_fix_all
+        self._sys_layout: QVBoxLayout | None = None
         self._rows_layout: QVBoxLayout | None = None
         self._build_ui()
         self.refresh_checks()
@@ -76,9 +79,20 @@ class SpeedflipReadinessDialog(QDialog):
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(12)
+        root.setSpacing(10)
 
-        hdr = QLabel("CONTROLLER SPEEDFLIP READINESS", self)
+        if self._get_system_checks is not None:
+            sys_hdr = QLabel("SYSTEM & CONTROLLER HEALTH", self)
+            sys_hdr.setObjectName("SectionHeader")
+            root.addWidget(sys_hdr)
+            sys_card = QFrame(self)
+            sys_card.setObjectName("Card")
+            self._sys_layout = QVBoxLayout(sys_card)
+            self._sys_layout.setContentsMargins(14, 10, 14, 10)
+            self._sys_layout.setSpacing(6)
+            root.addWidget(sys_card)
+
+        hdr = QLabel("CONTROLLER SPEEDFLIP PARITY (MUSTY PACK)", self)
         hdr.setObjectName("SectionHeader")
         root.addWidget(hdr)
 
@@ -94,8 +108,8 @@ class SpeedflipReadinessDialog(QDialog):
         card = QFrame(self)
         card.setObjectName("Card")
         self._rows_layout = QVBoxLayout(card)
-        self._rows_layout.setContentsMargins(14, 12, 14, 12)
-        self._rows_layout.setSpacing(8)
+        self._rows_layout.setContentsMargins(14, 10, 14, 10)
+        self._rows_layout.setSpacing(6)
         root.addWidget(card)
 
         btn_row = QHBoxLayout()
@@ -104,7 +118,7 @@ class SpeedflipReadinessDialog(QDialog):
         self.summary_lbl.setObjectName("MutedText")
         btn_row.addWidget(self.summary_lbl, 1)
 
-        self.fix_btn = QPushButton("Fix All && Save", self)
+        self.fix_btn = QPushButton("Fix Speedflip && Save", self)
         self.fix_btn.setObjectName("PrimaryBtn")
         self.fix_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.fix_btn.clicked.connect(self._handle_fix_all)
@@ -116,15 +130,12 @@ class SpeedflipReadinessDialog(QDialog):
         btn_row.addWidget(close_btn)
         root.addLayout(btn_row)
 
-    def refresh_checks(self) -> list[tuple[str, str, bool]]:
-        assert self._rows_layout is not None
-        while self._rows_layout.count():
-            item = self._rows_layout.takeAt(0)
+    def _populate_rows(self, layout: QVBoxLayout, checks: list[tuple[str, str, bool]], fail_label: str) -> int:
+        while layout.count():
+            item = layout.takeAt(0)
             w = item.widget()
             if w is not None:
                 w.deleteLater()
-
-        checks = self._get_checks()
         passed = 0
         for title, detail, ok in checks:
             if ok:
@@ -134,7 +145,7 @@ class SpeedflipReadinessDialog(QDialog):
             rl.setContentsMargins(0, 2, 0, 2)
             rl.setSpacing(10)
 
-            pill = QLabel("PASS" if ok else "FIX", row_w)
+            pill = QLabel("PASS" if ok else fail_label, row_w)
             pill.setObjectName("StatusPill")
             pill.setProperty("state", "ok" if ok else "warn")
             pill.setFixedWidth(48)
@@ -152,13 +163,22 @@ class SpeedflipReadinessDialog(QDialog):
             text_col.addWidget(d_lbl)
             rl.addLayout(text_col, 1)
 
-            self._rows_layout.addWidget(row_w)
+            layout.addWidget(row_w)
+        return passed
+
+    def refresh_checks(self) -> list[tuple[str, str, bool]]:
+        if self._sys_layout is not None and self._get_system_checks is not None:
+            self._populate_rows(self._sys_layout, self._get_system_checks(), "WARN")
+
+        assert self._rows_layout is not None
+        checks = self._get_checks()
+        passed = self._populate_rows(self._rows_layout, checks, "FIX")
 
         all_ok = passed == len(checks)
         self.summary_lbl.setText(
-            "All 5 checks passed — ready for Musty's pack!"
+            "All Speedflip checks passed — ready for Musty's pack!"
             if all_ok
-            else f"{passed}/{len(checks)} checks passed."
+            else f"{passed}/{len(checks)} Speedflip checks passed."
         )
         self.fix_btn.setEnabled(not all_ok)
         return checks
@@ -166,6 +186,64 @@ class SpeedflipReadinessDialog(QDialog):
     def _handle_fix_all(self) -> None:
         self._on_fix_all()
         self.refresh_checks()
+
+
+SpeedflipReadinessDialog = HealthDoctorDialog
+
+
+class ShortcutsDialog(QDialog):
+    """Compact keyboard shortcuts & interaction tips cheatsheet."""
+
+    _ITEMS: tuple[tuple[str, str], ...] = (
+        ("Ctrl + Z", "Undo last stick / trigger / curve edit"),
+        ("Ctrl + Y  /  Ctrl + Shift + Z", "Redo undone edit"),
+        ("Ctrl + S", "Save active tuning profile"),
+        ("Left-Drag Visualizer", "Simulate physical stick input without a controller"),
+        ("Right-Click Visualizer", "Pin or unpin a test point on the stick plot"),
+        ("Double-Click Slider / Node", "Reset slider to default or snap Bezier node to 1:1"),
+        ("F8 (configurable)", "Global master toggle for KBM macro engine"),
+        ("Esc", "Cancel active hotkey or button binding capture"),
+    )
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("HybriStick Linux — Shortcuts & Tips")
+        self.setMinimumWidth(460)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        hdr = QLabel("KEYBOARD SHORTCUTS & INTERACTION TIPS", self)
+        hdr.setObjectName("SectionHeader")
+        root.addWidget(hdr)
+
+        card = QFrame(self)
+        card.setObjectName("Card")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(14, 10, 14, 10)
+        cl.setSpacing(6)
+        for keys, desc in self._ITEMS:
+            row = QHBoxLayout()
+            row.setSpacing(12)
+            k_lbl = QLabel(keys, card)
+            k_lbl.setObjectName("StatusPill")
+            k_lbl.setMinimumWidth(165)
+            d_lbl = QLabel(desc, card)
+            d_lbl.setObjectName("ControlLabel")
+            d_lbl.setWordWrap(True)
+            row.addWidget(k_lbl)
+            row.addWidget(d_lbl, 1)
+            cl.addLayout(row)
+        root.addWidget(card)
+
+        close_row = QHBoxLayout()
+        close_row.addStretch(1)
+        ok_btn = QPushButton("Got it", self)
+        ok_btn.setObjectName("PrimaryBtn")
+        ok_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        ok_btn.clicked.connect(self.accept)
+        close_row.addWidget(ok_btn)
+        root.addLayout(close_row)
 
 
 class ReleaseUpdatesDialog(QDialog):

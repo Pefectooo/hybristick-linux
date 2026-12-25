@@ -123,6 +123,30 @@ class TestProfiles(unittest.TestCase):
             self.assertTrue(match_window_pattern("Rocket League (64-bit, DX11)", loaded_stall.match_window))
             self.assertFalse(match_window_pattern("Firefox Browser", loaded_stall.match_window))
 
+            # Clone profile + swap_sticks persistence + full backup/restore .zip round-trip
+            cloned = mgr.clone_profile("Heli Stall Profile")
+            self.assertIn("(Copy)", cloned.name)
+            swapped = Profile(
+                name="Southpaw Test",
+                description="Swap sticks",
+                left_stick=StickConfig(invert_x=True, invert_y=True),
+                right_stick=StickConfig(),
+                swap_sticks=True,
+            )
+            mgr.save_profile(swapped)
+            loaded_sw = mgr.load_profile("Southpaw Test")
+            self.assertTrue(loaded_sw.swap_sticks)
+            self.assertTrue(loaded_sw.left_stick.invert_x)
+            self.assertTrue(loaded_sw.left_stick.invert_y)
+
+            backup_zip = Path(tmp) / "backup.zip"
+            mgr.export_backup_zip(backup_zip)
+            self.assertTrue(backup_zip.exists())
+            mgr2 = ProfileManager(config_dir=Path(tmp) / "restored")
+            restored_count = mgr2.import_backup_zip(backup_zip)
+            self.assertGreaterEqual(restored_count, 2)
+            self.assertTrue(mgr2.load_profile("Southpaw Test").swap_sticks)
+
             # Export / import round-trip with triggers and button remaps
             from math_engine import TriggerConfig
 

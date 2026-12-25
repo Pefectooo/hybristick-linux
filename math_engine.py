@@ -115,6 +115,8 @@ class StickConfig:
     center_offset_y: float = 0.0
     outer_reach_x: float = 1.0
     outer_reach_y: float = 1.0
+    invert_x: bool = False
+    invert_y: bool = False
 
     _tan_h: float = field(init=False, repr=False, compare=False)
     _tan_h_outer: float = field(init=False, repr=False, compare=False)
@@ -258,6 +260,8 @@ class StickConfig:
             "center_offset_y": round(self.center_offset_y, 4),
             "outer_reach_x": round(self.outer_reach_x, 4),
             "outer_reach_y": round(self.outer_reach_y, 4),
+            "invert_x": self.invert_x,
+            "invert_y": self.invert_y,
         }
 
     @classmethod
@@ -312,6 +316,8 @@ class StickConfig:
             center_offset_y=_f("center_offset_y", 0.0, -0.25, 0.25),
             outer_reach_x=_f("outer_reach_x", 1.0, 0.70, 1.10),
             outer_reach_y=_f("outer_reach_y", 1.0, 0.70, 1.10),
+            invert_x=bool(data.get("invert_x", False)),
+            invert_y=bool(data.get("invert_y", False)),
         )
 
 
@@ -608,6 +614,7 @@ class PipelineConfig:
     lt_trigger: TriggerConfig = TriggerConfig()
     rt_trigger: TriggerConfig = TriggerConfig()
     button_remaps: tuple[tuple[int, int], ...] = ()
+    swap_sticks: bool = False
     _remap_dict: dict[int, int] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -623,6 +630,7 @@ class PipelineConfig:
         lt_trigger: TriggerConfig | None = None,
         rt_trigger: TriggerConfig | None = None,
         button_remaps: dict[int, int] | tuple[tuple[int, int], ...] | None = None,
+        swap_sticks: bool = False,
     ) -> PipelineConfig:
         r_cfg = right if right is not None else StickConfig()
         s_cfg = stall_suppressor if stall_suppressor is not None else StallSuppressorConfig()
@@ -644,6 +652,7 @@ class PipelineConfig:
             lt_trigger=lt_cfg,
             rt_trigger=rt_cfg,
             button_remaps=remaps,
+            swap_sticks=bool(swap_sticks),
         )
 
 
@@ -909,6 +918,11 @@ class StickProcessor:
             y = -1.0
         elif y > 1.0:
             y = 1.0
+
+        if cfg.invert_x:
+            x = -x
+        if cfg.invert_y:
+            y = -y
 
         self._target_x = x
         self._target_y = y

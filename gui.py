@@ -43,7 +43,7 @@ from input_worker import (
     button_code_name,
     list_gamepads,
 )
-from dialogs import ReleaseUpdatesDialog, SpeedflipReadinessDialog
+from dialogs import HealthDoctorDialog, ReleaseUpdatesDialog, ShortcutsDialog, SpeedflipReadinessDialog
 from macros.config import sync_autostart_entry
 from macros.keymaps import display_label as macro_display_label
 from macros.window_detect import ActiveProfileDetector, match_window_pattern
@@ -73,7 +73,7 @@ from widgets import (
     create_app_icon,
 )
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 APP_DIR = Path(__file__).resolve().parent
 ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
 CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
@@ -203,6 +203,7 @@ class MainWindow(QMainWindow):
         self._rt_cfg = TriggerConfig()
         self._button_remaps: dict[int, int] = {}
         self._match_window: str = ""
+        self._swap_sticks: bool = False
         self._binding_stall_btn = False
         self._current_profile_name = ""
         self._active = True
@@ -411,6 +412,14 @@ class MainWindow(QMainWindow):
         self.mini_btn.toggled.connect(self._on_mini_mode_toggled)
         layout.addWidget(self.mini_btn)
 
+        # Shortcuts & tips button.
+        self.help_btn = QPushButton("?", bar)
+        self.help_btn.setObjectName("IconBtn")
+        self.help_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.help_btn.setToolTip("Keyboard shortcuts & interaction tips")
+        self.help_btn.clicked.connect(self._open_shortcuts_dialog)
+        layout.addWidget(self.help_btn)
+
         # Minimize to tray button.
         self.tray_btn = QPushButton("▾", bar)
         self.tray_btn.setObjectName("IconBtn")
@@ -481,6 +490,8 @@ class MainWindow(QMainWindow):
         diag_l.setSpacing(10)
         self.diag_err_lbl = QLabel("CIRC ERR: -- (0/72)", self.diag_bar)
         self.diag_err_lbl.setObjectName("MonoValue")
+        self.diag_ang_lbl = QLabel("ANG: --°", self.diag_bar)
+        self.diag_ang_lbl.setObjectName("MonoValue")
         self.diag_drift_lbl = QLabel("DRIFT: 0.000", self.diag_bar)
         self.diag_drift_lbl.setObjectName("MonoValue")
         self.diag_hz_lbl = QLabel("HZ: -- / -- / --", self.diag_bar)
@@ -490,6 +501,7 @@ class MainWindow(QMainWindow):
         diag_reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         diag_reset_btn.clicked.connect(self._on_reset_diag)
         diag_l.addWidget(self.diag_err_lbl)
+        diag_l.addWidget(self.diag_ang_lbl)
         diag_l.addWidget(self.diag_drift_lbl)
         diag_l.addWidget(self.diag_hz_lbl, 1)
         diag_l.addWidget(diag_reset_btn)
@@ -922,9 +934,16 @@ class MainWindow(QMainWindow):
         al.setSpacing(10)
 
         a_head = QHBoxLayout()
-        a_head.addWidget(_make_section_label("INDEPENDENT X / Y OUTER SCALING", axis_card))
+        a_head.addWidget(_make_section_label("AXIS SCALING & ORIENTATION", axis_card))
         a_head.addStretch(1)
+        self.copy_lr_btn = QPushButton("Copy L → R", axis_card)
+        self.copy_lr_btn.setObjectName("CompactBtn")
+        self.copy_lr_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.copy_lr_btn.setToolTip("Copy all Left Stick tuning settings to Right Stick")
+        self.copy_lr_btn.clicked.connect(self._on_copy_left_to_right)
+        a_head.addWidget(self.copy_lr_btn)
         reset_xy = QPushButton("Reset 1.00×", axis_card)
+        reset_xy.setObjectName("CompactBtn")
         reset_xy.setCursor(Qt.CursorShape.PointingHandCursor)
         reset_xy.clicked.connect(self._reset_axis_scales)
         a_head.addWidget(reset_xy)
@@ -957,6 +976,30 @@ class MainWindow(QMainWindow):
         )
         self.y_scale_slider.valueChanged.connect(self._on_control_changed)
         al.addWidget(self.y_scale_slider)
+
+        inv_row = QHBoxLayout()
+        inv_row.setSpacing(10)
+        ix_lbl = QLabel("Invert X", axis_card)
+        ix_lbl.setObjectName("ControlLabel")
+        self.invert_x_toggle = ToggleSwitch(axis_card)
+        self.invert_x_toggle.toggled.connect(self._on_control_changed)
+        iy_lbl = QLabel("Invert Y", axis_card)
+        iy_lbl.setObjectName("ControlLabel")
+        self.invert_y_toggle = ToggleSwitch(axis_card)
+        self.invert_y_toggle.toggled.connect(self._on_control_changed)
+        sw_lbl = QLabel("Swap L ↔ R (Southpaw)", axis_card)
+        sw_lbl.setObjectName("ControlLabel")
+        self.swap_sticks_toggle = ToggleSwitch(axis_card)
+        self.swap_sticks_toggle.toggled.connect(self._on_swap_sticks_toggled)
+        inv_row.addWidget(ix_lbl)
+        inv_row.addWidget(self.invert_x_toggle)
+        inv_row.addSpacing(8)
+        inv_row.addWidget(iy_lbl)
+        inv_row.addWidget(self.invert_y_toggle)
+        inv_row.addStretch(1)
+        inv_row.addWidget(sw_lbl)
+        inv_row.addWidget(self.swap_sticks_toggle)
+        al.addLayout(inv_row)
 
         self._axis_card = axis_card
         layout.addWidget(axis_card)
@@ -1368,6 +1411,9 @@ class MainWindow(QMainWindow):
 
         row2 = QHBoxLayout()
         row2.setSpacing(8)
+        self.btn_prof_clone = QPushButton("Clone", card)
+        self.btn_prof_clone.setToolTip("Duplicate selected profile as '<Name> (Copy)'")
+        self.btn_prof_clone.clicked.connect(self._clone_selected_profile)
         self.btn_prof_rename = QPushButton("Rename", card)
         self.btn_prof_rename.clicked.connect(self._rename_selected_profile)
         self.btn_prof_default = QPushButton("Set Default", card)
@@ -1375,7 +1421,7 @@ class MainWindow(QMainWindow):
         self.btn_prof_delete = QPushButton("Delete", card)
         self.btn_prof_delete.setObjectName("DangerBtn")
         self.btn_prof_delete.clicked.connect(self._delete_selected_profile)
-        for btn in (self.btn_prof_rename, self.btn_prof_default, self.btn_prof_delete):
+        for btn in (self.btn_prof_clone, self.btn_prof_rename, self.btn_prof_default, self.btn_prof_delete):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             row2.addWidget(btn)
         cl.addLayout(row2)
@@ -1390,6 +1436,16 @@ class MainWindow(QMainWindow):
         self.btn_prof_export.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_prof_export.clicked.connect(self._export_profile_json)
         row3.addWidget(self.btn_prof_export)
+        self.btn_backup_zip = QPushButton("Backup All (.zip)", card)
+        self.btn_backup_zip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_backup_zip.setToolTip("Export all profiles, settings.json, and macros.json into one .zip")
+        self.btn_backup_zip.clicked.connect(self._export_backup_zip)
+        row3.addWidget(self.btn_backup_zip)
+        self.btn_restore_zip = QPushButton("Restore (.zip)", card)
+        self.btn_restore_zip.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_restore_zip.setToolTip("Restore profiles, settings, and macros from a backup .zip")
+        self.btn_restore_zip.clicked.connect(self._import_backup_zip)
+        row3.addWidget(self.btn_restore_zip)
         cl.addLayout(row3)
 
         self.profile_feedback_lbl = QLabel("", card)
@@ -1584,6 +1640,15 @@ class MainWindow(QMainWindow):
 
             self.x_scale_slider.set_value(cfg.x_outer_scale, emit=False)
             self.y_scale_slider.set_value(cfg.y_outer_scale, emit=False)
+            self.invert_x_toggle.blockSignals(True)
+            self.invert_x_toggle.setChecked(cfg.invert_x)
+            self.invert_x_toggle.blockSignals(False)
+            self.invert_y_toggle.blockSignals(True)
+            self.invert_y_toggle.setChecked(cfg.invert_y)
+            self.invert_y_toggle.blockSignals(False)
+            self.swap_sticks_toggle.blockSignals(True)
+            self.swap_sticks_toggle.setChecked(self._swap_sticks)
+            self.swap_sticks_toggle.blockSignals(False)
             self.diag_stab_slider.set_value(cfg.diagonal_stability, emit=False)
             self.cardinal_snap_toggle.blockSignals(True)
             self.cardinal_snap_toggle.setChecked(cfg.cardinal_snap_enabled)
@@ -1777,6 +1842,7 @@ class MainWindow(QMainWindow):
             self._lt_cfg = prof.lt_trigger
             self._rt_cfg = prof.rt_trigger
             self._button_remaps = dict(prof.button_remaps)
+            self._swap_sticks = prof.swap_sticks
             self._sync_controls_from_active_stick()
             self._apply_pipeline_to_worker()
             self._mark_profile_dirty(len(self._undo_stack) > 1)
@@ -1860,6 +1926,7 @@ class MainWindow(QMainWindow):
             lt_trigger=self._lt_cfg,
             rt_trigger=self._rt_cfg,
             button_remaps=self._button_remaps,
+            swap_sticks=self._swap_sticks,
         )
         self._active_lut = pipeline.left_lut if self._editing_stick == "left" else pipeline.right_lut
         self._worker.set_config(pipeline)
@@ -1892,6 +1959,8 @@ class MainWindow(QMainWindow):
             center_offset_y=prev.center_offset_y,
             outer_reach_x=prev.outer_reach_x,
             outer_reach_y=prev.outer_reach_y,
+            invert_x=self.invert_x_toggle.isChecked(),
+            invert_y=self.invert_y_toggle.isChecked(),
         )
         self._set_active_stick_config(updated)
         self._update_control_enablement()
@@ -2389,12 +2458,118 @@ class MainWindow(QMainWindow):
         self.show_toast("Speedflip parity settings applied & saved!", "ok")
 
     def _open_speedflip_readiness_dialog(self) -> None:
-        dlg = SpeedflipReadinessDialog(
+        dlg = HealthDoctorDialog(
             get_checks=self._get_speedflip_checks,
             on_fix_all=self._apply_speedflip_fix_all,
+            get_system_checks=self._get_system_health_checks,
             parent=self,
         )
         dlg.exec()
+
+    def _get_system_health_checks(self) -> list[tuple[str, str, bool]]:
+        import grp
+        import getpass
+        import shutil
+
+        checks: list[tuple[str, str, bool]] = []
+        uinput_ok = self._macro_engine is not None and not self._macro_engine.output.is_mock
+        checks.append((
+            "/dev/uinput Virtual KBM Device",
+            "Ready for live macro key injection." if uinput_ok else "Running in MOCK KBM mode — run ./install.sh and log out/in.",
+            uinput_ok,
+        ))
+        in_group = False
+        try:
+            user = getpass.getuser()
+            gr = grp.getgrnam("input")
+            in_group = user in gr.gr_mem or os.getgid() == gr.gr_gid or gr.gr_gid in os.getgroups()
+        except Exception:
+            pass
+        checks.append((
+            "Linux 'input' Group Membership",
+            "User belongs to the 'input' group." if in_group else "Run ./install.sh and re-login so evdev/uinput permissions apply.",
+            in_group,
+        ))
+        snap = self._worker.get_snapshot()
+        pad_ok = bool(snap.connected and (snap.grabbed or not self._exclusive_grab))
+        checks.append((
+            "Physical Gamepad Connection",
+            f"Connected: {snap.device_name}" if pad_ok else "No physical controller actively grabbed/connected.",
+            pad_ok,
+        ))
+        comp_tools = [t for t in ("hyprctl", "swaymsg", "kdotool", "xdotool") if shutil.which(t)]
+        checks.append((
+            "Window Detection Tool (Auto-Switch / Focus)",
+            f"Detected: {', '.join(comp_tools)}" if comp_tools else "None installed (using /proc process fallback).",
+            bool(comp_tools),
+        ))
+        return checks
+
+    def _open_shortcuts_dialog(self) -> None:
+        ShortcutsDialog(self).exec()
+
+    def _on_swap_sticks_toggled(self, checked: bool) -> None:
+        if self._syncing_controls:
+            return
+        self._swap_sticks = bool(checked)
+        self._mark_profile_dirty(True)
+        self._apply_pipeline_to_worker()
+
+    def _on_copy_left_to_right(self) -> None:
+        self._right_cfg = replace(self._left_cfg)
+        self._right_enabled = True
+        self._sync_controls_from_active_stick()
+        self._mark_profile_dirty(True)
+        self._apply_pipeline_to_worker()
+        self.show_toast("Copied Left Stick settings → Right Stick (enabled).", "ok")
+
+    def _clone_selected_profile(self) -> None:
+        name = self._selected_list_profile_name() or self._current_profile_name
+        if not name:
+            return
+        try:
+            cloned = self._profiles.clone_profile(name)
+            self._refresh_profile_views(select_name=cloned.name)
+            self.show_toast(f"Cloned '{name}' → '{cloned.name}'", "ok")
+        except Exception as exc:
+            QMessageBox.warning(self, "Clone Failed", str(exc))
+
+    def _export_backup_zip(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Full Config Backup (.zip)",
+            "hybristick-backup.zip",
+            "ZIP Archives (*.zip)",
+        )
+        if not path:
+            return
+        try:
+            out = self._profiles.export_backup_zip(Path(path))
+            self.show_toast(f"Backup saved to {out.name}", "ok")
+        except Exception as exc:
+            QMessageBox.warning(self, "Backup Failed", str(exc))
+
+    def _import_backup_zip(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Restore Config Backup (.zip)",
+            "",
+            "ZIP Archives (*.zip)",
+        )
+        if not path:
+            return
+        try:
+            count = self._profiles.import_backup_zip(Path(path))
+            self._settings = self._profiles.load_settings()
+            if self._macro_config is not None:
+                self._macro_config.reload()
+                if self.macro_tab is not None:
+                    self.macro_tab.refresh_all()
+            self._refresh_profile_views(select_name=self._profiles.get_default_profile_name())
+            self.load_profile_by_name(self._profiles.get_default_profile_name())
+            self.show_toast(f"Restored {count} config files from backup!", "ok")
+        except Exception as exc:
+            QMessageBox.warning(self, "Restore Failed", str(exc))
 
     def _on_update_check_result(self, msg: str, level: str) -> None:
         self.check_update_btn.setEnabled(True)
@@ -2598,6 +2773,7 @@ class MainWindow(QMainWindow):
         self._rt_cfg = prof.rt_trigger
         self._button_remaps = dict(prof.button_remaps)
         self._match_window = prof.match_window
+        self._swap_sticks = prof.swap_sticks
         if hasattr(self, "match_window_edit"):
             self.match_window_edit.blockSignals(True)
             self.match_window_edit.setText(self._match_window)
@@ -2636,6 +2812,7 @@ class MainWindow(QMainWindow):
             rt_trigger=self._rt_cfg,
             button_remaps=tuple(sorted(self._button_remaps.items())),
             match_window=self._match_window,
+            swap_sticks=self._swap_sticks,
         )
 
     def _save_current_profile(self) -> None:
@@ -2841,6 +3018,12 @@ class MainWindow(QMainWindow):
                 f"CIRC ERR: {err_pct:.1f}% ({cov}/72)" if cov > 0 else "CIRC ERR: -- (0/72)"
             )
             raw_mag = math.hypot(rx, ry)
+            if raw_mag > 0.15:
+                ang = math.degrees(math.atan2(ry, rx)) % 360.0
+                d45 = abs(((ang + 45.0) % 90.0) - 45.0)
+                self.diag_ang_lbl.setText(f"ANG: {ang:5.1f}° (Δ45: {d45:.1f}°)")
+            else:
+                self.diag_ang_lbl.setText("ANG: --°")
             if raw_mag < 0.35:
                 self.diag_drift_lbl.setText(f"DRIFT: {raw_mag:.3f}")
             if snap.polling_hz > 1.0:

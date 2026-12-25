@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any
+import zipfile
 
 from math_engine import StallSuppressorConfig, StickConfig, TriggerConfig
 
@@ -33,6 +35,7 @@ class Profile:
     rt_trigger: TriggerConfig = TriggerConfig()
     button_remaps: tuple[tuple[int, int], ...] = ()
     match_window: str = ""
+    swap_sticks: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -48,6 +51,7 @@ class Profile:
             "rt_trigger": self.rt_trigger.to_dict(),
             "button_remaps": {str(k): int(v) for k, v in self.button_remaps},
             "match_window": self.match_window,
+            "swap_sticks": self.swap_sticks,
         }
 
     @classmethod
@@ -83,6 +87,7 @@ class Profile:
             rt_trigger=TriggerConfig.from_dict(rt_raw if isinstance(rt_raw, dict) else None),
             button_remaps=tuple(sorted(parsed_remaps)),
             match_window=str(data.get("match_window", "") or "").strip(),
+            swap_sticks=bool(data.get("swap_sticks", False)),
         )
 
 
@@ -285,6 +290,7 @@ class ProfileManager:
             rt_trigger=profile.rt_trigger,
             button_remaps=profile.button_remaps,
             match_window=profile.match_window.strip(),
+            swap_sticks=bool(profile.swap_sticks),
         )
         existing = self._find_path_for_name(clean_name)
         target = existing if existing is not None else self._path_for_new_name(clean_name)
@@ -413,6 +419,76 @@ class ProfileManager:
             lt_trigger=prof.lt_trigger,
             rt_trigger=prof.rt_trigger,
             button_remaps=prof.button_remaps,
+            match_window=prof.match_window,
+            swap_sticks=prof.swap_sticks,
         )
         self.save_profile(imported)
         return imported
+
+    def clone_profile(self, name: str) -> Profile:
+        """Duplicate an existing saved profile under a unique '<Name> (Copy)' name."""
+        src = self.load_profile(name)
+        base = f"{src.name} (Copy)"
+        new_name = base
+        idx = 2
+        while self._find_path_for_name(new_name) is not None:
+            new_name = f"{src.name} (Copy {idx})"
+            idx += 1
+        cloned = Profile(
+            name=new_name,
+            description=src.description,
+            left_stick=src.left_stick,
+            right_stick=src.right_stick,
+            right_stick_enabled=src.right_stick_enabled,
+            builtin=False,
+            stall_suppressor=src.stall_suppressor,
+            lt_trigger=src.lt_trigger,
+            rt_trigger=src.rt_trigger,
+            button_remaps=src.button_remaps,
+            match_window=src.match_window,
+            swap_sticks=src.swap_sticks,
+        )
+        self.save_profile(cloned)
+        return cloned
+
+    def export_backup_zip(self, dest_path: Path) -> Path:
+        """Package all profiles, settings.json, and macros.json into a portable .zip backup."""
+        out = Path(dest_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname in ("settings.json", "macros.json"):
+                fp = self.config_dir / fname
+                if fp.is_file():
+                    zf.write(fp, arcname=fname)
+            if self.profiles_dir.is_dir():
+                for p in sorted(self.profiles_dir.glob("*.json")):
+                    zf.write(p, arcname=f"profiles/{p.name}")
+        return out
+
+    def import_backup_zip(self, src_path: Path) -> int:
+        """Safely restore profiles, settings.json, and macros.json from a backup .zip."""
+        src = Path(src_path)
+        base_resolved = self.config_dir.resolve()
+        restored = 0
+        with zipfile.ZipFile(src, "r") as zf:
+            for member in zf.infolist():
+                if member.is_dir():
+                    continue
+                rel = member.filename.replace("\\", "/").lstrip("/")
+                allowed = rel in ("settings.json", "macros.json") or (
+                    rel.startswith("profiles/") and rel.endswith(".json") and rel.count("/") == 1
+                )
+                if not allowed:
+                    continue
+                target = (base_resolved / rel).resolve()
+                if not str(target).startswith(str(base_resolved) + os.sep):
+                    raise ValueError(f"Unsafe backup path: {member.filename}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                data = zf.read(member)
+                # Validate JSON before writing
+                json.loads(data.decode("utf-8"))
+                tmp = target.with_suffix(".json.tmp")
+                tmp.write_bytes(data)
+                tmp.replace(target)
+                restored += 1
+        return restored

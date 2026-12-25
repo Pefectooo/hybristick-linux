@@ -442,6 +442,8 @@ class InputWorker:
         self._pressed_buttons: set[int] = set()
         self._swallowed_hat_x: bool = False
         self._swallowed_hat_y: bool = False
+        self._lt_macro_pressed: bool = False
+        self._rt_macro_pressed: bool = False
 
         self._snapshot = TelemetrySnapshot(
             active=self._active,
@@ -664,6 +666,8 @@ class InputWorker:
         self._pressed_buttons.clear()
         self._swallowed_hat_x = False
         self._swallowed_hat_y = False
+        self._lt_macro_pressed = False
+        self._rt_macro_pressed = False
         self._prev_hat_x = 0
         self._prev_hat_y = 0
         for key in self._dpad_state:
@@ -872,8 +876,8 @@ class InputWorker:
             self._out_lx = olx
             self._out_ly = oly
             if ui is not None:
-                ui.write(EV_ABS, ABS_X, denormalize_stick_axis(olx))
-                ui.write(EV_ABS, ABS_Y, denormalize_stick_axis(oly))
+                ui.write(EV_ABS, ABS_RX if cfg.swap_sticks else ABS_X, denormalize_stick_axis(olx))
+                ui.write(EV_ABS, ABS_RY if cfg.swap_sticks else ABS_Y, denormalize_stick_axis(oly))
 
         if emit_right:
             if cfg.right_stick_enabled:
@@ -886,8 +890,8 @@ class InputWorker:
             self._out_rx = orx
             self._out_ry = ory
             if ui is not None:
-                ui.write(EV_ABS, ABS_RX, denormalize_stick_axis(orx))
-                ui.write(EV_ABS, ABS_RY, denormalize_stick_axis(ory))
+                ui.write(EV_ABS, ABS_X if cfg.swap_sticks else ABS_RX, denormalize_stick_axis(orx))
+                ui.write(EV_ABS, ABS_Y if cfg.swap_sticks else ABS_RY, denormalize_stick_axis(ory))
 
         if ui is not None:
             ui.syn()
@@ -973,6 +977,16 @@ class InputWorker:
                     out_t = process_trigger_value(raw_t, cfg.lt_trigger)
                     self._raw_lt = raw_t
                     self._out_lt = out_t
+                    if has_macro_cb:
+                        if not self._lt_macro_pressed and out_t >= 96:
+                            self._lt_macro_pressed = True
+                            pending_macro_events.append(("gamepad_lt", True))
+                            if self._on_should_pre_suppress is not None and self._on_should_pre_suppress("gamepad_lt"):
+                                self._macro_stick_suppressed = True
+                                left_dirty = True
+                        elif self._lt_macro_pressed and out_t <= 48:
+                            self._lt_macro_pressed = False
+                            pending_macro_events.append(("gamepad_lt", False))
                     if ui is not None:
                         ui.write(EV_ABS, ABS_Z, out_t)
                     other_dirty = True
@@ -982,6 +996,16 @@ class InputWorker:
                     out_t = process_trigger_value(raw_t, cfg.rt_trigger)
                     self._raw_rt = raw_t
                     self._out_rt = out_t
+                    if has_macro_cb:
+                        if not self._rt_macro_pressed and out_t >= 96:
+                            self._rt_macro_pressed = True
+                            pending_macro_events.append(("gamepad_rt", True))
+                            if self._on_should_pre_suppress is not None and self._on_should_pre_suppress("gamepad_rt"):
+                                self._macro_stick_suppressed = True
+                                left_dirty = True
+                        elif self._rt_macro_pressed and out_t <= 48:
+                            self._rt_macro_pressed = False
+                            pending_macro_events.append(("gamepad_rt", False))
                     if ui is not None:
                         ui.write(EV_ABS, ABS_RZ, out_t)
                     other_dirty = True

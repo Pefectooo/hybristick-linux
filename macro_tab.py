@@ -31,6 +31,7 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -709,6 +710,7 @@ class MacroTabWidget(QWidget):
     _state_changed_sig = pyqtSignal(bool)
     _activity_sig = pyqtSignal(dict)
     _macro_active_sig = pyqtSignal(list, list)
+    _virtual_keys_sig = pyqtSignal(list, bool)
 
     def __init__(
         self,
@@ -741,6 +743,7 @@ class MacroTabWidget(QWidget):
         self._state_changed_sig.connect(self._on_external_state_change)
         self._activity_sig.connect(self._append_activity_item)
         self._macro_active_sig.connect(self._on_macro_active_changed)
+        self._virtual_keys_sig.connect(self._on_virtual_keys_changed)
 
         self._build_ui()
         self.refresh_all()
@@ -766,6 +769,11 @@ class MacroTabWidget(QWidget):
             self._macro_active_sig.emit(
                 list(payload.get("active_ids") or []),
                 list(payload.get("active_names") or []),
+            )
+        elif event_type == "virtual_keys_changed":
+            self._virtual_keys_sig.emit(
+                list(payload.get("keys") or []),
+                bool(payload.get("dry_run", False)),
             )
 
     def _on_macro_active_changed(self, active_ids: list, active_names: list) -> None:
@@ -908,9 +916,25 @@ class MacroTabWidget(QWidget):
 
         self.search_edit = QLineEdit(page)
         self.search_edit.setPlaceholderText("Filter macros...")
-        self.search_edit.setMaximumWidth(180)
+        self.search_edit.setMaximumWidth(155)
         self.search_edit.textChanged.connect(self._on_search_changed)
         filter_row.addWidget(self.search_edit)
+
+        self.import_one_btn = QPushButton("Import 1", page)
+        self.import_one_btn.setObjectName("CompactBtn")
+        self.import_one_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.import_one_btn.setToolTip("Import a single shared macro .json file")
+        self.import_one_btn.clicked.connect(self._on_import_single_macro)
+        filter_row.addWidget(self.import_one_btn)
+
+        self.bulk_btn = QPushButton("Bulk ▾", page)
+        self.bulk_btn.setObjectName("CompactBtn")
+        self.bulk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        bulk_menu = QMenu(self.bulk_btn)
+        bulk_menu.addAction("Disable All Macros", self.bulk_disable_all)
+        bulk_menu.addAction("Enable All Bound Macros", self.bulk_enable_bound)
+        self.bulk_btn.setMenu(bulk_menu)
+        filter_row.addWidget(self.bulk_btn)
         pl.addLayout(filter_row)
 
         scroll = QScrollArea(page)
@@ -1135,13 +1159,34 @@ class MacroTabWidget(QWidget):
         layout.setSpacing(8)
 
         head = QHBoxLayout()
+        head.setSpacing(8)
         head.addWidget(_make_section_label("LIVE MACRO ACTIVITY LOG", card))
         head.addStretch(1)
+
+        dr_lbl = QLabel("Dry-Run (Log Only)", card)
+        dr_lbl.setObjectName("MutedText")
+        head.addWidget(dr_lbl)
+        self.dry_run_toggle = ToggleSwitch(card)
+        self.dry_run_toggle.setChecked(self._engine.is_dry_run())
+        self.dry_run_toggle.toggled.connect(self._on_dry_run_toggled)
+        head.addWidget(self.dry_run_toggle)
+
         clr = QPushButton("Clear", card)
+        clr.setObjectName("CompactBtn")
         clr.setCursor(Qt.CursorShape.PointingHandCursor)
         clr.clicked.connect(self._clear_activity)
         head.addWidget(clr)
         layout.addLayout(head)
+
+        live_row = QHBoxLayout()
+        live_row.setSpacing(8)
+        live_lbl = QLabel("VIRTUAL KEYS:", card)
+        live_lbl.setObjectName("SectionHeader")
+        live_row.addWidget(live_lbl)
+        self.live_keys_pill = QLabel("Idle", card)
+        self.live_keys_pill.setObjectName("StatusPill")
+        live_row.addWidget(self.live_keys_pill, 1)
+        layout.addLayout(live_row)
 
         self.activity_list = QListWidget(card)
         self.activity_list.setObjectName("ProfileList")
@@ -1370,6 +1415,13 @@ class MacroTabWidget(QWidget):
             dup_btn.setToolTip("Duplicate macro")
             dup_btn.clicked.connect(lambda _c=False, _id=mid: self._on_duplicate_macro(_id))
             bot_row.addWidget(dup_btn)
+
+            share_btn = QPushButton("Share", card)
+            share_btn.setObjectName("CompactBtn")
+            share_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            share_btn.setToolTip("Export this single macro as a shareable .json file")
+            share_btn.clicked.connect(lambda _c=False, _id=mid: self._on_share_macro(_id))
+            bot_row.addWidget(share_btn)
 
             test_btn = QPushButton("Test", card)
             test_btn.setObjectName("CompactBtn")
@@ -1846,3 +1898,83 @@ class MacroTabWidget(QWidget):
     def _clear_activity(self) -> None:
         self._engine.clear_activity()
         self.activity_list.clear()
+
+    def _on_dry_run_toggled(self, checked: bool) -> None:
+        self._engine.set_dry_run(bool(checked))
+
+    def _on_virtual_keys_changed(self, keys: list, dry_run: bool) -> None:
+        if not hasattr(self, "live_keys_pill"):
+            return
+        if keys:
+            prefix = "[DRY-RUN] " if dry_run else ""
+            text = prefix + "  +  ".join(display_label(str(k)) for k in keys)
+            _set_pill_state(self.live_keys_pill, text, "warn" if dry_run else "ok")
+        else:
+            _set_pill_state(
+                self.live_keys_pill,
+                "DRY-RUN Idle (no keys sent)" if dry_run else "Idle",
+                "warn" if dry_run else "",
+            )
+
+    def _on_share_macro(self, macro_id: str) -> None:
+        macro = self._cfg.get_macro(macro_id)
+        if not macro:
+            return
+        all_vars = self._cfg.get_delay_vars()
+        ref_vars: dict[str, Any] = {}
+        for stage_key in ("stage1", "stage2"):
+            for step in macro.get(stage_key) or []:
+                if step.get("type") == "delay_var":
+                    vn = str(step.get("var", ""))
+                    if vn in all_vars:
+                        ref_vars[vn] = all_vars[vn]
+        payload = {"hybristick_macro_share": 1, "macro": macro, "delay_vars": ref_vars}
+        default_name = f"{_slugify_id(str(macro.get('name', macro_id)))}.json"
+        path, _ = QFileDialog.getSaveFileName(self, "Share Macro JSON", default_name, "JSON Files (*.json)")
+        if not path:
+            return
+        try:
+            Path(path).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        except Exception as exc:
+            QMessageBox.warning(self, "Share Failed", str(exc))
+
+    def _on_import_single_macro(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Import Shared Macro JSON", "", "JSON Files (*.json)")
+        if not path:
+            return
+        try:
+            raw = json.loads(Path(path).read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("Invalid macro JSON file.")
+            macro = dict(raw["macro"]) if "macro" in raw and isinstance(raw["macro"], dict) else dict(raw)
+            if "name" not in macro:
+                raise ValueError("Missing macro 'name' field.")
+            base_id = str(macro.get("id") or _slugify_id(str(macro["name"])))
+            new_id = base_id
+            idx = 2
+            while self._cfg.get_macro(new_id) is not None:
+                new_id = f"{base_id}_{idx}"
+                idx += 1
+            macro["id"] = new_id
+            if isinstance(raw.get("delay_vars"), dict):
+                existing_vars = self._cfg.get_delay_vars()
+                for k, v in raw["delay_vars"].items():
+                    if k not in existing_vars:
+                        self._cfg.set_delay_var(str(k), int(round(float(v))))
+            self._cfg.add_macro(macro)
+            self.refresh_all()
+        except Exception as exc:
+            QMessageBox.warning(self, "Import Macro Failed", str(exc))
+
+    def bulk_disable_all(self) -> None:
+        for m in self._cfg.get_macros():
+            if m.get("enabled"):
+                self._cfg.update_macro(str(m["id"]), {"enabled": False})
+        self._rebuild_library()
+
+    def bulk_enable_bound(self) -> None:
+        for m in self._cfg.get_macros():
+            has_hk = bool(m.get("hotkey"))
+            if bool(m.get("enabled")) != has_hk:
+                self._cfg.update_macro(str(m["id"]), {"enabled": has_hk})
+        self._rebuild_library()

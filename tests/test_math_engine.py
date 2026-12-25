@@ -434,6 +434,12 @@ class TestMathEngine(unittest.TestCase):
         self.assertEqual(process_trigger_value(40, hair_t), 0)
         self.assertEqual(process_trigger_value(60, hair_t), 255)
 
+        # Axis inversion (invert_x / invert_y)
+        inv_cfg = StickConfig(inner_deadzone=0.0, outer_shape="circle", invert_x=True, invert_y=True)
+        ix, iy = self._proc(inv_cfg, 0.6, -0.4)
+        self.assertAlmostEqual(ix, -0.6, places=5)
+        self.assertAlmostEqual(iy, 0.4, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

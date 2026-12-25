@@ -526,6 +526,24 @@ class TestMacrosIntegration(unittest.TestCase):
             engine.handle_key_event("gamepad_rb", False)
             engine.handle_key_event("gamepad_select", False)
 
+            # Dry-Run mode emits virtual_keys_changed without writing real virtual output
+            vkeys_events: list[dict] = []
+            out.clear_events()
+            engine_dr = MacroEngine(
+                config=cfg,
+                virtual_input=out,
+                on_event=lambda et, pl: vkeys_events.append(pl) if et == "virtual_keys_changed" else None,
+                get_active_profiles=lambda: ["global", "rocket_league"],
+                sleep_fn=_rec_sleep,
+            )
+            engine_dr.set_dry_run(True)
+            engine_dr.trigger_macro_test("scaled_macro")
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and not any(e.get("keys") for e in vkeys_events):
+                time.sleep(0.01)
+            self.assertEqual(out.events, [])
+            self.assertTrue(any("comma" in e.get("keys", []) for e in vkeys_events))
+
 
 if __name__ == "__main__":
     unittest.main()

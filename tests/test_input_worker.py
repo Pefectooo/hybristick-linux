@@ -413,5 +413,57 @@ class TestInputWorker(unittest.TestCase):
         worker.close_fds()
 
 
+    def test_stick_swap_and_trigger_macro_edges(self) -> None:
+        dev = FakeDevice(
+            "Southpaw Pad",
+            {ABS_X: (-32768, 32767), ABS_Y: (-32768, 32767), ABS_Z: (0, 255), ABS_RZ: (0, 255)},
+            [BTN_SOUTH],
+        )
+        ui = FakeUInput()
+        macro_evs: list[tuple[str, bool]] = []
+        cfg = PipelineConfig.build(
+            left=StickConfig(inner_deadzone=0.0, outer_shape="circle"),
+            swap_sticks=True,
+        )
+        worker = InputWorker(
+            initial_config=cfg,
+            device_factory=lambda _p: dev,
+            uinput_factory=lambda: ui,
+            on_button_event=lambda tok, pr: macro_evs.append((tok, pr)),
+        )
+        worker.start()
+        worker.set_device("/dev/input/event96")
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and not dev.grabbed:
+            time.sleep(0.01)
+
+        dev.push([
+            FakeEvent(EV_ABS, ABS_X, 32767),
+            FakeEvent(EV_ABS, ABS_Z, 200),
+            FakeEvent(EV_ABS, ABS_RZ, 220),
+            FakeEvent(EV_SYN, SYN_REPORT, 0),
+        ])
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and len(macro_evs) < 2:
+            time.sleep(0.01)
+
+        self.assertTrue(any(t == EV_ABS and c == ABS_RX and v > 30000 for t, c, v in ui.writes))
+        self.assertIn(("gamepad_lt", True), macro_evs)
+        self.assertIn(("gamepad_rt", True), macro_evs)
+
+        dev.push([
+            FakeEvent(EV_ABS, ABS_Z, 10),
+            FakeEvent(EV_ABS, ABS_RZ, 10),
+            FakeEvent(EV_SYN, SYN_REPORT, 0),
+        ])
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and len(macro_evs) < 4:
+            time.sleep(0.01)
+        self.assertIn(("gamepad_lt", False), macro_evs)
+        self.assertIn(("gamepad_rt", False), macro_evs)
+
+        worker.stop()
+        worker.close_fds()
+
 if __name__ == "__main__":
     unittest.main()

@@ -201,6 +201,8 @@ class MacroEngine:
         self._stick_suppressed_state = False
         self._profile_cycle_hk: List[str] = []
         self._on_profile_cycle: Optional[Callable[[], None]] = None
+        self._dry_run: bool = False
+        self._virtual_held: Set[str] = set()
 
         self._cache = _DispatchCache(self.config.get_fast_snapshot())
         self.config.add_listener(self._rebuild_cache)
@@ -340,6 +342,34 @@ class MacroEngine:
         self._emit("activity_cleared", {})
 
     # ── Status ───────────────────────────────────────────────────────────────
+
+    def set_dry_run(self, enabled: bool) -> None:
+        want = bool(enabled)
+        with self._lock:
+            self._dry_run = want
+            self._virtual_held.clear()
+        self._emit("virtual_keys_changed", {"keys": [], "dry_run": want})
+        self.log_activity("toggle", f"Dry-Run mode {'ON (Log Only)' if want else 'OFF (Live Output)'}")
+
+    def is_dry_run(self) -> bool:
+        with self._lock:
+            return self._dry_run
+
+    def _emit_virtual_press(self, tok: str, dry_run: bool) -> None:
+        if not dry_run:
+            self.output.press(tok)
+        with self._lock:
+            self._virtual_held.add(tok)
+            snap = sorted(self._virtual_held)
+        self._emit("virtual_keys_changed", {"keys": snap, "dry_run": dry_run})
+
+    def _emit_virtual_release(self, tok: str, dry_run: bool) -> None:
+        if not dry_run:
+            self.output.release(tok)
+        with self._lock:
+            self._virtual_held.discard(tok)
+            snap = sorted(self._virtual_held)
+        self._emit("virtual_keys_changed", {"keys": snap, "dry_run": dry_run})
 
     def is_recording(self) -> bool:
         with self._lock:
@@ -484,8 +514,12 @@ class MacroEngine:
             self._active_macro_names.clear()
             self._active_suppress_macros.clear()
             self._staged_state.clear()
+            self._virtual_held.clear()
+            dry = self._dry_run
         self._notify_active_macro_state()
-        self.output.release_all()
+        self._emit("virtual_keys_changed", {"keys": [], "dry_run": dry})
+        if not dry:
+            self.output.release_all()
 
     # ── Key Resolution & Timing ──────────────────────────────────────────────
 
@@ -540,6 +574,7 @@ class MacroEngine:
     ) -> bool:
         pressed_by_run: List[str] = []
         completed = True
+        dry_run = self.is_dry_run()
         try:
             scale = float(speed_scale)
         except (TypeError, ValueError):
@@ -562,14 +597,14 @@ class MacroEngine:
             if auto_boost and not stop_event.is_set():
                 boost_tok = self.resolve_key("boost", profile_id)
                 if boost_tok:
-                    self.output.press(boost_tok)
+                    self._emit_virtual_press(boost_tok, dry_run)
                     pressed_by_run.append(boost_tok)
             for step in steps:
                 if stop_event.is_set():
                     completed = False
                     break
                 if ps_tok and not ps_pressed and elapsed_ms >= ps_start_ms:
-                    self.output.press(ps_tok)
+                    self._emit_virtual_press(ps_tok, dry_run)
                     if ps_tok not in pressed_by_run:
                         pressed_by_run.append(ps_tok)
                     ps_pressed = True
@@ -577,13 +612,13 @@ class MacroEngine:
                 if stype == "press":
                     tok = self.resolve_key(str(step.get("key", "")), profile_id)
                     if tok:
-                        self.output.press(tok)
+                        self._emit_virtual_press(tok, dry_run)
                         if tok not in pressed_by_run:
                             pressed_by_run.append(tok)
                 elif stype == "release":
                     tok = self.resolve_key(str(step.get("key", "")), profile_id)
                     if tok:
-                        self.output.release(tok)
+                        self._emit_virtual_release(tok, dry_run)
                         if tok in pressed_by_run:
                             pressed_by_run.remove(tok)
                 elif stype in ("delay", "delay_var"):
@@ -594,7 +629,7 @@ class MacroEngine:
                     elapsed_ms += ms
             if completed and ps_tok and not stop_event.is_set():
                 if not ps_pressed:
-                    self.output.press(ps_tok)
+                    self._emit_virtual_press(ps_tok, dry_run)
                     if ps_tok not in pressed_by_run:
                         pressed_by_run.append(ps_tok)
                     ps_pressed = True
@@ -603,7 +638,7 @@ class MacroEngine:
         finally:
             # Never leave stuck keys if interrupted or aborted
             for tok in pressed_by_run:
-                self.output.release(tok)
+                self._emit_virtual_release(tok, dry_run)
         return completed
 
     def _hotkey_matches(self, hotkey: List[str], trigger_token: str) -> bool:

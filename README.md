@@ -26,7 +26,7 @@ Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible wi
 ## Complete Feature & Function Reference
 
 ### 1. Header Bar & System Tray
-- **Controller Selector, Hotplug, Mini Mode & Status Dot:** Scans `/dev/input/event*` (automatically filtering out its own virtual devices and non-gamepad motion/touchpad nodes) and watches `/dev/input/event*` for controller plug/unplug events. Header includes a **`v1.3.0`** version badge, a **`Mini`** button to collapse into an always-on-top compact telemetry monitor, and a live status dot (green = grabbed, amber = connected/shared, cyan = paused, red = disconnected). Window size, position, and last active tab are persisted automatically.
+- **Controller Selector, Hotplug, Mini Mode & Status Dot:** Scans `/dev/input/event*` (automatically filtering out its own virtual devices and non-gamepad motion/touchpad nodes) and watches `/dev/input/event*` for controller plug/unplug events. Header includes a **`v1.4.0`** version badge, a **`Mini`** button to collapse into an always-on-top compact telemetry monitor, a **`?`** shortcuts & tips cheatsheet button, and a live status dot (green = grabbed, amber = connected/shared, cyan = paused, red = disconnected). Window size, position, and last active tab are persisted automatically.
 - **In-App Toast Notifications:** Non-blocking toast banner for profile switches, saves, imports/exports, calibration results, autostart changes, and update checks.
 - **Profile Quick-Switcher:** Instantly swap between saved JSON profiles from the header bar or system tray menu.
 - **Master `ACTIVE / GRABBED` Toggle:** Enables/pauses virtual processing and immediately grabs or ungrabs the physical controller.
@@ -35,7 +35,7 @@ Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible wi
 ### 2. Live 2D Stick Visualizer & Telemetry
 - **Antialiased `QPainter` Canvas:** Renders the radar grid, 45° diagonal guides, central inner deadzone polygon (+ axial snap strips when enabled), outer hybrid boundary curve, shaded diagonal boost zone, rim-level cardinal snap wedges (computed from exact post-deadzone magnitude), live `MACRO: <Name>` / `MACRO LOCK` / `STALL LOCK` indicator pills, optional **`Ghost` / Peak Physical Reach** overlay (with `Reset Peak`), raw physical stick position (cyan dot), and processed output (glowing crimson dot with fading motion trail).
 - **Live Trigger & Button Monitor Strip:** Compact dual-layer `LT`/`RT` bars (raw vs output + hair-trigger threshold tick) and live glowing button pills (`A`, `B`, `X`, `Y`, `LB`, `RB`, `L3`, `R3`, `DPAD`) directly beneath the visualizer.
-- **Stick Circularity & Health Diagnostics (`Diag`):** 72-sector 360° perimeter circularity test (Gamepad-Tester style average error %), resting center drift readout, and Min / Avg / Max polling rate stability monitor.
+- **Stick Circularity & Health Diagnostics (`Diag`):** 72-sector 360° perimeter circularity test (Gamepad-Tester style average error %), live **Stick Angle (`°`) & 45° Diagonal Error (`Δ45°`)** readout, resting center drift readout, and Min / Avg / Max polling rate stability monitor.
 - **Interactive Preview:** Drag inside the visualizer with the left mouse button to preview curves and boundaries without a controller attached. Right-click to pin/clear a test point.
 - **Left / Right Stick Selector:** Tune the Left Stick independently, and optionally enable processing for the Right Stick (when disabled, the Right Stick passes straight through unmodified).
 - **Live Telemetry Strip:** Real-time tabular monospace readouts for `RAW X/Y`, `OUT X/Y`, `MAGNITUDE`, `POLLING (Hz)`, and `LATENCY (µs)`.
@@ -76,8 +76,8 @@ Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible wi
 ### 5. Tab: `Smoothing & Axes`
 ![Smoothing & Axes Tab](assets/screenshots/tab_smoothing.png)
 
-- **Independent X / Y Outer Scaling:**
-  - Separate `X-Axis Outer Scale` and `Y-Axis Outer Scale` multipliers (`0.50×–1.50×`) with a `Reset 1.00×` button.
+- **Axis Scaling & Orientation:**
+  - Separate `X-Axis Outer Scale` and `Y-Axis Outer Scale` multipliers (`0.50×–1.50×`), **`Invert X` / `Invert Y`** per stick, **`Swap L ↔ R (Southpaw)`** per profile, **`Copy L → R`**, and **`Reset 1.00×`**.
 - **Diagonal Stability:**
   - `45° Diagonal Lock Assist` (`0.00–1.00`): Subtle rim-weighted stabilization toward 45° while preserving exact cardinal axes and monotonic angle mapping.
 - **Cardinal Axis Snap (Stall & Flip Cancel):**
@@ -105,7 +105,7 @@ Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible wi
 ### 6. Tab: `Macros` (Integrated KBM Macro Suite)
 ![Macros Tab](assets/screenshots/tab_macros.png)
 
-Shares the single `EVIOCGRAB` controller connection (bridging `EV_KEY` buttons and Xbox `ABS_HAT0X` / `ABS_HAT0Y` D-pad hats) **and** runs a lightweight global `evdev` keyboard/mouse listener (`macros/kbm_listener.py`) so both gamepad and keyboard hotkeys work globally in-game on Wayland and X11.
+Shares the single `EVIOCGRAB` controller connection (bridging `EV_KEY` buttons, Xbox `ABS_HAT0X` / `ABS_HAT0Y` D-pad hats, **and analog `LT`/`RT` trigger thresholds**) **and** runs a lightweight global `evdev` keyboard/mouse listener (`macros/kbm_listener.py`) so both gamepad and keyboard hotkeys work globally in-game on Wayland and X11.
 
 #### Requirements to Run Macros
 - **Linux `uinput` & `input` group permissions:** Run `./install.sh` once (which loads `uinput`, installs `/etc/udev/rules.d/99-hybristick-uinput.rules`, and adds your user to the `input` group), then **log out and back in** so the `KBM UINPUT` badge turns green (otherwise macros run in safe `MOCK KBM` preview mode).
@@ -113,9 +113,10 @@ Shares the single `EVIOCGRAB` controller connection (bridging `EV_KEY` buttons a
 - **Controller Speedflip Parity (Recommended):** Click **`Speedflip Check`** in the Macros header to verify & one-click auto-fix: `Exclusive Grab` ON, `RT` Hair-Trigger ON (`≤ 0.08`), `Neutralize Left Stick During Macros` ON, `Swallow Macro Hotkey Buttons` ON, and `Auto-Boost` + `Auto-Drift` ON.
 - **Optional Window Detection (`RL Focus Only` / Auto-Switch):** Works out of the box with `hyprctl` (Hyprland), `swaymsg` (Sway), `kdotool` (KDE Plasma), or `xdotool` (X11), with `/proc` fallback. Leave `RL Focus Only` OFF if you don't need window gating.
 
-- **Header Controls:** Master `Enable Macros` toggle, `RL Focus Only` toggle (default OFF for reliable Wayland/Proton/Heroic operation; enable to restrict macros to active Rocket League window detection), one-click **`Speedflip Check`** readiness wizard (verifies & auto-fixes Exclusive Grab, RT Hair-Trigger, Stick Neutralize, Button Swallow, Auto-Boost, and Auto-Drift), live **`Record`** button (captures real-time keyboard input sequences with a live step counter straight into the editor), **`+ New`** macro button, **`Stop All`** emergency stop, and live `KBM UINPUT` / `MOCK KBM` + `ACTIVE` / `PAUSED` pills.
+- **Header Controls:** Master `Enable Macros` toggle, `RL Focus Only` toggle (default OFF for reliable Wayland/Proton/Heroic operation; enable to restrict macros to active Rocket League window detection), one-click **`Speedflip Check` / Health Doctor** wizard (verifies system `/dev/uinput`, `input` group, gamepad grab, compositor tools, and auto-fixes all 5 controller Speedflip parity checks), live **`Record`** button, **`+ New`** macro button, **`Stop All`** emergency stop, and live `KBM UINPUT` / `MOCK KBM` + `ACTIVE` / `PAUSED` pills.
 - **Sub-tab: `Library` (24 Built-in Macros + Full CRUD):**
-  - Filter bar (`All`, `Simple`, `2-Stage`, `Cond.`, `On`) and instant search box (filters card visibility in place with zero widget rebuild lag).
+  - Filter bar (`All`, `Simple`, `2-Stage`, `Cond.`, `On`), instant search box, **`Import 1`** single-macro importer, and **`Bulk ▾`** actions (`Disable All`, `Enable Bound Only`).
+  - Single-macro **`Share`** button on every card (exports that macro + its referenced delay variables as a portable `.json` file).
   - Supports all 3 macro types:
     - **Simple (`simple`):** Single-stage sequences with optional `Repeat S1` while held.
     - **Dual-Stage / 2-Stage (`staged`):** First press runs **Stage 1**; pressing again while Stage 1 is running (queued) or within `Stage 2 Window (ms)` runs **Stage 2**. Supports independent `Repeat S1` and `Repeat S2` while held.
@@ -130,13 +131,13 @@ Shares the single `EVIOCGRAB` controller connection (bridging `EV_KEY` buttons a
 - **Sub-tab: `Key Mappings`:**
   - Profile selector with **`+ Add`** profile, **`Del`** custom profile, and **`+ Key Bind`** actions (plus per-binding delete).
   - Editable Rocket League KBM bindings (`jump`, `boost`, `move_forward`, `backward`, `air_steer_left`, `air_steer_right`, `air_roll_left`, `air_roll_right`, `powerslide`) defaulting to `comma`, `period`, `w`, `s`, `a`, `d`, `q`, `e`, and `shift`.
-- **Sub-tab: `Activity`:** Live log of macro executions (including Stage 1/2 and Conditional LEFT/RIGHT routing), toggles, and stops with a `Clear` button.
+- **Sub-tab: `Activity`:** Live log of macro executions (including Stage 1/2 and Conditional LEFT/RIGHT routing), **`Dry-Run (Log Only)`** sandbox toggle, live **Virtual Keys** indicator pill, and `Clear` button.
 
 ### 7. Tab: `Profiles`
 ![Profiles Tab](assets/screenshots/tab_profiles.png)
 
 - JSON profiles stored in `~/.config/hybristick-linux/profiles/` (plus `settings.json` and `macros.json`).
-- Full CRUD: `Load`, `Save` (`Ctrl+S`, shows `Save *` when there are unsaved changes with confirmation feedback), **`Revert`** (one-click discard of unsaved edits), **`Undo` / `Redo` (`Ctrl+Z` / `Ctrl+Y`)**, `Save As...`, `Rename`, `Set Default`, `Delete`, plus **`Import Profile...`** and **`Export Profile...`** for sharing JSON presets.
+- Full CRUD: `Load`, `Save` (`Ctrl+S`, shows `Save *` when there are unsaved changes with confirmation feedback), **`Revert`** (one-click discard of unsaved edits), **`Undo` / `Redo` (`Ctrl+Z` / `Ctrl+Y`)**, `Save As...`, **`Clone`**, `Rename`, `Set Default`, `Delete`, `Import/Export Profile...`, plus one-click **`Backup All (.zip)` / `Restore (.zip)`** for all profiles, settings, and macros.
 - Includes 3 starter profiles seeded automatically on first launch:
   1. `Raw Default`
   2. `Comp Hybrid (Circle + Square)` (default)
