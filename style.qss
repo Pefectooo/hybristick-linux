@@ -38,7 +38,7 @@ QFrame#MacroCard:hover {
     border-left-color: #3B445E;
 }
 
-QFrame#MacroCard[enabled="true"] {
+QFrame#MacroCard[macro_enabled="true"] {
     border-color: #2A3144;
     border-left: 3px solid #36E080;
 }

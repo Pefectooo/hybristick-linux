@@ -1324,7 +1324,7 @@ class MacroTabWidget(QWidget):
 
             card = QFrame()
             card.setObjectName("MacroCard")
-            card.setProperty("enabled", "true" if enabled else "false")
+            card.setProperty("macro_enabled", "true" if enabled else "false")
             card.setProperty("running", "true" if mid in self._running_macro_ids else "false")
             self._cards_by_id[mid] = card
             card_v = QVBoxLayout(card)
@@ -1689,12 +1689,12 @@ class MacroTabWidget(QWidget):
                 entry["enabled"] = bool(enabled)
                 has_hk = bool(entry["hotkey"])
                 card = entry["card"]
-                card.setProperty("enabled", "true" if enabled else "false")
+                card.setProperty("macro_enabled", "true" if enabled else "false")
                 card.style().unpolish(card)
                 card.style().polish(card)
                 break
         if has_hk:
-            self._rebuild_library()
+            QTimer.singleShot(0, self._rebuild_library)
         elif self._filter_mode == "enabled":
             self._apply_library_filter()
 

@@ -280,6 +280,12 @@ class TestGuiHeadless(unittest.TestCase):
 
             win.macro_tab.bulk_disable_all()
             self.assertFalse(any(m.get("enabled") for m in macro_cfg.get_macros()))
+            # Regression test: disabled macro cards must stay interactive so users can toggle them ON
+            hf_toggle = win.macro_tab._enable_toggles["half_flip"]
+            self.assertTrue(hf_toggle.isEnabled())
+            hf_toggle.click()
+            self._pump(4)
+            self.assertTrue(macro_cfg.get_macro("half_flip")["enabled"])
             win.macro_tab.bulk_enable_bound()
             self.assertTrue(any(m.get("enabled") for m in macro_cfg.get_macros()))
 
