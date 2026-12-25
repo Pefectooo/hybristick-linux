@@ -269,6 +269,8 @@ class TestInputWorker(unittest.TestCase):
         self.assertAlmostEqual(snap.out_lx, 1.0, places=3)
         self.assertAlmostEqual(snap.out_ly, -1.0, places=3)
         self.assertGreater(snap.latency_us, 0.0)
+        self.assertIn(BTN_SOUTH, snap.active_buttons)
+        self.assertIn(BTN_DPAD_RIGHT, snap.active_buttons)
 
         # Toggle grab off -> ungrabs cleanly
         worker.set_exclusive_grab(False)

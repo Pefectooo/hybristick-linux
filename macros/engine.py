@@ -178,7 +178,9 @@ class MacroEngine:
         self._lock = threading.RLock()
         self._pressed_keys: Set[str] = set()
         self._active_macros: Dict[str, threading.Event] = {}
+        self._active_macro_names: Dict[str, str] = {}
         self._active_suppress_macros: Set[str] = set()
+        self._last_active_ids: tuple[str, ...] = ()
         self._staged_state: Dict[str, Dict[str, Any]] = {}
         self._activity: Deque[Dict[str, Any]] = deque(maxlen=200)
 
@@ -227,17 +229,31 @@ class MacroEngine:
         return self._cache.swallow_macro_buttons
 
     def _notify_active_macro_state(self) -> None:
+        emit_active = False
+        active_ids: List[str] = []
+        active_names: List[str] = []
+        suppress_changed = False
+        want_suppress = False
         with self._lock:
+            cur_ids = tuple(self._active_macros.keys())
+            if cur_ids != self._last_active_ids:
+                self._last_active_ids = cur_ids
+                emit_active = True
+                active_ids = list(cur_ids)
+                active_names = [self._active_macro_names.get(mid, mid) for mid in cur_ids]
             want_suppress = bool(self._active_suppress_macros)
-            if want_suppress == self._stick_suppressed_state:
-                return
-            self._stick_suppressed_state = want_suppress
-        cb = self._on_active_macro_changed
-        if cb is not None:
-            try:
-                cb(want_suppress)
-            except Exception:
-                pass
+            if want_suppress != self._stick_suppressed_state:
+                self._stick_suppressed_state = want_suppress
+                suppress_changed = True
+        if emit_active:
+            self._emit("macro_active_changed", {"active_ids": active_ids, "active_names": active_names})
+        if suppress_changed:
+            cb = self._on_active_macro_changed
+            if cb is not None:
+                try:
+                    cb(want_suppress)
+                except Exception:
+                    pass
 
     def has_active_macros(self) -> bool:
         with self._lock:
@@ -451,6 +467,7 @@ class MacroEngine:
             for ev in self._active_macros.values():
                 ev.set()
             self._active_macros.clear()
+            self._active_macro_names.clear()
             self._active_suppress_macros.clear()
             self._staged_state.clear()
         self._notify_active_macro_state()
@@ -505,9 +522,17 @@ class MacroEngine:
         stop_event: threading.Event,
         auto_boost: bool = False,
         auto_powerslide: bool = False,
+        speed_scale: float = 1.0,
     ) -> bool:
         pressed_by_run: List[str] = []
         completed = True
+        try:
+            scale = float(speed_scale)
+        except (TypeError, ValueError):
+            scale = 1.0
+        scale = max(0.50, min(2.00, scale))
+        inv_scale = 1.0 / scale
+
         ps_tok = self.resolve_key("powerslide", profile_id) if auto_powerslide else ""
         ps_pressed = False
         elapsed_ms = 0.0
@@ -516,7 +541,7 @@ class MacroEngine:
             total_ms = 0.0
             for s in steps:
                 if s.get("type") in ("delay", "delay_var"):
-                    total_ms += self.resolve_delay_ms(s, False)
+                    total_ms += self.resolve_delay_ms(s, False) * inv_scale
             ps_start_ms = total_ms * 0.65
 
         try:
@@ -548,7 +573,7 @@ class MacroEngine:
                         if tok in pressed_by_run:
                             pressed_by_run.remove(tok)
                 elif stype in ("delay", "delay_var"):
-                    ms = self.resolve_delay_ms(step, humanize)
+                    ms = self.resolve_delay_ms(step, humanize) * inv_scale
                     if not self._sleep_fn(ms, stop_event):
                         completed = False
                         break
@@ -560,7 +585,7 @@ class MacroEngine:
                         pressed_by_run.append(ps_tok)
                     ps_pressed = True
                 # Brief landing slide tail so wheels stabilize with full supersonic momentum
-                self._sleep_fn(120.0, stop_event)
+                self._sleep_fn(120.0 * inv_scale, stop_event)
         finally:
             # Never leave stuck keys if interrupted or aborted
             for tok in pressed_by_run:
@@ -704,6 +729,7 @@ class MacroEngine:
 
     def _trigger_simple(self, macro: Dict[str, Any], force_no_repeat: bool = False) -> Optional[threading.Thread]:
         mid = str(macro.get("id"))
+        name = str(macro.get("name", mid))
         want_sup = self._macro_wants_stick_suppress(macro)
         with self._lock:
             existing = self._active_macros.get(mid)
@@ -711,6 +737,7 @@ class MacroEngine:
                 return None
             stop_ev = threading.Event()
             self._active_macros[mid] = stop_ev
+            self._active_macro_names[mid] = name
             if want_sup:
                 self._active_suppress_macros.add(mid)
         self._notify_active_macro_state()
@@ -722,7 +749,7 @@ class MacroEngine:
         humanize = bool(macro.get("humanize", False))
         auto_boost = bool(macro.get("auto_boost", False))
         auto_powerslide = bool(macro.get("auto_powerslide", False))
-        name = str(macro.get("name", mid))
+        speed_scale = float(macro.get("speed_scale", 1.0) or 1.0)
 
         def _worker() -> None:
             self.log_activity("macro", f"Ran {name}", "repeat" if repeat else "simple")
@@ -735,6 +762,7 @@ class MacroEngine:
                         stop_ev,
                         auto_boost=auto_boost,
                         auto_powerslide=auto_powerslide,
+                        speed_scale=speed_scale,
                     )
                     if not ok or not repeat:
                         break
@@ -744,6 +772,7 @@ class MacroEngine:
                 with self._lock:
                     if self._active_macros.get(mid) is stop_ev:
                         self._active_macros.pop(mid, None)
+                        self._active_macro_names.pop(mid, None)
                         self._active_suppress_macros.discard(mid)
                 self._notify_active_macro_state()
 
@@ -774,6 +803,7 @@ class MacroEngine:
 
             stop_ev = threading.Event()
             self._active_macros[mid] = stop_ev
+            self._active_macro_names[mid] = name
             if self._macro_wants_stick_suppress(macro):
                 self._active_suppress_macros.add(mid)
             repeat = bool(
@@ -792,6 +822,7 @@ class MacroEngine:
         stage2_repeat = bool(macro.get("stage2_repeat_while_held", False)) and not force_no_repeat
         auto_boost = bool(macro.get("auto_boost", False))
         auto_powerslide = bool(macro.get("auto_powerslide", False))
+        speed_scale = float(macro.get("speed_scale", 1.0) or 1.0)
 
         def _worker() -> None:
             current_stage = run_stage
@@ -817,6 +848,7 @@ class MacroEngine:
                             stop_ev,
                             auto_boost=auto_boost,
                             auto_powerslide=auto_powerslide,
+                            speed_scale=speed_scale,
                         )
                         if not ok or not rep:
                             break
@@ -848,6 +880,7 @@ class MacroEngine:
                 with self._lock:
                     if self._active_macros.get(mid) is stop_ev:
                         self._active_macros.pop(mid, None)
+                        self._active_macro_names.pop(mid, None)
                         self._active_suppress_macros.discard(mid)
                 self._notify_active_macro_state()
 

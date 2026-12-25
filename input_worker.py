@@ -180,6 +180,9 @@ class TelemetrySnapshot:
     out_rt: int = 0
     peak_lr: float = 0.0
     peak_rr: float = 0.0
+    active_buttons: tuple[int, ...] = ()
+    hat_x: int = 0
+    hat_y: int = 0
 
 
 def _make_absinfo(value: int, min_val: int, max_val: int) -> Any:
@@ -436,6 +439,7 @@ class InputWorker:
         self._macro_stick_suppressed: bool = False
         self._macro_suppress_prev: bool = False
         self._swallowed_buttons: set[int] = set()
+        self._pressed_buttons: set[int] = set()
         self._swallowed_hat_x: bool = False
         self._swallowed_hat_y: bool = False
 
@@ -657,6 +661,7 @@ class InputWorker:
         self._macro_stick_suppressed = False
         self._macro_suppress_prev = False
         self._swallowed_buttons.clear()
+        self._pressed_buttons.clear()
         self._swallowed_hat_x = False
         self._swallowed_hat_y = False
         self._prev_hat_x = 0
@@ -833,6 +838,9 @@ class InputWorker:
             out_rt=self._out_rt,
             peak_lr=self._peak_lr,
             peak_rr=self._peak_rr,
+            active_buttons=tuple(sorted(self._pressed_buttons)) if self._device is not None else (),
+            hat_x=self._prev_hat_x if self._device is not None else 0,
+            hat_y=self._prev_hat_y if self._device is not None else 0,
         )
 
     def _emit_sticks(
@@ -980,12 +988,16 @@ class InputWorker:
                 elif ev_code in (ABS_HAT0X, ABS_HAT0Y):
                     hat_v = -1 if ev_val < 0 else (1 if ev_val > 0 else 0)
                     swallow_hat = False
+                    if ev_code == ABS_HAT0X:
+                        prev = self._prev_hat_x
+                        self._prev_hat_x = hat_v
+                    else:
+                        prev = self._prev_hat_y
+                        self._prev_hat_y = hat_v
                     if has_macro_cb:
                         sw_fn = self._on_should_swallow
                         pre_fn = self._on_should_pre_suppress
                         if ev_code == ABS_HAT0X:
-                            prev = self._prev_hat_x
-                            self._prev_hat_x = hat_v
                             if prev != hat_v:
                                 if prev == -1:
                                     pending_macro_events.append(("gamepad_dpad_left", False))
@@ -1013,8 +1025,6 @@ class InputWorker:
                                     self._swallowed_hat_x = False
                                     swallow_hat = True
                         else:
-                            prev = self._prev_hat_y
-                            self._prev_hat_y = hat_v
                             if prev != hat_v:
                                 if prev == -1:
                                     pending_macro_events.append(("gamepad_dpad_up", False))
@@ -1047,6 +1057,11 @@ class InputWorker:
                         other_dirty = True
 
             elif ev_type == EV_KEY:
+                if ev_val == 1:
+                    self._pressed_buttons.add(ev_code)
+                elif ev_val == 0:
+                    self._pressed_buttons.discard(ev_code)
+
                 # One-shot capture listener for "Click to Bind Gamepad Button...".
                 if self._capturing_button and ev_val == 1:
                     self._captured_button = (ev_code, button_code_name(ev_code))

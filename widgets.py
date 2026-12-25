@@ -564,6 +564,7 @@ class StickVisualizerWidget(QWidget):
         self._out_y = 0.0
         self._stall_suppressed = False
         self._macro_suppressed = False
+        self._active_macro_name = ""
         self._show_ghost = False
         self._peak_reach = 0.0
         self._trail: deque[tuple[float, float]] = deque(maxlen=22)
@@ -585,6 +586,13 @@ class StickVisualizerWidget(QWidget):
             return
         self._config = cfg
         self._rebuild_geometry()
+        self.update()
+
+    def set_active_macro_name(self, name: str) -> None:
+        clean = (name or "").strip()
+        if clean == self._active_macro_name:
+            return
+        self._active_macro_name = clean
         self.update()
 
     def _rebuild_geometry(self) -> None:
@@ -945,13 +953,17 @@ class StickVisualizerWidget(QWidget):
         p.setPen(QColor("#8C96B0"))
         p.drawText(QRectF(rect.left() + 58, leg_y, 34, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "OUT")
 
-        if self._macro_suppressed:
-            pill_r = QRectF(center.x() - 46, leg_y, 92, 15)
+        if self._macro_suppressed or self._active_macro_name:
+            label = f"MACRO: {self._active_macro_name}" if self._active_macro_name else "MACRO LOCK"
+            if len(label) > 22:
+                label = label[:21] + "…"
+            pill_w = max(92.0, min(172.0, 14.0 + len(label) * 6.4))
+            pill_r = QRectF(center.x() - pill_w * 0.5, leg_y, pill_w, 15)
             p.setPen(QPen(QColor("#00E5FF"), 1.0))
             p.setBrush(QColor(0, 229, 255, 42))
             p.drawRoundedRect(pill_r, 4, 4)
             p.setPen(QColor("#7BF2FF"))
-            p.drawText(pill_r, Qt.AlignmentFlag.AlignCenter, "MACRO LOCK")
+            p.drawText(pill_r, Qt.AlignmentFlag.AlignCenter, label)
         elif self._stall_suppressed:
             pill_r = QRectF(center.x() - 44, leg_y, 88, 15)
             p.setPen(QPen(QColor("#FF2E4C"), 1.0))
@@ -1236,8 +1248,18 @@ class MacroTimelineWidget(QWidget):
         self._lanes: list[tuple[str, list[tuple[float, float]]]] = []
         self._total_ms: float = 0.0
 
-    def set_steps(self, steps: list[dict], delay_vars: dict[str, float] | None = None) -> None:
+    def set_steps(
+        self,
+        steps: list[dict],
+        delay_vars: dict[str, float] | None = None,
+        speed_scale: float = 1.0,
+    ) -> None:
         dvars = delay_vars or {}
+        try:
+            scale = max(0.50, min(2.00, float(speed_scale)))
+        except (TypeError, ValueError):
+            scale = 1.0
+        inv_scale = 1.0 / scale
         t = 0.0
         open_press: dict[str, float] = {}
         intervals: dict[str, list[tuple[float, float]]] = {}
@@ -1259,10 +1281,10 @@ class MacroTimelineWidget(QWidget):
                     start = open_press.pop(k)
                     intervals[k].append((start, max(start + 1.0, t)))
             elif st == "delay":
-                t += max(0.0, float(s.get("ms", 0) or 0))
+                t += max(0.0, float(s.get("ms", 0) or 0)) * inv_scale
             elif st == "delay_var":
                 vn = str(s.get("var", ""))
-                t += max(0.0, float(dvars.get(vn, s.get("default_ms", 0) or 0)))
+                t += max(0.0, float(dvars.get(vn, s.get("default_ms", 0) or 0))) * inv_scale
 
         for k, start in open_press.items():
             intervals[k].append((start, max(start + 1.0, t)))
@@ -1347,3 +1369,282 @@ class ToastBanner(QFrame):
         self.style().unpolish(self)
         self.style().polish(self)
         self.setVisible(True)
+
+
+class TriggerBarWidget(QWidget):
+    """Painted horizontal trigger meter showing raw vs output, deadzones, and hair-trigger threshold."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(36)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._label = "RT"
+        self._raw = 0
+        self._out = 0
+        self._in_dz = 0.0
+        self._out_dz = 0.0
+        self._hair_enabled = False
+        self._hair_thresh = 0.15
+
+    def set_state(
+        self,
+        label: str,
+        raw_val: int,
+        out_val: int,
+        inner_dz: float,
+        outer_dz: float,
+        hair_enabled: bool,
+        hair_threshold: float,
+    ) -> None:
+        raw_c = max(0, min(255, int(raw_val)))
+        out_c = max(0, min(255, int(out_val)))
+        state = (
+            label,
+            raw_c,
+            out_c,
+            round(float(inner_dz), 3),
+            round(float(outer_dz), 3),
+            bool(hair_enabled),
+            round(float(hair_threshold), 3),
+        )
+        prev = (
+            self._label,
+            self._raw,
+            self._out,
+            round(self._in_dz, 3),
+            round(self._out_dz, 3),
+            self._hair_enabled,
+            round(self._hair_thresh, 3),
+        )
+        if state == prev:
+            return
+        self._label = label
+        self._raw = raw_c
+        self._out = out_c
+        self._in_dz = float(inner_dz)
+        self._out_dz = float(outer_dz)
+        self._hair_enabled = bool(hair_enabled)
+        self._hair_thresh = float(hair_threshold)
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+
+        # Top caption row
+        f = QFont("JetBrains Mono", 8, QFont.Weight.Bold)
+        p.setFont(f)
+        raw_pct = int(round(self._raw * 100.0 / 255.0))
+        out_pct = int(round(self._out * 100.0 / 255.0))
+        p.setPen(QColor("#8C96B0"))
+        p.drawText(QRectF(2, 0, 140, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"{self._label} LIVE RESPONSE")
+        p.setPen(QColor("#00E5FF") if self._raw > 0 else QColor("#69728C"))
+        p.drawText(
+            QRectF(w - 170, 0, 76, 14),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            f"RAW {raw_pct:3d}%",
+        )
+        p.setPen(QColor("#FF4D67") if self._out > 0 else QColor("#69728C"))
+        p.drawText(
+            QRectF(w - 88, 0, 86, 14),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            f"→ OUT {out_pct:3d}%",
+        )
+
+        # Meter track
+        bar_y = 18.0
+        bar_h = 14.0
+        track = QRectF(1.0, bar_y, max(20.0, w - 2.0), bar_h)
+        p.setPen(QPen(QColor("#232734"), 1.0))
+        p.setBrush(QColor("#0C0E14"))
+        p.drawRoundedRect(track, 5.0, 5.0)
+
+        inner_w = track.width() - 2.0
+        x0 = track.left() + 1.0
+        y0 = track.top() + 1.0
+        ih = bar_h - 2.0
+
+        # Deadzone shaded bands
+        if self._in_dz > 0.001:
+            dz_w = inner_w * max(0.0, min(0.49, self._in_dz))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 16))
+            p.drawRoundedRect(QRectF(x0, y0, dz_w, ih), 3.0, 3.0)
+        if self._out_dz > 0.001:
+            odz_w = inner_w * max(0.0, min(0.49, self._out_dz))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 16))
+            p.drawRoundedRect(QRectF(x0 + inner_w - odz_w, y0, odz_w, ih), 3.0, 3.0)
+
+        # Raw fill (top half, translucent cyan)
+        if self._raw > 0:
+            rw = max(3.0, inner_w * (self._raw / 255.0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 229, 255, 140))
+            p.drawRoundedRect(QRectF(x0, y0 + 1.0, rw, ih * 0.42), 2.0, 2.0)
+
+        # Processed output fill (bottom half, crimson)
+        if self._out > 0:
+            ow = max(3.0, inner_w * (self._out / 255.0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(COLOR_CRIMSON)
+            p.drawRoundedRect(QRectF(x0, y0 + ih * 0.50, ow, ih * 0.44), 2.0, 2.0)
+
+        # Hair-trigger threshold tick (bright amber)
+        if self._hair_enabled:
+            hx = x0 + inner_w * max(0.01, min(0.99, self._hair_thresh))
+            p.setPen(QPen(QColor("#FFB647"), 1.8))
+            p.drawLine(QPointF(hx, bar_y - 1.5), QPointF(hx, bar_y + bar_h + 1.5))
+
+        p.end()
+
+
+class TriggerButtonMonitorWidget(QFrame):
+    """Compact live strip under the Stick Visualizer showing LT/RT bars + pressed button pills."""
+
+    _BUTTON_SPECS: tuple[tuple[str, int], ...] = (
+        ("A", 304),
+        ("B", 305),
+        ("X", 307),
+        ("Y", 308),
+        ("LB", 310),
+        ("RB", 311),
+        ("L3", 317),
+        ("R3", 318),
+        ("DPAD", -1),
+    )
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("InputMonitorStrip")
+        self.setFixedHeight(40)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+
+        self._raw_lt = 0
+        self._out_lt = 0
+        self._raw_rt = 0
+        self._out_rt = 0
+        self._lt_hair = (False, 0.15)
+        self._rt_hair = (False, 0.15)
+        self._active_buttons: frozenset[int] = frozenset()
+        self._hat_active = False
+
+    def set_state(
+        self,
+        raw_lt: int,
+        out_lt: int,
+        raw_rt: int,
+        out_rt: int,
+        active_buttons: tuple[int, ...],
+        hat_x: int = 0,
+        hat_y: int = 0,
+        lt_hair: tuple[bool, float] = (False, 0.15),
+        rt_hair: tuple[bool, float] = (False, 0.15),
+    ) -> None:
+        bset = frozenset(active_buttons)
+        hat_on = bool(hat_x or hat_y or (bset & {544, 545, 546, 547}))
+        if (
+            raw_lt == self._raw_lt
+            and out_lt == self._out_lt
+            and raw_rt == self._raw_rt
+            and out_rt == self._out_rt
+            and bset == self._active_buttons
+            and hat_on == self._hat_active
+            and lt_hair == self._lt_hair
+            and rt_hair == self._rt_hair
+        ):
+            return
+        self._raw_lt = max(0, min(255, int(raw_lt)))
+        self._out_lt = max(0, min(255, int(out_lt)))
+        self._raw_rt = max(0, min(255, int(raw_rt)))
+        self._out_rt = max(0, min(255, int(out_rt)))
+        self._active_buttons = bset
+        self._hat_active = hat_on
+        self._lt_hair = lt_hair
+        self._rt_hair = rt_hair
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+
+        # Background frame
+        p.setPen(QPen(QColor("#232734"), 1.0))
+        p.setBrush(QColor("#13151C"))
+        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 10.0, 10.0)
+
+        # Left side: compact LT and RT dual bars
+        trig_w = min(136.0, max(96.0, w * 0.27))
+        pad_x = 10.0
+        font_mono = QFont("JetBrains Mono", 7, QFont.Weight.Bold)
+        p.setFont(font_mono)
+
+        for idx, (lbl, raw_v, out_v, hair_cfg) in enumerate(
+            (
+                ("LT", self._raw_lt, self._out_lt, self._lt_hair),
+                ("RT", self._raw_rt, self._out_rt, self._rt_hair),
+            )
+        ):
+            ry = 7.0 + idx * 15.0
+            p.setPen(QColor("#E8ECF5") if out_v > 0 else QColor("#69728C"))
+            p.drawText(QRectF(pad_x, ry, 20.0, 11.0), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, lbl)
+
+            bx = pad_x + 22.0
+            bw = max(36.0, trig_w - 26.0)
+            bh = 9.0
+            by = ry + 1.0
+            p.setPen(QPen(QColor("#202533"), 1.0))
+            p.setBrush(QColor("#0B0D13"))
+            p.drawRoundedRect(QRectF(bx, by, bw, bh), 3.0, 3.0)
+
+            if raw_v > 0:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(0, 229, 255, 130))
+                p.drawRoundedRect(QRectF(bx + 1.0, by + 1.0, max(2.0, (bw - 2.0) * (raw_v / 255.0)), 3.0), 1.5, 1.5)
+            if out_v > 0:
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(COLOR_CRIMSON)
+                p.drawRoundedRect(QRectF(bx + 1.0, by + 4.5, max(2.0, (bw - 2.0) * (out_v / 255.0)), 3.5), 1.5, 1.5)
+            if hair_cfg[0]:
+                hx = bx + 1.0 + (bw - 2.0) * max(0.02, min(0.98, hair_cfg[1]))
+                p.setPen(QPen(QColor("#FFB647"), 1.4))
+                p.drawLine(QPointF(hx, by - 1.0), QPointF(hx, by + bh + 1.0))
+
+        # Subtle vertical divider
+        div_x = pad_x + trig_w + 6.0
+        p.setPen(QPen(QColor("#222634"), 1.0))
+        p.drawLine(QPointF(div_x, 8.0), QPointF(div_x, h - 8.0))
+
+        # Right side: button pills
+        pill_area_x = div_x + 8.0
+        pill_area_w = max(80.0, w - pill_area_x - 10.0)
+        n_pills = len(self._BUTTON_SPECS)
+        gap = 4.0
+        # Weight DPAD slightly wider
+        weights = [1.45 if name == "DPAD" else 1.0 for name, _ in self._BUTTON_SPECS]
+        total_w_units = sum(weights)
+        unit_w = (pill_area_w - gap * (n_pills - 1)) / total_w_units
+
+        cx = pill_area_x
+        pill_h = 22.0
+        pill_y = (h - pill_h) * 0.5
+        for (name, code), wt in zip(self._BUTTON_SPECS, weights):
+            pw = unit_w * wt
+            pressed = self._hat_active if code == -1 else (code in self._active_buttons)
+            r = QRectF(cx, pill_y, pw, pill_h)
+            if pressed:
+                p.setPen(QPen(QColor("#FF4D67"), 1.2))
+                p.setBrush(QColor(255, 46, 76, 56))
+                p.drawRoundedRect(r, 5.0, 5.0)
+                p.setPen(QColor("#FFFFFF"))
+            else:
+                p.setPen(QPen(QColor("#222634"), 1.0))
+                p.setBrush(QColor("#0E1016"))
+                p.drawRoundedRect(r, 5.0, 5.0)
+                p.setPen(QColor("#5E6780"))
+            p.drawText(r, Qt.AlignmentFlag.AlignCenter, name)
+            cx += pw + gap
+
+        p.end()

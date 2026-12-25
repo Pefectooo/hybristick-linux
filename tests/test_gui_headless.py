@@ -186,9 +186,37 @@ class TestGuiHeadless(unittest.TestCase):
             win.show_toast("Test toast", "ok")
             self.assertTrue(win.toast_banner.isVisible())
 
+            # Exercise v1.2.0 Live Trigger/Button Monitor, Active Macro pill, Undo/Redo, Revert
+            win.input_monitor.set_state(128, 255, 64, 255, (304, 311), hat_x=1, hat_y=0, rt_hair=(True, 0.05))
+            win.trig_bar.set_state("RT", 64, 255, 0.02, 0.0, True, 0.05)
+            win._on_active_macros_changed(["Speed Flip Right"])
+            self.assertEqual(win.visualizer._active_macro_name, "Speed Flip Right")
+            win._on_active_macros_changed([])
+            self.assertEqual(win.visualizer._active_macro_name, "")
+
+            win.stick_selector.set_current_key("left", emit=True)
+            win.load_profile_by_name("Raw Default")
+            orig_dz = win._left_cfg.inner_deadzone
+            win.inner_dz_slider.set_value(0.18, emit=True)
+            win._commit_undo_snapshot()
+            self.assertAlmostEqual(win._left_cfg.inner_deadzone, 0.18, places=2)
+            self.assertTrue(win.btn_prof_revert.isEnabled())
+            self.assertTrue(win.undo())
+            self.assertAlmostEqual(win._left_cfg.inner_deadzone, orig_dz, places=2)
+            self.assertTrue(win.redo())
+            self.assertAlmostEqual(win._left_cfg.inner_deadzone, 0.18, places=2)
+            win._revert_current_profile()
+            self.assertAlmostEqual(win._left_cfg.inner_deadzone, orig_dz, places=2)
+            self.assertFalse(win.btn_prof_revert.isEnabled())
+
             macro_engine.stop_all_macros()
             win.quit_application()
             worker.close_fds()
+
+            # Verify window geometry and last tab persisted to settings.json
+            saved_settings = win._profiles.load_settings()
+            self.assertGreater(saved_settings.get("window_width", 0), 0)
+            self.assertIn(saved_settings.get("last_tab"), ("deadzone", "curve", "smoothing", "macros", "profiles"))
 
             for fname in (
                 "tab_deadzone.png",

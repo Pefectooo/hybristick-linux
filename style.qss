@@ -21,23 +21,32 @@ QMessageBox QLabel {
 /* Cards & Surfaces */
 QFrame#Card, QFrame#HeaderBar, QFrame#TelemetryStrip, QFrame#RightStickBanner {
     background-color: #13151C;
-    border: 1px solid #232734;
+    border: 1px solid #252A38;
     border-radius: 12px;
 }
 
 QFrame#MacroCard {
     background-color: #13151C;
     border: 1px solid #222634;
+    border-left: 3px solid #222634;
     border-radius: 10px;
 }
 
 QFrame#MacroCard:hover {
-    background-color: #161922;
-    border-color: #2E3448;
+    background-color: #171B25;
+    border-color: #30374C;
+    border-left-color: #3B445E;
 }
 
 QFrame#MacroCard[enabled="true"] {
     border-color: #2A3144;
+    border-left: 3px solid #36E080;
+}
+
+QFrame#MacroCard[running="true"] {
+    background-color: rgba(255, 46, 76, 0.09);
+    border-color: rgba(255, 46, 76, 0.55);
+    border-left: 3px solid #FF2E4C;
 }
 
 QFrame#HeaderBar {
@@ -606,14 +615,14 @@ QWidget#ScrollContent {
 
 QScrollBar:vertical {
     background: transparent;
-    width: 6px;
-    margin: 2px 0;
+    width: 7px;
+    margin: 3px 0;
 }
 
 QScrollBar::handle:vertical {
-    background: #2C3245;
+    background: rgba(122, 130, 153, 0.32);
     border-radius: 3px;
-    min-height: 24px;
+    min-height: 28px;
 }
 
 QScrollBar::handle:vertical:hover {
@@ -630,18 +639,23 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
 
 QScrollBar:horizontal {
     background: transparent;
-    height: 6px;
-    margin: 0 2px;
+    height: 7px;
+    margin: 0 3px;
 }
 
 QScrollBar::handle:horizontal {
-    background: #2C3245;
+    background: rgba(122, 130, 153, 0.32);
     border-radius: 3px;
-    min-width: 24px;
+    min-width: 28px;
 }
 
 QScrollBar::handle:horizontal:hover {
     background: #FF2E4C;
+}
+
+/* Keyboard Focus Rings */
+QPushButton:focus, QComboBox:focus, QLineEdit:focus {
+    border-color: #00E5FF;
 }
 
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {

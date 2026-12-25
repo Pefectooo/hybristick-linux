@@ -11,7 +11,7 @@ import threading
 import urllib.request
 
 from PyQt6.QtCore import QEvent, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QAction, QCloseEvent, QHideEvent, QKeyEvent, QShowEvent
+from PyQt6.QtGui import QAction, QCloseEvent, QHideEvent, QKeyEvent, QKeySequence, QShortcut, QShowEvent
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -63,11 +63,13 @@ from widgets import (
     TelemetryBadge,
     ToastBanner,
     ToggleSwitch,
+    TriggerBarWidget,
+    TriggerButtonMonitorWidget,
     ValueSliderRow,
     create_app_icon,
 )
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 APP_DIR = Path(__file__).resolve().parent
 ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
 CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
@@ -240,8 +242,19 @@ class MainWindow(QMainWindow):
         self._toast_timer.timeout.connect(self._hide_toast)
         self._update_check_sig.connect(self._on_update_check_result)
 
+        # Undo / Redo state for profile tuning edits.
+        self._undo_stack: list[Profile] = []
+        self._redo_stack: list[Profile] = []
+        self._in_undo_redo = False
+        self._undo_coalesce_timer = QTimer(self)
+        self._undo_coalesce_timer.setSingleShot(True)
+        self._undo_coalesce_timer.setInterval(350)
+        self._undo_coalesce_timer.timeout.connect(self._commit_undo_snapshot)
+
         self._build_ui()
+        self._setup_shortcuts()
         self._load_initial_profile()
+        self._restore_window_state()
         self._refresh_controllers(select_saved=True)
         self._apply_pipeline_to_worker()
 
@@ -437,6 +450,10 @@ class MainWindow(QMainWindow):
 
         col.addWidget(vis_card, 1)
 
+        # Compact Live Trigger & Button Monitor strip.
+        self.input_monitor = TriggerButtonMonitorWidget(self)
+        col.addWidget(self.input_monitor, 0)
+
         # Bottom card: Compact Live Telemetry Strip.
         tele_card = QFrame(self)
         tele_card.setObjectName("TelemetryStrip")
@@ -517,6 +534,7 @@ class MainWindow(QMainWindow):
             from macro_tab import MacroTabWidget
 
             self.macro_tab = MacroTabWidget(self._macro_config, self._macro_engine, self)
+            self.macro_tab.active_macros_changed.connect(self._on_active_macros_changed)
             self.tab_stack.addWidget(self.macro_tab)
         else:
             empty_macros = QWidget(self)
@@ -1162,6 +1180,9 @@ class MainWindow(QMainWindow):
         self.trig_seg.changed.connect(self._on_trigger_selected)
         tl.addWidget(self.trig_seg)
 
+        self.trig_bar = TriggerBarWidget(trig_card)
+        tl.addWidget(self.trig_bar)
+
         self.trig_in_dz = ValueSliderRow(
             "Inner Deadzone", 0.00, 0.45, step=0.01, decimals=2, default_value=0.00, parent=trig_card
         )
@@ -1265,9 +1286,13 @@ class MainWindow(QMainWindow):
         self.btn_prof_load.clicked.connect(self._load_selected_profile)
         self.btn_prof_save = QPushButton("Save", card)
         self.btn_prof_save.clicked.connect(self._save_current_profile)
+        self.btn_prof_revert = QPushButton("Revert", card)
+        self.btn_prof_revert.setToolTip("Discard unsaved changes and reload this profile")
+        self.btn_prof_revert.setEnabled(False)
+        self.btn_prof_revert.clicked.connect(self._revert_current_profile)
         self.btn_prof_save_as = QPushButton("Save As...", card)
         self.btn_prof_save_as.clicked.connect(self._save_profile_as)
-        for btn in (self.btn_prof_load, self.btn_prof_save, self.btn_prof_save_as):
+        for btn in (self.btn_prof_load, self.btn_prof_save, self.btn_prof_revert, self.btn_prof_save_as):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             row1.addWidget(btn)
         cl.addLayout(row1)
@@ -1609,6 +1634,112 @@ class MainWindow(QMainWindow):
         self._profile_dirty = bool(dirty)
         if hasattr(self, "btn_prof_save"):
             self.btn_prof_save.setText("Save *" if self._profile_dirty else "Save")
+        if hasattr(self, "btn_prof_revert"):
+            self.btn_prof_revert.setEnabled(self._profile_dirty)
+        if self._profile_dirty and not self._in_undo_redo and not self._syncing_controls:
+            self._undo_coalesce_timer.start()
+
+    def _setup_shortcuts(self) -> None:
+        sc_undo = QShortcut(QKeySequence.StandardKey.Undo, self)
+        sc_undo.activated.connect(self.undo)
+        sc_redo = QShortcut(QKeySequence.StandardKey.Redo, self)
+        sc_redo.activated.connect(self.redo)
+        sc_redo_alt = QShortcut(QKeySequence("Ctrl+Y"), self)
+        sc_redo_alt.activated.connect(self.redo)
+        sc_save = QShortcut(QKeySequence.StandardKey.Save, self)
+        sc_save.activated.connect(self._save_current_profile)
+
+    def _capture_ui_state(self) -> Profile:
+        return self._build_profile_from_ui(self._current_profile_name or "Untitled")
+
+    def _reset_undo_history(self) -> None:
+        self._undo_coalesce_timer.stop()
+        self._undo_stack = [self._capture_ui_state()]
+        self._redo_stack.clear()
+
+    def _commit_undo_snapshot(self) -> None:
+        if self._in_undo_redo:
+            return
+        snap = self._capture_ui_state()
+        if self._undo_stack and self._undo_stack[-1] == snap:
+            return
+        self._undo_stack.append(snap)
+        if len(self._undo_stack) > 40:
+            self._undo_stack = self._undo_stack[-40:]
+        self._redo_stack.clear()
+
+    def _apply_profile_state(self, prof: Profile) -> None:
+        self._in_undo_redo = True
+        try:
+            self._left_cfg = prof.left_stick
+            self._right_cfg = prof.right_stick
+            self._right_enabled = prof.right_stick_enabled
+            self._stall_cfg = prof.stall_suppressor
+            self._lt_cfg = prof.lt_trigger
+            self._rt_cfg = prof.rt_trigger
+            self._button_remaps = dict(prof.button_remaps)
+            self._sync_controls_from_active_stick()
+            self._apply_pipeline_to_worker()
+            self._mark_profile_dirty(len(self._undo_stack) > 1)
+        finally:
+            self._in_undo_redo = False
+
+    def undo(self) -> bool:
+        if self._undo_coalesce_timer.isActive():
+            self._undo_coalesce_timer.stop()
+            self._commit_undo_snapshot()
+        if len(self._undo_stack) <= 1:
+            return False
+        current = self._undo_stack.pop()
+        self._redo_stack.append(current)
+        self._apply_profile_state(self._undo_stack[-1])
+        self.show_toast("Undid change (Ctrl+Z)", "info")
+        return True
+
+    def redo(self) -> bool:
+        if not self._redo_stack:
+            return False
+        nxt = self._redo_stack.pop()
+        self._undo_stack.append(nxt)
+        self._apply_profile_state(nxt)
+        self.show_toast("Redid change (Ctrl+Y)", "info")
+        return True
+
+    def _revert_current_profile(self) -> None:
+        if not self._current_profile_name:
+            return
+        self.load_profile_by_name(self._current_profile_name)
+        self.show_toast(f"Reverted '{self._current_profile_name}'", "info")
+
+    def _on_active_macros_changed(self, active_names: list) -> None:
+        name = str(active_names[0]) if active_names else ""
+        self.visualizer.set_active_macro_name(name)
+
+    def _restore_window_state(self) -> None:
+        w = int(self._settings.get("window_width") or 0)
+        h = int(self._settings.get("window_height") or 0)
+        if w >= 960 and h >= 640:
+            self.resize(w, h)
+        wx = self._settings.get("window_x")
+        wy = self._settings.get("window_y")
+        if isinstance(wx, int) and isinstance(wy, int):
+            screens = QApplication.screens()
+            if any(s.availableGeometry().contains(wx + 40, wy + 40) for s in screens):
+                self.move(wx, wy)
+        last_tab = str(self._settings.get("last_tab") or "deadzone")
+        if last_tab in ("deadzone", "curve", "smoothing", "macros", "profiles"):
+            self.tab_bar.set_current_key(last_tab, emit=True)
+
+    def _save_window_state(self) -> None:
+        if self._mini_mode:
+            return
+        geo = self.geometry()
+        self._settings["window_width"] = int(geo.width())
+        self._settings["window_height"] = int(geo.height())
+        self._settings["window_x"] = int(geo.x())
+        self._settings["window_y"] = int(geo.y())
+        self._settings["last_tab"] = self.tab_bar.current_key()
+        self._profiles.save_settings(self._settings)
 
     def _show_profile_feedback(self, message: str) -> None:
         if hasattr(self, "profile_feedback_lbl"):
@@ -2210,6 +2341,7 @@ class MainWindow(QMainWindow):
         self._worker.cancel_button_capture()
         self._sync_controls_from_active_stick()
         self._mark_profile_dirty(False)
+        self._reset_undo_history()
         self._apply_pipeline_to_worker()
         self._refresh_profile_views(select_name=prof.name)
         if self.isVisible():
@@ -2256,8 +2388,11 @@ class MainWindow(QMainWindow):
         prof = self._build_profile_from_ui(name, description=desc, builtin=builtin)
         self._profiles.save_profile(prof)
         self._mark_profile_dirty(False)
+        self._reset_undo_history()
         self._refresh_profile_views(select_name=name)
         self._show_profile_feedback(f"Saved '{name}'")
+        if self.isVisible():
+            self.show_toast(f"Saved profile '{name}'", "ok")
 
     def _save_profile_as(self) -> None:
         name, ok = QInputDialog.getText(
@@ -2278,6 +2413,7 @@ class MainWindow(QMainWindow):
         self._profiles.save_profile(prof)
         self._current_profile_name = clean_name
         self._mark_profile_dirty(False)
+        self._reset_undo_history()
         self._refresh_profile_views(select_name=clean_name)
         self._show_profile_feedback(f"Created profile '{clean_name}'")
 
@@ -2433,12 +2569,35 @@ class MainWindow(QMainWindow):
         self.visualizer.set_peak_reach(snap.peak_lr if self._editing_stick == "left" else snap.peak_rr)
         self.visualizer.set_state(rx, ry, ox, oy)
 
+        self.input_monitor.set_state(
+            snap.raw_lt,
+            snap.out_lt,
+            snap.raw_rt,
+            snap.out_rt,
+            snap.active_buttons,
+            hat_x=snap.hat_x,
+            hat_y=snap.hat_y,
+            lt_hair=(self._lt_cfg.hair_trigger, self._lt_cfg.hair_threshold),
+            rt_hair=(self._rt_cfg.hair_trigger, self._rt_cfg.hair_threshold),
+        )
+
         lt_pct = int(round(snap.out_lt * 100.0 / 255.0))
         rt_pct = int(round(snap.out_rt * 100.0 / 255.0))
         _set_pill_state(
             self.trig_live_pill,
             f"LT {lt_pct}% · RT {rt_pct}%",
             "ok" if (lt_pct > 0 or rt_pct > 0) else "",
+        )
+        sel_trig = self.trig_seg.current_key()
+        t_cfg = self._lt_cfg if sel_trig == "lt" else self._rt_cfg
+        self.trig_bar.set_state(
+            "LT" if sel_trig == "lt" else "RT",
+            snap.raw_lt if sel_trig == "lt" else snap.raw_rt,
+            snap.out_lt if sel_trig == "lt" else snap.out_rt,
+            t_cfg.inner_deadzone,
+            t_cfg.outer_deadzone,
+            t_cfg.hair_trigger,
+            t_cfg.hair_threshold,
         )
 
         # Plot exact Stage 1 -> Stage 2 curve operating point so the dot rides directly on the curve.
@@ -2519,6 +2678,7 @@ class MainWindow(QMainWindow):
                 )
             return
 
+        self._save_window_state()
         self._ui_timer.stop()
         self._hotplug_timer.stop()
         app = QApplication.instance()

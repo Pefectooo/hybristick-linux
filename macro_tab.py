@@ -43,7 +43,7 @@ from PyQt6.QtWidgets import (
 from macros.config import ConfigManager as MacroConfigManager
 from macros.engine import MacroEngine, find_hotkey_conflicts
 from macros.keymaps import display_label, normalize_token
-from widgets import MacroTimelineWidget, SegmentedControl, ToggleSwitch
+from widgets import MacroTimelineWidget, SegmentedControl, ToggleSwitch, ValueSliderRow
 
 
 def _make_section_label(text: str, parent: QWidget | None = None) -> QLabel:
@@ -512,6 +512,25 @@ class MacroEditorDialog(QDialog):
         ov_row.addWidget(self.swallow_ov_combo, 1)
         fl.addLayout(ov_row)
 
+        self.speed_scale_slider = ValueSliderRow(
+            "Speed Scale",
+            0.75,
+            1.25,
+            step=0.01,
+            decimals=2,
+            suffix="×",
+            subtitle="1.00× = exact timings · >1.00× faster · <1.00× slower",
+            default_value=1.00,
+            parent=form_card,
+        )
+        try:
+            init_scale = float((existing or {}).get("speed_scale", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            init_scale = 1.0
+        self.speed_scale_slider.set_value(max(0.75, min(1.25, init_scale)), emit=False)
+        self.speed_scale_slider.valueChanged.connect(self._refresh_timeline)
+        fl.addWidget(self.speed_scale_slider)
+
         root.addWidget(form_card)
 
         # Stage 1 & Stage 2 editor container
@@ -605,9 +624,14 @@ class MacroEditorDialog(QDialog):
 
         self._sync_type_visibility()
 
-    def _refresh_timeline(self) -> None:
+    def _refresh_timeline(self, _val=None) -> None:
         if hasattr(self, "timeline"):
-            self.timeline.set_steps(self.stage1_editor.get_steps(), self._cfg.get_delay_vars())
+            scale = self.speed_scale_slider.value() if hasattr(self, "speed_scale_slider") else 1.0
+            self.timeline.set_steps(
+                self.stage1_editor.get_steps(),
+                self._cfg.get_delay_vars(),
+                speed_scale=scale,
+            )
 
     def _sync_type_visibility(self) -> None:
         mtype = str(self.type_combo.currentData())
@@ -625,6 +649,7 @@ class MacroEditorDialog(QDialog):
         self.auto_boost_lbl.setVisible(not is_cond)
         self.auto_ps_toggle.setVisible(not is_cond)
         self.auto_ps_lbl.setVisible(not is_cond)
+        self.speed_scale_slider.setVisible(not is_cond)
 
     def _on_save(self) -> None:
         name = self.name_edit.text().strip()
@@ -649,6 +674,7 @@ class MacroEditorDialog(QDialog):
             "humanize": bool(self.humanize_toggle.isChecked()),
             "auto_boost": bool(self.auto_boost_toggle.isChecked()),
             "auto_powerslide": bool(self.auto_ps_toggle.isChecked()),
+            "speed_scale": round(float(self.speed_scale_slider.value()), 3),
             "suppress_stick": str(self.suppress_ov_combo.currentData() or "inherit"),
             "swallow_button": str(self.swallow_ov_combo.currentData() or "inherit"),
             "profile": profile,
@@ -671,12 +697,15 @@ class MacroEditorDialog(QDialog):
 class MacroTabWidget(QWidget):
     """All-in-one Rocket League KBM Macro control panel styled to match HybriStick Linux."""
 
+    active_macros_changed = pyqtSignal(list)
+
     _capture_result_sig = pyqtSignal(str, list)
     _capture_cancelled_sig = pyqtSignal(str)
     _record_result_sig = pyqtSignal(dict)
     _record_step_sig = pyqtSignal(int)
     _state_changed_sig = pyqtSignal(bool)
     _activity_sig = pyqtSignal(dict)
+    _macro_active_sig = pyqtSignal(list, list)
 
     def __init__(
         self,
@@ -691,6 +720,8 @@ class MacroTabWidget(QWidget):
         self._bind_buttons: dict[str, QPushButton] = {}
         self._enable_toggles: dict[str, ToggleSwitch] = {}
         self._macro_cards: list[dict[str, Any]] = []
+        self._cards_by_id: dict[str, QFrame] = {}
+        self._running_macro_ids: set[str] = set()
         self._empty_library_lbl: QLabel | None = None
         self._delay_spins: dict[str, QSpinBox] = {}
         self._mapping_edits: dict[str, QLineEdit] = {}
@@ -706,6 +737,7 @@ class MacroTabWidget(QWidget):
         self._record_step_sig.connect(self._on_record_step)
         self._state_changed_sig.connect(self._on_external_state_change)
         self._activity_sig.connect(self._append_activity_item)
+        self._macro_active_sig.connect(self._on_macro_active_changed)
 
         self._build_ui()
         self.refresh_all()
@@ -727,6 +759,23 @@ class MacroTabWidget(QWidget):
             self._state_changed_sig.emit(bool(payload.get("listening", True)))
         elif event_type == "activity":
             self._activity_sig.emit(dict(payload))
+        elif event_type == "macro_active_changed":
+            self._macro_active_sig.emit(
+                list(payload.get("active_ids") or []),
+                list(payload.get("active_names") or []),
+            )
+
+    def _on_macro_active_changed(self, active_ids: list, active_names: list) -> None:
+        new_set = {str(mid) for mid in active_ids}
+        changed = self._running_macro_ids ^ new_set
+        self._running_macro_ids = new_set
+        for mid in changed:
+            card = self._cards_by_id.get(mid)
+            if card is not None:
+                card.setProperty("running", "true" if mid in new_set else "false")
+                card.style().unpolish(card)
+                card.style().polish(card)
+        self.active_macros_changed.emit([str(n) for n in active_names])
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -1186,6 +1235,7 @@ class MacroTabWidget(QWidget):
         self._bind_buttons.clear()
         self._enable_toggles.clear()
         self._macro_cards.clear()
+        self._cards_by_id.clear()
 
         delay_vars = self._cfg.get_delay_vars()
         macros = self._cfg.get_macros()
@@ -1200,6 +1250,8 @@ class MacroTabWidget(QWidget):
             card = QFrame()
             card.setObjectName("MacroCard")
             card.setProperty("enabled", "true" if enabled else "false")
+            card.setProperty("running", "true" if mid in self._running_macro_ids else "false")
+            self._cards_by_id[mid] = card
             card_v = QVBoxLayout(card)
             card_v.setContentsMargins(10, 8, 10, 8)
             card_v.setSpacing(6)
@@ -1236,6 +1288,13 @@ class MacroTabWidget(QWidget):
                 top_row.addWidget(_make_macro_badge("BOOST", "flag", card))
             if m.get("auto_powerslide"):
                 top_row.addWidget(_make_macro_badge("DRIFT", "flag", card))
+            try:
+                sp_scale = float(m.get("speed_scale", 1.0) or 1.0)
+            except (TypeError, ValueError):
+                sp_scale = 1.0
+            sp_scale = max(0.50, min(2.00, sp_scale))
+            if abs(sp_scale - 1.0) >= 0.005:
+                top_row.addWidget(_make_macro_badge(f"{sp_scale:.2f}×", "staged", card))
             if mid in conflicts:
                 c_badge = _make_macro_badge("CONFLICT", "warn", card)
                 c_badge.setToolTip("Hotkey conflicts with: " + ", ".join(conflicts[mid]))
@@ -1275,14 +1334,14 @@ class MacroTabWidget(QWidget):
             if mtype == "staged":
                 s1 = m.get("stage1") or []
                 s2 = m.get("stage2") or []
-                ms1 = _calc_steps_ms(s1, delay_vars)
-                ms2 = _calc_steps_ms(s2, delay_vars)
+                ms1 = _calc_steps_ms(s1, delay_vars) / sp_scale
+                ms2 = _calc_steps_ms(s2, delay_vars) / sp_scale
                 summary = f"S1: {len(s1)} steps · {ms1:.0f} ms   |   S2: {len(s2)} steps · {ms2:.0f} ms"
             elif mtype == "conditional":
                 summary = f"Left: {m.get('left', '?')}   ·   Right: {m.get('right', '?')}"
             else:
                 s1 = m.get("stage1") or []
-                ms1 = _calc_steps_ms(s1, delay_vars)
+                ms1 = _calc_steps_ms(s1, delay_vars) / sp_scale
                 summary = f"{len(s1)} steps · {ms1:.0f} ms"
 
             meta = QLabel(summary, card)

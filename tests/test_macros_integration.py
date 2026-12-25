@@ -466,6 +466,55 @@ class TestMacrosIntegration(unittest.TestCase):
             self.assertIn("boost_test_macro", conflicts)
             self.assertIn("Conflict Macro", conflicts["boost_test_macro"])
 
+    def test_speed_scale_and_active_macro_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = MacroConfigManager(config_path=Path(tmp) / "macros.json")
+            out = MockVirtualInput()
+            recorded_sleeps: list[float] = []
+            active_events: list[dict] = []
+
+            def _rec_sleep(ms: float, stop_ev=None) -> bool:
+                recorded_sleeps.append(ms)
+                return not (stop_ev is not None and stop_ev.is_set())
+
+            def _on_ev(ev_type: str, payload: dict) -> None:
+                if ev_type == "macro_active_changed":
+                    active_events.append(payload)
+
+            engine = MacroEngine(
+                config=cfg,
+                virtual_input=out,
+                on_event=_on_ev,
+                get_active_profiles=lambda: ["global", "rocket_league"],
+                sleep_fn=_rec_sleep,
+            )
+            cfg.add_macro(
+                {
+                    "id": "scaled_macro",
+                    "name": "Scaled Speedflip",
+                    "enabled": True,
+                    "hotkey": ["gamepad_b"],
+                    "type": "simple",
+                    "speed_scale": 1.25,
+                    "stage1": [
+                        {"type": "press", "key": "jump"},
+                        {"type": "delay", "ms": 100},
+                        {"type": "release", "key": "jump"},
+                    ],
+                    "profile": "rocket_league",
+                }
+            )
+            engine.handle_key_event("gamepad_b", True)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and len(active_events) < 2:
+                time.sleep(0.01)
+
+            self.assertEqual(len(recorded_sleeps), 1)
+            self.assertAlmostEqual(recorded_sleeps[0], 80.0, places=2)
+            self.assertGreaterEqual(len(active_events), 2)
+            self.assertEqual(active_events[0]["active_names"], ["Scaled Speedflip"])
+            self.assertEqual(active_events[-1]["active_names"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

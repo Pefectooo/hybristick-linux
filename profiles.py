@@ -201,6 +201,11 @@ class ProfileManager:
                     "minimize_to_tray": True,
                     "exclusive_grab": True,
                     "last_device_path": "",
+                    "window_width": 0,
+                    "window_height": 0,
+                    "window_x": None,
+                    "window_y": None,
+                    "last_tab": "deadzone",
                 }
             )
 
