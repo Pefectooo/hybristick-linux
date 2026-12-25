@@ -44,7 +44,14 @@ from input_worker import (
     list_gamepads,
     read_controller_battery,
 )
-from dialogs import HealthDoctorDialog, ReleaseUpdatesDialog, ShortcutsDialog, SpeedflipReadinessDialog
+from dialogs import (
+    CommandPaletteDialog,
+    HealthDoctorDialog,
+    ReleaseUpdatesDialog,
+    ShortcutsDialog,
+    SpeedflipReadinessDialog,
+)
+from hud_overlay import FreeplayHudWindow
 from macros.config import sync_autostart_entry
 from macros.keymaps import display_label as macro_display_label
 from macros.window_detect import ActiveProfileDetector, match_window_pattern
@@ -61,20 +68,23 @@ from math_engine import (
 )
 from profiles import Profile, ProfileManager
 from widgets import (
+    ACCENT_THEMES,
     ResponseCurveWidget,
     SegmentedControl,
     StatusDot,
     StickVisualizerWidget,
     TelemetryBadge,
+    TelemetrySparklineWidget,
     ToastBanner,
     ToggleSwitch,
     TriggerBarWidget,
     TriggerButtonMonitorWidget,
     ValueSliderRow,
     create_app_icon,
+    set_accent_theme,
 )
 
-APP_VERSION = "1.5.1"
+APP_VERSION = "2.0.0"
 APP_DIR = Path(__file__).resolve().parent
 ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
 CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
@@ -86,12 +96,24 @@ def format_proton_launch_env(vendor: int, product: int) -> str:
     return f"SDL_GAMECONTROLLER_IGNORE_DEVICES=0x{vendor:04x}/0x{product:04x} SDL_JOYSTICK_HIDAPI=0"
 
 
-def load_stylesheet() -> str:
-    """Read style.qss and resolve asset paths cleanly."""
+def load_stylesheet(accent_key: str = "crimson") -> str:
+    """Read style.qss, resolve asset paths, and apply the selected accent color palette."""
+    primary, light = set_accent_theme(accent_key)
     if not STYLE_PATH.exists():
         return ""
-    css = STYLE_PATH.read_text(encoding="utf-8")
-    return css.replace("__CHEVRON_PATH__", CHEVRON_PATH.as_posix())
+    css = STYLE_PATH.read_text(encoding="utf-8").replace("__CHEVRON_PATH__", CHEVRON_PATH.as_posix())
+    if accent_key != "crimson":
+        r = int(primary[1:3], 16)
+        g = int(primary[3:5], 16)
+        b = int(primary[5:7], 16)
+        css = (
+            css.replace("#FF2E4C", primary)
+            .replace("#ff2e4c", primary)
+            .replace("#FF4D67", light)
+            .replace("#ff4d67", light)
+            .replace("rgba(255, 46, 76,", f"rgba({r}, {g}, {b},")
+        )
+    return css
 
 
 def _make_divider(parent: QWidget | None = None) -> QFrame:
@@ -212,8 +234,16 @@ class MainWindow(QMainWindow):
         self._minimize_to_tray = bool(self._settings.get("minimize_to_tray", True))
         self._autostart_enabled = bool(self._settings.get("autostart", False))
         self._auto_switch_enabled = bool(self._settings.get("auto_switch_profiles", False))
+        self._remember_profile_per_device = bool(self._settings.get("remember_profile_per_device", True))
+        self._device_profiles: dict[str, str] = dict(self._settings.get("device_profiles") or {})
+        self._accent_theme: str = str(self._settings.get("accent_theme") or "crimson")
         self._profile_cycle_hotkey: list[str] = list(self._settings.get("profile_cycle_hotkey") or [])
         self._auto_switched_from_default = False
+        self._ab_active = False
+        self._ab_saved_slot_a: Profile | None = None
+        self._ab_saved_dirty = False
+        self._hud: FreeplayHudWindow | None = None
+        self._active_macro_label = ""
         self._window_probe = ActiveProfileDetector(lambda: [], lambda _a: None)
         self._hz_min = 0.0
         self._hz_max = 0.0
@@ -271,6 +301,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._setup_shortcuts()
+        self.apply_accent_theme(self._accent_theme, persist=False)
         self._load_initial_profile()
         self._restore_window_state()
         self._refresh_controllers(select_saved=True)
@@ -348,12 +379,12 @@ class MainWindow(QMainWindow):
         bar = QFrame(self)
         bar.setObjectName("HeaderBar")
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(10)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(6)
 
         # Brand emblem + title.
         icon_lbl = QLabel(bar)
-        icon_lbl.setPixmap(self._app_icon.pixmap(26, 26))
+        icon_lbl.setPixmap(self._app_icon.pixmap(24, 24))
         layout.addWidget(icon_lbl)
 
         title_lbl = QLabel("HYBRISTICK", bar)
@@ -364,7 +395,7 @@ class MainWindow(QMainWindow):
         badge_lbl.setObjectName("BrandBadge")
         layout.addWidget(badge_lbl)
 
-        layout.addSpacing(8)
+        layout.addSpacing(4)
 
         # Status dot + Controller selector dropdown + Refresh button.
         self.status_dot = StatusDot(10, bar)
@@ -372,12 +403,15 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.status_dot)
 
         self.device_combo = QComboBox(bar)
-        self.device_combo.setMinimumWidth(220)
-        self.device_combo.setMaximumWidth(310)
+        self.device_combo.setMinimumWidth(95)
+        self.device_combo.setMaximumWidth(260)
+        self.device_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.device_combo.setMinimumContentsLength(8)
+        self.device_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.device_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.device_combo.setToolTip("Select physical gamepad (/dev/input/event*)")
         self.device_combo.currentIndexChanged.connect(self._on_device_selected)
-        layout.addWidget(self.device_combo)
+        layout.addWidget(self.device_combo, 1)
 
         self.refresh_btn = QPushButton("↻", bar)
         self.refresh_btn.setObjectName("IconBtn")
@@ -390,7 +424,7 @@ class MainWindow(QMainWindow):
         self.battery_pill.setVisible(False)
         layout.addWidget(self.battery_pill)
 
-        layout.addStretch(1)
+        layout.addSpacing(4)
 
         # Profile quick-selector pill.
         prof_lbl = QLabel("PROFILE", bar)
@@ -398,24 +432,33 @@ class MainWindow(QMainWindow):
         layout.addWidget(prof_lbl)
 
         self.header_profile_combo = QComboBox(bar)
-        self.header_profile_combo.setMinimumWidth(225)
-        self.header_profile_combo.setMaximumWidth(300)
-        self.header_profile_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.header_profile_combo.setMinimumWidth(100)
+        self.header_profile_combo.setMaximumWidth(260)
+        self.header_profile_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.header_profile_combo.setMinimumContentsLength(8)
+        self.header_profile_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.header_profile_combo.setToolTip("Quick-switch active profile")
         self.header_profile_combo.currentIndexChanged.connect(self._on_header_profile_changed)
-        layout.addWidget(self.header_profile_combo)
-
-        layout.addSpacing(4)
+        layout.addWidget(self.header_profile_combo, 1)
 
         # Master active/grabbed toggle button.
         self.master_btn = QPushButton("ACTIVE / GRABBED", bar)
         self.master_btn.setObjectName("MasterToggle")
         self.master_btn.setCheckable(True)
         self.master_btn.setChecked(True)
-        self.master_btn.setMinimumWidth(155)
+        self.master_btn.setMinimumWidth(128)
         self.master_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.master_btn.clicked.connect(self._on_master_toggled)
         layout.addWidget(self.master_btn)
+
+        # Freeplay HUD overlay toggle button.
+        self.hud_btn = QPushButton("HUD", bar)
+        self.hud_btn.setObjectName("CompactBtn")
+        self.hud_btn.setCheckable(True)
+        self.hud_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hud_btn.setToolTip("Toggle translucent always-on-top Freeplay HUD overlay")
+        self.hud_btn.toggled.connect(self._on_hud_toggled)
+        layout.addWidget(self.hud_btn)
 
         # Compact mini telemetry mode button.
         self.mini_btn = QPushButton("Mini", bar)
@@ -430,7 +473,7 @@ class MainWindow(QMainWindow):
         self.help_btn = QPushButton("?", bar)
         self.help_btn.setObjectName("IconBtn")
         self.help_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.help_btn.setToolTip("Keyboard shortcuts & interaction tips")
+        self.help_btn.setToolTip("Keyboard shortcuts & tips (Ctrl+K for Command Palette)")
         self.help_btn.clicked.connect(self._open_shortcuts_dialog)
         layout.addWidget(self.help_btn)
 
@@ -441,7 +484,7 @@ class MainWindow(QMainWindow):
         self.tray_btn.clicked.connect(self._hide_to_tray_or_minimize)
         layout.addWidget(self.tray_btn)
 
-        self._header_hide_in_mini = [prof_lbl, self.header_profile_combo, self.refresh_btn, self.device_combo]
+        self._header_hide_in_mini = [prof_lbl, self.header_profile_combo, self.refresh_btn, self.device_combo, self.hud_btn, self.help_btn]
         return bar
 
     def _build_left_column(self) -> QVBoxLayout:
@@ -521,6 +564,10 @@ class MainWindow(QMainWindow):
         diag_l.addWidget(diag_reset_btn)
         self.diag_bar.setVisible(False)
         vis_layout.addWidget(self.diag_bar)
+
+        self.sparkline = TelemetrySparklineWidget(parent=vis_card)
+        self.sparkline.setVisible(False)
+        vis_layout.addWidget(self.sparkline)
 
         # Error / status hint bar under visualizer.
         self.status_message_lbl = QLabel("No physical controller detected — drag visualizer to preview curves.", vis_card)
@@ -888,6 +935,24 @@ class MainWindow(QMainWindow):
         self.curve_widget = ResponseCurveWidget(card)
         self.curve_widget.points_changed.connect(self._on_curve_points_dragged)
         cl.addWidget(self.curve_widget, 1)
+
+        ab_row = QHBoxLayout()
+        ab_row.setSpacing(6)
+        ab_lbl = QLabel("A/B Quick-Compare", card)
+        ab_lbl.setObjectName("ControlLabel")
+        ab_row.addWidget(ab_lbl)
+        self.ab_target_combo = QComboBox(card)
+        self.ab_target_combo.setMinimumWidth(160)
+        self.ab_target_combo.currentIndexChanged.connect(self._on_ab_target_changed)
+        ab_row.addWidget(self.ab_target_combo, 1)
+        self.ab_toggle_btn = QPushButton("A/B: Slot A (Live)", card)
+        self.ab_toggle_btn.setObjectName("CompactBtn")
+        self.ab_toggle_btn.setCheckable(True)
+        self.ab_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ab_toggle_btn.setToolTip("Toggle between your live tune (Slot A) and comparison profile (Slot B)")
+        self.ab_toggle_btn.toggled.connect(self._on_ab_compare_toggled)
+        ab_row.addWidget(self.ab_toggle_btn)
+        cl.addLayout(ab_row)
 
         self.curve_exp_slider = ValueSliderRow(
             "Exponent / Power",
@@ -1508,6 +1573,31 @@ class MainWindow(QMainWindow):
         asw_row.addWidget(self.auto_switch_toggle)
         pl.addLayout(asw_row)
 
+        devp_row = QHBoxLayout()
+        devp_lbl = QLabel("Remember Profile Per Controller (VID:PID)", pref_card)
+        devp_lbl.setObjectName("ControlLabel")
+        devp_row.addWidget(devp_lbl, 1)
+        self.dev_profile_toggle = ToggleSwitch(pref_card)
+        self.dev_profile_toggle.setChecked(self._remember_profile_per_device)
+        self.dev_profile_toggle.toggled.connect(self._on_remember_device_profile_toggled)
+        devp_row.addWidget(self.dev_profile_toggle)
+        pl.addLayout(devp_row)
+
+        theme_row = QHBoxLayout()
+        theme_row.setSpacing(8)
+        th_lbl = QLabel("Accent Theme", pref_card)
+        th_lbl.setObjectName("ControlLabel")
+        theme_row.addWidget(th_lbl, 1)
+        self.accent_combo = QComboBox(pref_card)
+        for key, (label, _p, _l) in ACCENT_THEMES.items():
+            self.accent_combo.addItem(label, key)
+        ti = self.accent_combo.findData(self._accent_theme)
+        if ti >= 0:
+            self.accent_combo.setCurrentIndex(ti)
+        self.accent_combo.currentIndexChanged.connect(self._on_accent_theme_changed)
+        theme_row.addWidget(self.accent_combo)
+        pl.addLayout(theme_row)
+
         cyc_row = QHBoxLayout()
         cyc_row.setSpacing(6)
         cyc_lbl = QLabel("In-Game Profile Cycle Hotkey", pref_card)
@@ -1826,6 +1916,8 @@ class MainWindow(QMainWindow):
         sc_redo_alt.activated.connect(self.redo)
         sc_save = QShortcut(QKeySequence.StandardKey.Save, self)
         sc_save.activated.connect(self._save_current_profile)
+        sc_cmd = QShortcut(QKeySequence("Ctrl+K"), self)
+        sc_cmd.activated.connect(self.open_command_palette)
 
     def _capture_ui_state(self) -> Profile:
         return self._build_profile_from_ui(self._current_profile_name or "Untitled")
@@ -1892,6 +1984,7 @@ class MainWindow(QMainWindow):
 
     def _on_active_macros_changed(self, active_names: list) -> None:
         name = str(active_names[0]) if active_names else ""
+        self._active_macro_label = name
         self.visualizer.set_active_macro_name(name)
 
     def _restore_window_state(self) -> None:
@@ -2309,16 +2402,17 @@ class MainWindow(QMainWindow):
     def _on_diag_toggled(self, checked: bool) -> None:
         self.visualizer.set_circularity_mode(checked)
         self.diag_bar.setVisible(checked)
+        self.sparkline.setVisible(checked)
         if checked:
             self._on_reset_diag()
 
     def _on_reset_diag(self) -> None:
         self.visualizer.reset_circularity()
+        self.sparkline.clear()
         self._hz_min = 0.0
         self._hz_max = 0.0
         self._hz_sum = 0.0
         self._hz_count = 0
-        self._low_battery_notified = False
         self.diag_err_lbl.setText("CIRC ERR: -- (0/72)")
         self.diag_hz_lbl.setText("HZ: -- / -- / --")
 
@@ -2522,6 +2616,145 @@ class MainWindow(QMainWindow):
 
     def _open_shortcuts_dialog(self) -> None:
         ShortcutsDialog(self).exec()
+
+    def apply_accent_theme(self, key: str, *, persist: bool = True) -> None:
+        if key not in ACCENT_THEMES:
+            key = "crimson"
+        self._accent_theme = key
+        css = load_stylesheet(key)
+        app = QApplication.instance()
+        if app is not None and css:
+            app.setStyleSheet(css)
+        primary_hex = ACCENT_THEMES[key][1]
+        if self._hud is not None:
+            self._hud.set_accent_color(primary_hex)
+        if hasattr(self, "visualizer"):
+            self.visualizer.update()
+        if hasattr(self, "curve_widget"):
+            self.curve_widget.update()
+        if persist:
+            self._settings["accent_theme"] = key
+            self._profiles.save_settings({"accent_theme": key})
+            self.show_toast(f"Theme → {ACCENT_THEMES[key][0]}", "ok")
+
+    def _on_accent_theme_changed(self, _idx: int) -> None:
+        key = str(self.accent_combo.currentData() or "crimson")
+        if key != self._accent_theme:
+            self.apply_accent_theme(key, persist=True)
+
+    def _on_remember_device_profile_toggled(self, checked: bool) -> None:
+        self._remember_profile_per_device = bool(checked)
+        self._settings["remember_profile_per_device"] = self._remember_profile_per_device
+        self._profiles.save_settings({"remember_profile_per_device": self._remember_profile_per_device})
+
+    def _on_ab_target_changed(self, _idx: int) -> None:
+        name = str(self.ab_target_combo.currentData() or "")
+        if not name:
+            self.curve_widget.set_compare_config(None)
+            return
+        try:
+            prof = self._profiles.load_profile(name)
+            cfg = prof.left_stick if self._editing_stick == "left" else prof.right_stick
+            self.curve_widget.set_compare_config(cfg)
+            if self._ab_active:
+                self._apply_profile_state(prof)
+        except Exception:
+            self.curve_widget.set_compare_config(None)
+
+    def _on_ab_compare_toggled(self, checked: bool) -> None:
+        if checked:
+            target_name = str(self.ab_target_combo.currentData() or "")
+            if not target_name:
+                self.ab_toggle_btn.setChecked(False)
+                return
+            try:
+                prof_b = self._profiles.load_profile(target_name)
+            except Exception:
+                self.ab_toggle_btn.setChecked(False)
+                return
+            self._ab_saved_slot_a = self._capture_ui_state()
+            self._ab_saved_dirty = self._profile_dirty
+            self._ab_active = True
+            self.ab_toggle_btn.setText(f"A/B: Slot B ({target_name[:14]})")
+            self._apply_profile_state(prof_b)
+            cfg_b = prof_b.left_stick if self._editing_stick == "left" else prof_b.right_stick
+            self.curve_widget.set_compare_config(cfg_b)
+            self.show_toast(f"A/B Compare → Slot B ({target_name})", "info")
+        else:
+            self._ab_active = False
+            self.ab_toggle_btn.setText("A/B: Slot A (Live)")
+            if self._ab_saved_slot_a is not None:
+                self._apply_profile_state(self._ab_saved_slot_a)
+                self._mark_profile_dirty(self._ab_saved_dirty)
+                self._ab_saved_slot_a = None
+            self.show_toast("A/B Compare → Restored Slot A", "info")
+
+    def _on_hud_toggled(self, checked: bool) -> None:
+        if checked:
+            if self._hud is None:
+                self._hud = FreeplayHudWindow()
+                self._hud.set_accent_color(ACCENT_THEMES.get(self._accent_theme, ACCENT_THEMES["crimson"])[1])
+                self._hud.set_click_through(bool(self._settings.get("hud_click_through", False)))
+                hx = self._settings.get("hud_x")
+                hy = self._settings.get("hud_y")
+                if isinstance(hx, int) and isinstance(hy, int):
+                    self._hud.move(hx, hy)
+                self._hud.position_changed.connect(self._on_hud_moved)
+            self._hud.show()
+            self.show_toast("Freeplay HUD enabled (drag to position; Ctrl+K → Lock HUD for click-through).", "info")
+        elif self._hud is not None:
+            self._hud.hide()
+
+    def _on_hud_moved(self, x: int, y: int) -> None:
+        self._settings["hud_x"] = x
+        self._settings["hud_y"] = y
+        self._profiles.save_settings({"hud_x": x, "hud_y": y})
+
+    def toggle_hud_click_through(self) -> None:
+        locked = not bool(self._settings.get("hud_click_through", False))
+        self._settings["hud_click_through"] = locked
+        self._profiles.save_settings({"hud_click_through": locked})
+        if self._hud is not None:
+            self._hud.set_click_through(locked)
+        self.show_toast(f"Freeplay HUD {'Locked (Click-Through)' if locked else 'Unlocked (Draggable)'}", "ok")
+
+    def build_command_palette_items(self) -> list[tuple[str, str, object]]:
+        cmds: list[tuple[str, str, object]] = [
+            ("Tab", "Deadzone & Shape", lambda: self.tab_bar.set_current_key("deadzone", emit=True)),
+            ("Tab", "Response Curve", lambda: self.tab_bar.set_current_key("curve", emit=True)),
+            ("Tab", "Smoothing & Axes", lambda: self.tab_bar.set_current_key("smoothing", emit=True)),
+            ("Tab", "Macros", lambda: self.tab_bar.set_current_key("macros", emit=True)),
+            ("Tab", "Profiles", lambda: self.tab_bar.set_current_key("profiles", emit=True)),
+            ("Action", "Toggle Freeplay HUD Overlay", lambda: self.hud_btn.toggle()),
+            ("Action", "Toggle Freeplay HUD Click-Through Lock", self.toggle_hud_click_through),
+            ("Action", "Toggle A/B Profile Quick-Compare", lambda: self.ab_toggle_btn.toggle()),
+            ("Action", "Toggle Stick Diagnostics & Sparkline", lambda: self.diag_btn.toggle()),
+            ("Action", "Open Health Doctor & Speedflip Check", self._open_speedflip_readiness_dialog),
+            ("Action", "Open Updates & Changelog", self._on_check_updates),
+            ("Action", "Toggle Exclusive Grab (EVIOCGRAB)", lambda: self.grab_toggle.toggle()),
+            ("Action", "Save Active Profile (Ctrl+S)", self._save_current_profile),
+            ("Action", "Backup All Configs (.zip)", self._export_backup_zip),
+            ("Action", "Shortcuts & Tips (?)", self._open_shortcuts_dialog),
+        ]
+        if self._macro_engine is not None:
+            cmds.append((
+                "Macro",
+                "Toggle Dry-Run Mode (Log Only)",
+                lambda: self.macro_tab.dry_run_toggle.toggle() if self.macro_tab else None,
+            ))
+        for p in self._profiles.list_profiles():
+            cmds.append(("Profile", f"Load {p.name}", lambda n=p.name: self.load_profile_by_name(n)))
+        for key, (label, _p, _l) in ACCENT_THEMES.items():
+            cmds.append(("Theme", f"Switch Accent → {label}", lambda k=key: self.apply_accent_theme(k, persist=True)))
+        if self._macro_config is not None and self._macro_engine is not None:
+            for m in self._macro_config.get_macros():
+                mid = str(m.get("id", ""))
+                mname = str(m.get("name", mid))
+                cmds.append(("Macro", f"Test {mname}", lambda _id=mid: self._macro_engine.trigger_macro_test(_id)))
+        return cmds
+
+    def open_command_palette(self) -> None:
+        CommandPaletteDialog(self.build_command_palette_items(), parent=self).exec()
 
     def _on_swap_sticks_toggled(self, checked: bool) -> None:
         if self._syncing_controls:
@@ -2759,8 +2992,17 @@ class MainWindow(QMainWindow):
             dev = self._detected_devices.get(path)
             updates: dict[str, str] = {"last_device_path": path}
             if dev is not None:
-                updates["last_device_vid_pid"] = f"{dev.vendor:04x}:{dev.product:04x}"
+                vp = f"{dev.vendor:04x}:{dev.product:04x}"
+                updates["last_device_vid_pid"] = vp
                 updates["last_device_name"] = dev.name
+                if self._remember_profile_per_device and not self._profile_dirty:
+                    linked = self._device_profiles.get(vp)
+                    if linked and linked != self._current_profile_name:
+                        try:
+                            self._profiles.load_profile(linked)
+                            self.load_profile_by_name(linked)
+                        except FileNotFoundError:
+                            pass
             self._settings.update(updates)
             self._profiles.save_settings(updates)
         self._update_proton_helper()
@@ -2792,6 +3034,19 @@ class MainWindow(QMainWindow):
         if profiles:
             self.header_profile_combo.setCurrentIndex(combo_idx)
         self.header_profile_combo.blockSignals(False)
+
+        if hasattr(self, "ab_target_combo"):
+            prev_ab = str(self.ab_target_combo.currentData() or "Raw Default")
+            self.ab_target_combo.blockSignals(True)
+            self.ab_target_combo.clear()
+            ab_idx = 0
+            for idx, prof in enumerate(profiles):
+                self.ab_target_combo.addItem(prof.name, prof.name)
+                if prof.name == prev_ab:
+                    ab_idx = idx
+            if profiles:
+                self.ab_target_combo.setCurrentIndex(ab_idx)
+            self.ab_target_combo.blockSignals(False)
 
         self.profile_list.blockSignals(True)
         self.profile_list.clear()
@@ -2862,6 +3117,13 @@ class MainWindow(QMainWindow):
         self._reset_undo_history()
         self._apply_pipeline_to_worker()
         self._refresh_profile_views(select_name=prof.name)
+        dev = self._selected_gamepad_info()
+        if dev is not None and self._remember_profile_per_device:
+            vp = f"{dev.vendor:04x}:{dev.product:04x}"
+            if self._device_profiles.get(vp) != prof.name:
+                self._device_profiles[vp] = prof.name
+                self._settings["device_profiles"] = dict(self._device_profiles)
+                self._profiles.save_settings({"device_profiles": dict(self._device_profiles)})
         if self.isVisible():
             self.show_toast(f"Loaded profile '{prof.name}'", "info")
 
@@ -3110,6 +3372,17 @@ class MainWindow(QMainWindow):
                 self._hz_count += 1
                 avg_hz = self._hz_sum / float(self._hz_count)
                 self.diag_hz_lbl.setText(f"HZ: {self._hz_min:.0f} / {avg_hz:.0f} / {self._hz_max:.0f}")
+            self.sparkline.push_sample(snap.polling_hz, snap.latency_us)
+
+        if self._hud is not None and self._hud.isVisible():
+            self._hud.set_state(
+                rx,
+                ry,
+                ox,
+                oy,
+                profile_name=self._current_profile_name,
+                macro_name=self._active_macro_label,
+            )
 
         self.input_monitor.set_state(
             snap.raw_lt,
@@ -3197,6 +3470,8 @@ class MainWindow(QMainWindow):
             app.removeEventFilter(self)
         if self._tray is not None:
             self._tray.hide()
+        if self._hud is not None:
+            self._hud.close()
         self._worker.stop()
         self.close()
         if app is not None:
@@ -3231,5 +3506,7 @@ class MainWindow(QMainWindow):
             app.removeEventFilter(self)
         if self._tray is not None:
             self._tray.hide()
+        if self._hud is not None:
+            self._hud.close()
         self._worker.stop()
         super().closeEvent(event)

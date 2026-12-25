@@ -305,6 +305,63 @@ class TestGuiHeadless(unittest.TestCase):
             win._set_detected_devices([other_pad, replugged_pad], select_saved=True, _from_scan=True)
             self.assertEqual(win.device_combo.currentData(), "/dev/input/event9")
 
+            # Exercise v2.0.0: Responsive header zero-overflow at 1020x680 with battery_pill visible
+            win.resize(1020, 680)
+            self._pump(6)
+            hdr_widget = win.centralWidget().layout().itemAt(0).widget()
+            self.assertLessEqual(hdr_widget.minimumSizeHint().width(), hdr_widget.width())
+
+            # Accent themes cycle cleanly
+            for theme_key in ("cyan", "emerald", "violet", "amber", "crimson"):
+                win.apply_accent_theme(theme_key, persist=False)
+            self.assertEqual(win._accent_theme, "crimson")
+
+            # A/B Profile Quick-Compare preserves Slot A unsaved edits
+            win.load_profile_by_name("Comp Hybrid (Circle + Square)")
+            win.inner_dz_slider.set_value(0.14, emit=True)
+            win.ab_target_combo.setCurrentIndex(win.ab_target_combo.findData("Raw Default"))
+            win.ab_toggle_btn.setChecked(True)
+            self.assertAlmostEqual(win._left_cfg.inner_deadzone, 0.05, places=2)
+            win.ab_toggle_btn.setChecked(False)
+            self.assertAlmostEqual(win._left_cfg.inner_deadzone, 0.14, places=2)
+            win._revert_current_profile()
+
+            # Per-Controller Auto-Profile Memory (VID:PID -> Profile)
+            win.load_profile_by_name("Freestyle Aggressive")
+            self.assertEqual(win._device_profiles.get("045e:028e"), "Freestyle Aggressive")
+            win.device_combo.setCurrentIndex(0)  # switch to other_pad
+            win.load_profile_by_name("Raw Default")
+            self.assertEqual(win._device_profiles.get("1234:5678"), "Raw Default")
+            win.device_combo.setCurrentIndex(1)  # switch back to Xbox -> auto-restores Freestyle Aggressive
+            self.assertEqual(win._current_profile_name, "Freestyle Aggressive")
+
+            # Sparkline, Freeplay HUD, Command Palette, Macro Pinning & Unclosed-Key Validator
+            win.sparkline.push_sample(500.0, 4.2)
+            win.sparkline.push_sample(502.0, 3.8)
+            win.hud_btn.setChecked(True)
+            self.assertIsNotNone(win._hud)
+            self.assertTrue(win._hud.isVisible())
+            win._hud.set_state(0.5, 0.5, 0.7, 0.7, "Freestyle", "Speed Flip Right")
+            win.toggle_hud_click_through()
+            self.assertTrue(win._hud.is_click_through())
+            win.hud_btn.setChecked(False)
+
+            from dialogs import CommandPaletteDialog
+            from macro_tab import validate_step_balance
+
+            cp = CommandPaletteDialog(win.build_command_palette_items(), parent=win)
+            cp.search_edit.setText("health doctor")
+            self.assertGreaterEqual(cp.list_widget.count(), 1)
+            cp.close()
+
+            self.assertTrue(len(validate_step_balance([{"type": "press", "key": "jump"}])) == 1)
+            self.assertEqual(validate_step_balance([{"type": "press", "key": "jump"}, {"type": "release", "key": "jump"}]), [])
+
+            win.macro_tab._on_toggle_pin("speed_flip_right_simple", True)
+            self.assertEqual(win.macro_tab._macro_cards[0]["id"], "speed_flip_right_simple")
+            win.macro_tab._append_activity_item({"timestamp": "12:00:00", "kind": "macro", "message": "Ran Speed Flip Right", "detail": "simple"})
+            self.assertIn("Session: 1 runs", win.macro_tab.session_stats_lbl.text())
+
             macro_engine.stop_all_macros()
             win.quit_application()
             worker.close_fds()

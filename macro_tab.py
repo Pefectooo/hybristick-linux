@@ -132,6 +132,28 @@ def _slugify_id(name: str) -> str:
     return slug or "custom_macro"
 
 
+def validate_step_balance(steps: list[dict[str, Any]]) -> list[str]:
+    """Return list of warning messages for unclosed key presses or orphan releases."""
+    held: dict[str, int] = {}
+    warnings: list[str] = []
+    for s in steps or []:
+        st = s.get("type")
+        k = str(s.get("key", "")).strip()
+        if not k:
+            continue
+        if st == "press":
+            held[k] = held.get(k, 0) + 1
+        elif st == "release":
+            if held.get(k, 0) <= 0:
+                warnings.append(f"Orphan release for '{k}'")
+            else:
+                held[k] -= 1
+    for k, cnt in held.items():
+        if cnt > 0:
+            warnings.append(f"Unclosed press for '{k}' (missing release)")
+    return warnings
+
+
 class _StepsEditorWidget(QWidget):
     """Compact editable list of macro steps (`press`, `release`, `delay`, `delay_var`)."""
 
@@ -175,6 +197,29 @@ class _StepsEditorWidget(QWidget):
             hdr.addWidget(btn)
         root.addLayout(hdr)
 
+        bake_row = QHBoxLayout()
+        bake_row.setSpacing(4)
+        b_lbl = QLabel("Bake Delays:", self)
+        b_lbl.setObjectName("MutedText")
+        bake_row.addWidget(b_lbl)
+        for lbl, fn in (
+            ("-5ms", lambda: self.shift_delays(-5)),
+            ("+5ms", lambda: self.shift_delays(5)),
+            ("×0.90", lambda: self.scale_delays(0.90)),
+            ("×1.10", lambda: self.scale_delays(1.10)),
+        ):
+            bb = QPushButton(lbl, self)
+            bb.setCursor(Qt.CursorShape.PointingHandCursor)
+            bb.setStyleSheet("padding: 2px 6px; font-size: 10px;")
+            bb.clicked.connect(lambda _c=False, _f=fn: _f())
+            bake_row.addWidget(bb)
+        bake_row.addStretch(1)
+        self._warn_lbl = QLabel("", self)
+        self._warn_lbl.setStyleSheet("color: #FFB647; font-size: 10px; font-weight: 600;")
+        self._warn_lbl.setVisible(False)
+        bake_row.addWidget(self._warn_lbl)
+        root.addLayout(bake_row)
+
         self._scroll = QScrollArea(self)
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -198,6 +243,27 @@ class _StepsEditorWidget(QWidget):
     def set_steps(self, steps: list[dict[str, Any]]) -> None:
         self._steps = [dict(s) for s in (steps or [])]
         self._rebuild_rows()
+
+    def shift_delays(self, delta_ms: int) -> None:
+        for s in self._steps:
+            if s.get("type") == "delay":
+                s["ms"] = max(1, int(s.get("ms", 0)) + int(delta_ms))
+        self._rebuild_rows()
+
+    def scale_delays(self, factor: float) -> None:
+        for s in self._steps:
+            if s.get("type") == "delay":
+                s["ms"] = max(1, int(round(float(s.get("ms", 0)) * factor)))
+        self._rebuild_rows()
+
+    def _update_validation_warning(self) -> None:
+        warns = validate_step_balance(self._steps)
+        if warns:
+            self._warn_lbl.setText("⚠ " + warns[0])
+            self._warn_lbl.setToolTip("\n".join(warns))
+            self._warn_lbl.setVisible(True)
+        else:
+            self._warn_lbl.setVisible(False)
 
     def get_steps(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -344,6 +410,7 @@ class _StepsEditorWidget(QWidget):
             self._rows_container.addWidget(row_w)
 
         self._rows_container.addStretch(1)
+        self._update_validation_warning()
         self.stepsChanged.emit()
 
     def _on_type_changed(self, idx: int, new_type: str) -> None:
@@ -747,6 +814,8 @@ class MacroTabWidget(QWidget):
         self._macro_cards: list[dict[str, Any]] = []
         self._cards_by_id: dict[str, QFrame] = {}
         self._running_macro_ids: set[str] = set()
+        self._session_counts: dict[str, int] = {}
+        self._library_scroll: QScrollArea | None = None
         self._empty_library_lbl: QLabel | None = None
         self._delay_spins: dict[str, QSpinBox] = {}
         self._mapping_edits: dict[str, QLineEdit] = {}
@@ -924,6 +993,7 @@ class MacroTabWidget(QWidget):
         self.filter_tabs = SegmentedControl(
             [
                 ("all", "All"),
+                ("pinned", "★"),
                 ("simple", "Simple"),
                 ("staged", "2-Stage"),
                 ("conditional", "Cond."),
@@ -958,6 +1028,7 @@ class MacroTabWidget(QWidget):
         pl.addLayout(filter_row)
 
         scroll = QScrollArea(page)
+        self._library_scroll = scroll
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -1196,7 +1267,17 @@ class MacroTabWidget(QWidget):
         clr.setCursor(Qt.CursorShape.PointingHandCursor)
         clr.clicked.connect(self._clear_activity)
         head.addWidget(clr)
+
+        exp_log = QPushButton("Export (.txt)", card)
+        exp_log.setObjectName("CompactBtn")
+        exp_log.setCursor(Qt.CursorShape.PointingHandCursor)
+        exp_log.clicked.connect(self._export_activity_log)
+        head.addWidget(exp_log)
         layout.addLayout(head)
+
+        self.session_stats_lbl = QLabel("Session: 0 macro runs", card)
+        self.session_stats_lbl.setObjectName("MutedText")
+        layout.addWidget(self.session_stats_lbl)
 
         live_row = QHBoxLayout()
         live_row.setSpacing(8)
@@ -1306,6 +1387,11 @@ class MacroTabWidget(QWidget):
                 w.deleteLater()
 
     def _rebuild_library(self) -> None:
+        saved_scroll = (
+            self._library_scroll.verticalScrollBar().value()
+            if self._library_scroll is not None
+            else 0
+        )
         self._clear_layout(self._library_layout)
         self._bind_buttons.clear()
         self._enable_toggles.clear()
@@ -1313,13 +1399,17 @@ class MacroTabWidget(QWidget):
         self._cards_by_id.clear()
 
         delay_vars = self._cfg.get_delay_vars()
-        macros = self._cfg.get_macros()
+        macros = sorted(
+            self._cfg.get_macros(),
+            key=lambda m: (0 if m.get("pinned") else 1),
+        )
         conflicts = find_hotkey_conflicts(macros)
         for m in macros:
             mid = str(m.get("id", ""))
             name = str(m.get("name", mid))
             mtype = str(m.get("type", "simple")).lower()
             enabled = bool(m.get("enabled", False))
+            pinned = bool(m.get("pinned", False))
             hotkey = list(m.get("hotkey") or [])
 
             card = QFrame()
@@ -1341,6 +1431,15 @@ class MacroTabWidget(QWidget):
             toggle.toggled.connect(lambda checked, _id=mid: self._on_macro_toggled(_id, checked))
             top_row.addWidget(toggle)
             self._enable_toggles[mid] = toggle
+
+            pin_btn = QPushButton("★" if pinned else "☆", card)
+            pin_btn.setObjectName("SmallIconBtn")
+            pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            pin_btn.setToolTip("Pin / Unpin favorite macro to top of Library")
+            if pinned:
+                pin_btn.setStyleSheet("color: #FFB647; font-size: 13px;")
+            pin_btn.clicked.connect(lambda _c=False, _id=mid, _p=pinned: self._on_toggle_pin(_id, not _p))
+            top_row.addWidget(pin_btn)
 
             title = QLabel(name, card)
             title.setObjectName("ControlLabel")
@@ -1469,6 +1568,7 @@ class MacroTabWidget(QWidget):
                     "id_lower": mid.lower(),
                     "type": mtype,
                     "enabled": enabled,
+                    "pinned": pinned,
                     "hotkey": hotkey,
                     "card": card,
                     "meta_lbl": meta,
@@ -1483,6 +1583,13 @@ class MacroTabWidget(QWidget):
 
         self._library_layout.addStretch(1)
         self._apply_library_filter()
+        if self._library_scroll is not None and saved_scroll > 0:
+            sb = self._library_scroll.verticalScrollBar()
+            QTimer.singleShot(0, lambda v=saved_scroll: sb.setValue(min(v, sb.maximum())))
+
+    def _on_toggle_pin(self, macro_id: str, pinned: bool) -> None:
+        self._cfg.update_macro(macro_id, {"pinned": bool(pinned)})
+        self._rebuild_library()
 
     def _apply_library_filter(self) -> None:
         """Instantly filter visible macro cards without tearing down/rebuilding widgets."""
@@ -1491,7 +1598,9 @@ class MacroTabWidget(QWidget):
         mode = self._filter_mode
         for entry in self._macro_cards:
             vis = True
-            if mode == "enabled" and not entry["enabled"]:
+            if mode == "pinned" and not entry.get("pinned", False):
+                vis = False
+            elif mode == "enabled" and not entry["enabled"]:
                 vis = False
             elif mode in ("simple", "staged", "conditional") and entry["type"] != mode:
                 vis = False
@@ -1917,10 +2026,37 @@ class MacroTabWidget(QWidget):
         self.activity_list.insertItem(0, QListWidgetItem(text))
         while self.activity_list.count() > 120:
             self.activity_list.takeItem(self.activity_list.count() - 1)
+        if entry.get("kind") == "macro" and msg.startswith("Ran "):
+            mname = msg[4:].split(" (Stage", 1)[0].strip()
+            if mname:
+                self._session_counts[mname] = self._session_counts.get(mname, 0) + 1
+                self._update_session_stats_label()
+
+    def _update_session_stats_label(self) -> None:
+        if not hasattr(self, "session_stats_lbl"):
+            return
+        total = sum(self._session_counts.values())
+        if total == 0:
+            self.session_stats_lbl.setText("Session: 0 macro runs")
+            return
+        top_name, top_cnt = max(self._session_counts.items(), key=lambda kv: kv[1])
+        self.session_stats_lbl.setText(f"Session: {total} runs  ·  Top: {top_name} ({top_cnt})")
 
     def _clear_activity(self) -> None:
         self._engine.clear_activity()
         self.activity_list.clear()
+        self._session_counts.clear()
+        self._update_session_stats_label()
+
+    def _export_activity_log(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Export Activity Log", "hybristick-activity.txt", "Text Files (*.txt)")
+        if not path:
+            return
+        lines = [self.activity_list.item(i).text() for i in range(self.activity_list.count())]
+        try:
+            Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Failed", str(exc))
 
     def _on_dry_run_toggled(self, checked: bool) -> None:
         self._engine.set_dry_run(bool(checked))

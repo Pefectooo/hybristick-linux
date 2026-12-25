@@ -26,7 +26,7 @@ Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible wi
 ## Complete Feature & Function Reference
 
 ### 1. Header Bar & System Tray
-- **Controller Selector, Hotplug, Battery Pill, Mini Mode & Status Dot:** Scans `/dev/input/event*` (automatically filtering out its own virtual devices and non-gamepad motion/touchpad nodes) and watches `/dev/input/event*` continuously — **even while minimized to the system tray** — matching controllers by `VID:PID` & name for seamless auto-reconnect across USB/Bluetooth replugs. Header includes a **`v1.5.1`** version badge, a live wireless **`BAT xx%` / `CHG xx%`** battery pill (via `/sys/class/power_supply` with low-battery warning), a **`Mini`** button, a **`?`** shortcuts & tips cheatsheet button, and a live status dot. Window size, position, and last active tab are persisted automatically.
+- **Controller Selector, Hotplug, Battery Pill, HUD, Mini Mode & Command Palette:** Scans `/dev/input/event*` continuously — **even while minimized to the system tray** — matching controllers by `VID:PID` & name for seamless auto-reconnect across USB/Bluetooth replugs. Header includes a **`v2.0.0`** version badge, a live wireless **`BAT xx%` / `CHG xx%`** battery pill, a **`HUD`** toggle for the translucent always-on-top click-through Freeplay HUD overlay, **`Mini`** mode, **`?`** shortcuts cheatsheet, and **`Ctrl+K`** Quick Command Palette. Window size, position, and last active tab are persisted automatically.
 - **In-App Toast Notifications:** Non-blocking toast banner for profile switches, saves, imports/exports, calibration results, autostart changes, and update checks.
 - **Profile Quick-Switcher:** Instantly swap between saved JSON profiles from the header bar or system tray menu.
 - **Master `ACTIVE / GRABBED` Toggle:** Enables/pauses virtual processing and immediately grabs or ungrabs the physical controller.
@@ -35,7 +35,7 @@ Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible wi
 ### 2. Live 2D Stick Visualizer & Telemetry
 - **Antialiased `QPainter` Canvas:** Renders the radar grid, 45° diagonal guides, central inner deadzone polygon (+ axial snap strips when enabled), outer hybrid boundary curve, shaded diagonal boost zone, rim-level cardinal snap wedges (computed from exact post-deadzone magnitude), live `MACRO: <Name>` / `MACRO LOCK` / `STALL LOCK` indicator pills, optional **`Ghost` / Peak Physical Reach** overlay (with `Reset Peak`), raw physical stick position (cyan dot), and processed output (glowing crimson dot with fading motion trail).
 - **Live Trigger & Button Monitor Strip:** Compact dual-layer `LT`/`RT` bars (raw vs output + hair-trigger threshold tick) and live glowing button pills (`A`, `B`, `X`, `Y`, `LB`, `RB`, `L3`, `R3`, `DPAD`) directly beneath the visualizer.
-- **Stick Circularity & Health Diagnostics (`Diag`):** 72-sector 360° perimeter circularity test (Gamepad-Tester style average error %), live **Stick Angle (`°`) & 45° Diagonal Error (`Δ45°`)** readout, resting center drift readout, and Min / Avg / Max polling rate stability monitor.
+- **Stick Circularity, Angle & Sparkline Diagnostics (`Diag`):** 72-sector 360° perimeter circularity test (Gamepad-Tester style average error %), live **Stick Angle (`°`) & 45° Diagonal Error (`Δ45°`)**, resting drift, Min/Avg/Max polling rate, and a **5-second rolling Polling Hz & Latency (`µs`) Sparkline Graph**.
 - **Interactive Preview:** Drag inside the visualizer with the left mouse button to preview curves and boundaries without a controller attached. Right-click to pin/clear a test point.
 - **Left / Right Stick Selector:** Tune the Left Stick independently, and optionally enable processing for the Right Stick (when disabled, the Right Stick passes straight through unmodified).
 - **Live Telemetry Strip:** Real-time tabular monospace readouts for `RAW X/Y`, `OUT X/Y`, `MAGNITUDE`, `POLLING (Hz)`, and `LATENCY (µs)`.
@@ -71,7 +71,7 @@ Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible wi
 - **Two Modes:**
   - `Power`: Smooth exponent curve (`0.25–3.00`, `< 1.0` snappy, `1.0` linear, `> 1.0` precise center).
   - `Custom Bezier`: Drag any control node directly on the graph to sculpt a monotone cubic Hermite (Fritsch-Carlson) curve with zero overshoot (double-click a node to snap it back to 1:1 linear).
-- **Quick Presets:** `Linear 1.00`, `Precision 1.25`, `Dynamic S`, `Snappy 0.80`, and `Reset Linear`.
+- **Quick Presets & A/B Compare:** `Linear 1.00`, `Precision 1.25`, `Dynamic S`, `Snappy 0.80`, `Reset Linear`, plus **A/B Quick-Compare** (one-click swap between your live tune Slot A and any comparison profile Slot B with a dashed cyan ghost comparison curve).
 
 ### 5. Tab: `Smoothing & Axes`
 ![Smoothing & Axes Tab](assets/screenshots/tab_smoothing.png)
@@ -115,15 +115,15 @@ Shares the single `EVIOCGRAB` controller connection (bridging `EV_KEY` buttons, 
 
 - **Header Controls:** Master `Enable Macros` toggle, `RL Focus Only` toggle (default OFF for reliable Wayland/Proton/Heroic operation; enable to restrict macros to active Rocket League window detection), one-click **`Speedflip Check` / Health Doctor** wizard (verifies system `/dev/uinput`, `input` group, gamepad grab, compositor tools, and auto-fixes all 5 controller Speedflip parity checks), live **`Record`** button, **`+ New`** macro button, **`Stop All`** emergency stop, and live `KBM UINPUT` / `MOCK KBM` + `ACTIVE` / `PAUSED` pills.
 - **Sub-tab: `Library` (24 Built-in Macros + Full CRUD):**
-  - Filter bar (`All`, `Simple`, `2-Stage`, `Cond.`, `On`), instant search box, **`Import 1`** single-macro importer, and **`Bulk ▾`** actions (`Disable All`, `Enable Bound Only`).
-  - Single-macro **`Share`** button on every card (exports that macro + its referenced delay variables as a portable `.json` file).
+  - Filter bar (`All`, **`★` Pinned**, `Simple`, `2-Stage`, `Cond.`, `On`), instant search box, **`Import 1`** single-macro importer, and **`Bulk ▾`** actions (`Disable All`, `Enable Bound Only`). Library preserves scroll position when toggling or editing macros.
+  - Per-card **`★` Pin** favorite button (pins top macros to the top of the Library) and **`Share`** button (exports that macro + its referenced delay variables as a portable `.json` file).
   - Supports all 3 macro types:
     - **Simple (`simple`):** Single-stage sequences with optional `Repeat S1` while held.
     - **Dual-Stage / 2-Stage (`staged`):** First press runs **Stage 1**; pressing again while Stage 1 is running (queued) or within `Stage 2 Window (ms)` runs **Stage 2**. Supports independent `Repeat S1` and `Repeat S2` while held.
     - **Conditional (`conditional`):** Reads Left Stick X against `Conditional Stick Deadzone` — routes left tilt to the Left macro and neutral/right tilt to the Right macro (e.g. `Speed Flip (Both)`, `Stall (Both)`).
   - Preloaded with all 24 Rocket League macros: `Half Flip`, `Musty (2-Stage)`, `Stall (Left side)`, `Stall (Right side)`, `Stall (Both)`, `Speed Flip Right`, `Speed Flip Left`, `Speed Flip (Both)`, `Wall Dash Right`, `Wall Dash Right (Tight)`, `Wall Dash Left`, `Wall Dash Left (Tight)`, `Wave Dash`, `Kuxir Pinch Setup`, `Breezi Flick (2-Stage)`, `Mawkzy Flick (2-Stage)`, `SF Zap R (2-Stage)`, `SF Zap L (2-Stage)`, `Horse Dash (2-Stage)`, `OLD - Wall Dash Right`, `OLD - Wall Dash Left`, `Pop Resets`, `Pop Resets Right`, and `Pop Resets Left`.
   - Clean 2-row cards with green enabled / crimson running left accent bars, step counts & scaled total duration (`ms`), color-coded type/repeat/humanize/boost/drift/speed pills (`2-STAGE`, `COND`, `SIMPLE`, `REP S1`, `REP S2`, `HUM`, `BOOST`, `DRIFT`, `1.10×`), amber **`CONFLICT`** badges when two enabled macros share a hotkey, animated enable toggle, one-click hotkey bind/clear (supports **gamepad buttons, keyboard keys, `Esc` to cancel, and multi-key combos**), **`Edit`**, **`Dup`**, **`Test`**, and **`Del`**.
-  - **Built-in Macro Editor Dialog:** Switch between Simple / Dual-Stage (2-Stage) / Conditional, pick profile, configure comma-separated combo hotkeys, toggle `Enabled`, `Humanize`, `Repeat S1`, `Repeat S2`, **`Auto-Boost`**, and **`Auto-Drift`**, tune **Speed Scale (`0.75×–1.25×`)** and **Cooldown / Debounce (`0–2000 ms`)** (stops bouncy bumper double-fires), configure per-macro **`Stick Neutralize`** and **`Swallow Hotkey`** overrides, edit/reorder **Stage 1** and **Stage 2** steps (macro recorder automatically trims leading/trailing idle pauses), and inspect the live scaled **Visual Gantt Timeline** preview.
+  - **Built-in Macro Editor Dialog:** Switch between Simple / Dual-Stage (2-Stage) / Conditional, pick profile, configure comma-separated combo hotkeys, toggle `Enabled`, `Humanize`, `Repeat S1`, `Repeat S2`, **`Auto-Boost`**, and **`Auto-Drift`**, tune **Speed Scale (`0.75×–1.25×`)** and **Cooldown / Debounce (`0–2000 ms`)**, bake delay adjustments (`-5ms` / `+5ms` / `×0.90` / `×1.10`) with **inline unclosed-key validation warnings**, edit/reorder **Stage 1** and **Stage 2** steps, and inspect the live scaled **Visual Gantt Timeline** preview.
 - **Sub-tab: `Timings`:**
   - Engine settings: `Stage 2 Window (2-Stage)` (`20–2000 ms`), `Humanize Variance` (`0–50%`), `Conditional Stick Deadzone` (`0.05–0.90`), `Master Toggle Key` (default `f8`), `Record Hotkey` (comma-separated combo list, e.g. `ctrl, shift, r`), `Sound Cues (Toggle Beep)`, `Neutralize Left Stick During Macros` (default ON — zeros virtual Left Stick `(0, 0)` before/during KBM macro execution so controller-triggered Speedflip/Stall macros execute identically to keyboard), and `Swallow Macro Hotkey Buttons` (default ON — hides macro-bound gamepad buttons from the virtual pad so they don't double-fire in-game).
   - All 12 editable millisecond delay variables (`breezi_jump_delay_ms`, `mawkzy_jump_delay_ms`, `zap_jump_delay_ms`, `horse_dash_car_angle`, `horse_dash_dashing_speed`, `horse_dash_time_betwwen_stages`, `repeat_delay_ms`, `wd_jump_hold_ms`, `wd_gap_ms`, `wd_dodge_hold_ms`, `wd_dir_hold_after_ms`, `wd_recover_ms`), plus **`+ Add Var`** and per-variable delete.
@@ -131,7 +131,7 @@ Shares the single `EVIOCGRAB` controller connection (bridging `EV_KEY` buttons, 
 - **Sub-tab: `Key Mappings`:**
   - Profile selector with **`+ Add`** profile, **`Del`** custom profile, and **`+ Key Bind`** actions (plus per-binding delete).
   - Editable Rocket League KBM bindings (`jump`, `boost`, `move_forward`, `backward`, `air_steer_left`, `air_steer_right`, `air_roll_left`, `air_roll_right`, `powerslide`) defaulting to `comma`, `period`, `w`, `s`, `a`, `d`, `q`, `e`, and `shift`.
-- **Sub-tab: `Activity`:** Live log of macro executions (including Stage 1/2 and Conditional LEFT/RIGHT routing), **`Dry-Run (Log Only)`** sandbox toggle, live **Virtual Keys** indicator pill, and `Clear` button.
+- **Sub-tab: `Activity`:** Live log of macro executions, per-session run counter & top macro stats, **`Dry-Run (Log Only)`** sandbox toggle, live **Virtual Keys** indicator pill, **`Export (.txt)`**, and `Clear`.
 
 ### 7. Tab: `Profiles`
 ![Profiles Tab](assets/screenshots/tab_profiles.png)
@@ -142,7 +142,7 @@ Shares the single `EVIOCGRAB` controller connection (bridging `EV_KEY` buttons, 
   1. `Raw Default`
   2. `Comp Hybrid (Circle + Square)` (default)
   3. `Freestyle Aggressive`
-- Application Settings: `Minimize to System Tray on Close`, **`Start Minimized on Login (Autostart)`**, **`Auto-Switch Profiles by Focused Game`** (per-profile `Linked Game Match` pattern for Hyprland/Sway/KDE/X11), **`In-Game Profile Cycle Hotkey`** (gamepad combo or keyboard key with audio/toast cue), and **`Updates & Changelog`** (per-version release notes viewer + safe one-click self-updater).
+- Application Settings: `Minimize to System Tray on Close`, **`Start Minimized on Login (Autostart)`**, **`Auto-Switch Profiles by Focused Game`**, **`Remember Profile Per Controller (VID:PID)`**, **`Accent Theme`** picker (Obsidian Crimson / Cyber Cyan / Emerald Pulse / Hyper Violet / Solar Amber), **`In-Game Profile Cycle Hotkey`**, and **`Updates & Changelog`** (per-version release notes viewer + safe one-click self-updater).
 
 ---
 

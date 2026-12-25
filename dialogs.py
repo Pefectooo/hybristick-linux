@@ -19,6 +19,9 @@ from PyQt6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
     QTextBrowser,
@@ -195,6 +198,7 @@ class ShortcutsDialog(QDialog):
     """Compact keyboard shortcuts & interaction tips cheatsheet."""
 
     _ITEMS: tuple[tuple[str, str], ...] = (
+        ("Ctrl + K", "Open Quick Command Palette (fuzzy search actions, profiles & macros)"),
         ("Ctrl + Z", "Undo last stick / trigger / curve edit"),
         ("Ctrl + Y  /  Ctrl + Shift + Z", "Redo undone edit"),
         ("Ctrl + S", "Save active tuning profile"),
@@ -244,6 +248,79 @@ class ShortcutsDialog(QDialog):
         ok_btn.clicked.connect(self.accept)
         close_row.addWidget(ok_btn)
         root.addLayout(close_row)
+
+
+class CommandPaletteDialog(QDialog):
+    """Ctrl+K fuzzy command launcher for profiles, tabs, macros, and app actions."""
+
+    def __init__(
+        self,
+        commands: list[tuple[str, str, Callable[[], None]]],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Quick Command Palette (Ctrl+K)")
+        self.setMinimumSize(480, 360)
+        self._commands = commands
+        self._filtered: list[tuple[str, str, Callable[[], None]]] = list(commands)
+        self._build_ui()
+        self._apply_filter("")
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 12, 14, 12)
+        root.setSpacing(8)
+
+        self.search_edit = QLineEdit(self)
+        self.search_edit.setPlaceholderText("Type a command, profile, tab, or macro...")
+        self.search_edit.textChanged.connect(self._apply_filter)
+        self.search_edit.returnPressed.connect(self._execute_selected)
+        root.addWidget(self.search_edit)
+
+        self.list_widget = QListWidget(self)
+        self.list_widget.setObjectName("ProfileList")
+        self.list_widget.itemDoubleClicked.connect(lambda _item: self._execute_selected())
+        root.addWidget(self.list_widget, 1)
+
+        hint = QLabel("↑/↓ Navigate  ·  Enter Run  ·  Esc Close", self)
+        hint.setObjectName("MutedText")
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        root.addWidget(hint)
+
+        self.search_edit.setFocus()
+
+    def _apply_filter(self, text: str) -> None:
+        q = text.strip().lower()
+        terms = [t for t in q.split() if t]
+        self.list_widget.clear()
+        self._filtered = []
+        for cat, title, cb in self._commands:
+            hay = f"{cat} {title}".lower()
+            if all(t in hay for t in terms):
+                self._filtered.append((cat, title, cb))
+                item = QListWidgetItem(f"[{cat}]  {title}")
+                self.list_widget.addItem(item)
+        if self.list_widget.count() > 0:
+            self.list_widget.setCurrentRow(0)
+
+    def keyPressEvent(self, event) -> None:
+        key = event.key()
+        if key == Qt.Key.Key_Down and self.list_widget.count() > 0:
+            nxt = (self.list_widget.currentRow() + 1) % self.list_widget.count()
+            self.list_widget.setCurrentRow(nxt)
+            return
+        if key == Qt.Key.Key_Up and self.list_widget.count() > 0:
+            prv = (self.list_widget.currentRow() - 1) % self.list_widget.count()
+            self.list_widget.setCurrentRow(prv)
+            return
+        super().keyPressEvent(event)
+
+    def _execute_selected(self) -> None:
+        row = self.list_widget.currentRow()
+        if 0 <= row < len(self._filtered):
+            _, _, cb = self._filtered[row]
+            self.accept()
+            cb()
 
 
 class ReleaseUpdatesDialog(QDialog):

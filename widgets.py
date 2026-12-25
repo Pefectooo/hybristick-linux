@@ -57,6 +57,21 @@ COLOR_CRIMSON = QColor("#FF2E4C")
 COLOR_CYAN = QColor("#00E5FF")
 COLOR_GREEN = QColor("#36E080")
 
+ACCENT_THEMES: dict[str, tuple[str, str, str]] = {
+    "crimson": ("Obsidian Crimson", "#FF2E4C", "#FF4D67"),
+    "cyan": ("Cyber Cyan", "#00B8E6", "#33D6FF"),
+    "emerald": ("Emerald Pulse", "#22C572", "#47E392"),
+    "violet": ("Hyper Violet", "#9B6BFF", "#B894FF"),
+    "amber": ("Solar Amber", "#F59E0B", "#FFB84D"),
+}
+
+
+def set_accent_theme(key: str) -> tuple[str, str]:
+    """Update shared accent QColor in-place and return (primary_hex, light_hex)."""
+    _label, primary, light = ACCENT_THEMES.get(key, ACCENT_THEMES["crimson"])
+    COLOR_CRIMSON.setNamedColor(primary)
+    return (primary, light)
+
 
 def _draw_fallback_icon(size: int = 128) -> QPixmap:
     """Render an antialiased programmatic icon mirroring assets/hybristick-linux.svg."""
@@ -1038,6 +1053,7 @@ class ResponseCurveWidget(QWidget):
 
         self._config = StickConfig()
         self._lut: tuple[float, ...] = build_curve_lut(self._config, 129)
+        self._compare_lut: tuple[float, ...] | None = None
         self._live_in = 0.0
         self._live_out = 0.0
         self._hover_idx: int | None = None
@@ -1046,6 +1062,10 @@ class ResponseCurveWidget(QWidget):
     def set_config(self, cfg: StickConfig) -> None:
         self._config = cfg
         self._lut = build_curve_lut(cfg, 129)
+        self.update()
+
+    def set_compare_config(self, cfg: StickConfig | None) -> None:
+        self._compare_lut = build_curve_lut(cfg, 129) if cfg is not None else None
         self.update()
 
     def set_operating_point(self, in_mag: float, out_mag: float) -> None:
@@ -1183,6 +1203,27 @@ class ResponseCurveWidget(QWidget):
         # 1:1 linear dashed reference line.
         p.setPen(QPen(QColor(0, 229, 255, 70), 1.3, Qt.PenStyle.DashLine))
         p.drawLine(self._to_px(0.0, 0.0, rect), self._to_px(1.0, 1.0, rect))
+
+        # Optional A/B Compare Slot B dashed cyan ghost curve.
+        if self._compare_lut is not None:
+            comp_path = QPainterPath()
+            c_steps = len(self._compare_lut) - 1
+            for i, yv in enumerate(self._compare_lut):
+                pt = self._to_px(i / float(c_steps), yv, rect)
+                if i == 0:
+                    comp_path.moveTo(pt)
+                else:
+                    comp_path.lineTo(pt)
+            p.setPen(QPen(QColor(0, 229, 255, 195), 2.0, Qt.PenStyle.DashLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(comp_path)
+            p.setFont(QFont("JetBrains Mono", 7, QFont.Weight.Bold))
+            p.setPen(QColor("#00E5FF"))
+            p.drawText(
+                QRectF(rect.left() + 8, rect.top() + 6, 90, 14),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                "--- COMP B",
+            )
 
         # Sample curve path.
         curve_path = QPainterPath()
@@ -1690,4 +1731,72 @@ class TriggerButtonMonitorWidget(QFrame):
             p.drawText(r, Qt.AlignmentFlag.AlignCenter, name)
             cx += pw + gap
 
+        p.end()
+
+
+class TelemetrySparklineWidget(QWidget):
+    """Compact 5-second rolling dual-trace sparkline for Polling Hz (green) and Latency µs (cyan)."""
+
+    def __init__(self, max_samples: int = 120, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedHeight(46)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._hz: deque[float] = deque(maxlen=max_samples)
+        self._lat: deque[float] = deque(maxlen=max_samples)
+
+    def push_sample(self, polling_hz: float, latency_us: float) -> None:
+        self._hz.append(max(0.0, float(polling_hz)))
+        self._lat.append(max(0.0, float(latency_us)))
+        if self.isVisible():
+            self.update()
+
+    def clear(self) -> None:
+        self._hz.clear()
+        self._lat.clear()
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        p.setPen(QPen(QColor("#202533"), 1.0))
+        p.setBrush(QColor("#0C0E14"))
+        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 8.0, 8.0)
+
+        p.setFont(QFont("JetBrains Mono", 7, QFont.Weight.Bold))
+        if len(self._hz) < 2:
+            p.setPen(QColor("#5E6780"))
+            p.drawText(QRectF(0, 0, w, h), Qt.AlignmentFlag.AlignCenter, "Move stick to record polling & latency graph...")
+            p.end()
+            return
+
+        pad_x, pad_t, pad_b = 8.0, 14.0, 5.0
+        pw = max(20.0, w - 2.0 * pad_x)
+        ph = max(10.0, h - pad_t - pad_b)
+        n = len(self._hz)
+        max_hz = max(125.0, max(self._hz) * 1.15)
+        max_lat = max(25.0, max(self._lat) * 1.25)
+
+        hz_path = QPainterPath()
+        lat_path = QPainterPath()
+        for idx, (hv, lv) in enumerate(zip(self._hz, self._lat)):
+            x = pad_x + (idx / float(max(1, n - 1))) * pw
+            yh = pad_t + ph * (1.0 - min(1.0, hv / max_hz))
+            yl = pad_t + ph * (1.0 - min(1.0, lv / max_lat))
+            if idx == 0:
+                hz_path.moveTo(x, yh)
+                lat_path.moveTo(x, yl)
+            else:
+                hz_path.lineTo(x, yh)
+                lat_path.lineTo(x, yl)
+
+        p.setPen(QPen(QColor("#36E080"), 1.5))
+        p.drawPath(hz_path)
+        p.setPen(QPen(QColor("#00E5FF"), 1.2))
+        p.drawPath(lat_path)
+
+        p.setPen(QColor("#36E080"))
+        p.drawText(QRectF(8, 2, 110, 12), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, f"HZ (peak {max(self._hz):.0f})")
+        p.setPen(QColor("#00E5FF"))
+        p.drawText(QRectF(w - 120, 2, 112, 12), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"LAT (peak {max(self._lat):.0f}µs)")
         p.end()

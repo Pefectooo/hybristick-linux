@@ -218,6 +218,12 @@ class ProfileManager:
                     "last_tab": "deadzone",
                     "auto_switch_profiles": False,
                     "profile_cycle_hotkey": [],
+                    "accent_theme": "crimson",
+                    "remember_profile_per_device": True,
+                    "device_profiles": {},
+                    "hud_x": None,
+                    "hud_y": None,
+                    "hud_click_through": False,
                 }
             )
 
