@@ -42,6 +42,7 @@ from input_worker import (
     VIRTUAL_BUTTON_CODES,
     button_code_name,
     list_gamepads,
+    read_controller_battery,
 )
 from dialogs import HealthDoctorDialog, ReleaseUpdatesDialog, ShortcutsDialog, SpeedflipReadinessDialog
 from macros.config import sync_autostart_entry
@@ -73,7 +74,7 @@ from widgets import (
     create_app_icon,
 )
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"
 APP_DIR = Path(__file__).resolve().parent
 ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
 CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
@@ -218,6 +219,7 @@ class MainWindow(QMainWindow):
         self._hz_max = 0.0
         self._hz_sum = 0.0
         self._hz_count = 0
+        self._low_battery_notified = False
         self._mini_mode = False
         self._saved_normal_size = None
         self._tray_notified = False
@@ -291,11 +293,18 @@ class MainWindow(QMainWindow):
         self._ui_timer.timeout.connect(self._on_ui_tick)
         self._ui_timer.start()
 
-        # Lightweight non-blocking hotplug watcher (only rescans evdev when /dev/input/event* changes).
+        # Lightweight non-blocking hotplug watcher (stays active in tray for seamless auto-reconnect).
         self._hotplug_timer = QTimer(self)
         self._hotplug_timer.setInterval(1500)
         self._hotplug_timer.timeout.connect(self._check_hotplug)
         self._hotplug_timer.start()
+
+        # Gentle 15-second wireless controller battery monitor (/sys/class/power_supply).
+        self._battery_timer = QTimer(self)
+        self._battery_timer.setInterval(15000)
+        self._battery_timer.timeout.connect(self._update_battery_pill)
+        self._battery_timer.start()
+        self._update_battery_pill()
 
         # Forward Qt key events to MacroEngine during live capture/recording.
         app = QApplication.instance()
@@ -375,6 +384,11 @@ class MainWindow(QMainWindow):
         self.refresh_btn.setToolTip("Rescan connected controllers")
         self.refresh_btn.clicked.connect(lambda: self._refresh_controllers(select_saved=False))
         layout.addWidget(self.refresh_btn)
+
+        self.battery_pill = QLabel("", bar)
+        self.battery_pill.setObjectName("StatusPill")
+        self.battery_pill.setVisible(False)
+        layout.addWidget(self.battery_pill)
 
         layout.addStretch(1)
 
@@ -2304,6 +2318,7 @@ class MainWindow(QMainWindow):
         self._hz_max = 0.0
         self._hz_sum = 0.0
         self._hz_count = 0
+        self._low_battery_notified = False
         self.diag_err_lbl.setText("CIRC ERR: -- (0/72)")
         self.diag_hz_lbl.setText("HZ: -- / -- / --")
 
@@ -2595,12 +2610,53 @@ class MainWindow(QMainWindow):
             return frozenset()
 
     def _check_hotplug(self) -> None:
-        if self._manual_device_override or not self.isVisible():
+        if self._manual_device_override:
             return
         current = self._scan_dev_input_entries()
         if current != self._known_dev_input_entries:
             self._known_dev_input_entries = current
-            self._refresh_controllers(select_saved=False)
+            was_connected = bool(self.device_combo.currentData())
+            self._refresh_controllers(select_saved=True)
+            now_dev = self._selected_gamepad_info()
+            if not was_connected and now_dev is not None:
+                if self.isVisible():
+                    self.show_toast(f"Reconnected: {now_dev.name}", "ok")
+                elif self._tray is not None and self._tray.isVisible():
+                    self._tray.setToolTip(f"HybriStick Linux — {now_dev.name}")
+            self._update_battery_pill()
+
+    def _update_battery_pill(self, reading: tuple[int, str] | None = None) -> None:
+        info = reading if reading is not None else read_controller_battery()
+        if info is None:
+            self.battery_pill.setVisible(False)
+            return
+        pct, status = info
+        charging = status.lower() in ("charging", "full")
+        label = f"CHG {pct}%" if charging else f"BAT {pct}%"
+        if charging:
+            state = "raw"
+        elif pct <= 10:
+            state = "err"
+        elif pct <= 20:
+            state = "warn"
+        else:
+            state = "ok"
+        _set_pill_state(self.battery_pill, label, state)
+        self.battery_pill.setToolTip(f"Wireless Controller Battery: {pct}% ({status})")
+        self.battery_pill.setVisible(True)
+        if not charging and pct <= 15 and not self._low_battery_notified:
+            self._low_battery_notified = True
+            if self.isVisible():
+                self.show_toast(f"Controller battery low ({pct}%)!", "warn")
+            elif self._tray is not None and self._tray.isVisible():
+                self._tray.showMessage(
+                    "HybriStick Linux — Low Battery",
+                    f"Wireless controller battery is at {pct}%.",
+                    QSystemTrayIcon.MessageIcon.Warning,
+                    3000,
+                )
+        elif pct >= 25 or charging:
+            self._low_battery_notified = False
 
     def _refresh_controllers(self, select_saved: bool = False) -> None:
         self._manual_device_override = False
@@ -2617,8 +2673,10 @@ class MainWindow(QMainWindow):
         if not _from_scan:
             self._manual_device_override = True
         saved_path = str(self._settings.get("last_device_path", "")) if select_saved else ""
+        saved_vid_pid = str(self._settings.get("last_device_vid_pid", "")) if select_saved else ""
+        saved_name = str(self._settings.get("last_device_name", "")) if select_saved else ""
         prev_data = self.device_combo.currentData()
-        target_path = saved_path or (str(prev_data) if prev_data else "")
+        target_path = (str(prev_data) if prev_data else "") or saved_path
 
         self._detected_devices = {dev.path: dev for dev in devices}
         self.device_combo.blockSignals(True)
@@ -2630,9 +2688,22 @@ class MainWindow(QMainWindow):
                 self.device_combo.addItem(f"{dev.name}  ({Path(dev.path).name})", dev.path)
 
         selected_idx = 0
+        matched = False
         if target_path:
             for i in range(self.device_combo.count()):
                 if self.device_combo.itemData(i) == target_path:
+                    selected_idx = i
+                    matched = True
+                    break
+        if not matched and saved_vid_pid and devices:
+            for i, dev in enumerate(devices):
+                if f"{dev.vendor:04x}:{dev.product:04x}" == saved_vid_pid:
+                    selected_idx = i
+                    matched = True
+                    break
+        if not matched and saved_name and devices:
+            for i, dev in enumerate(devices):
+                if dev.name == saved_name:
                     selected_idx = i
                     break
         self.device_combo.setCurrentIndex(selected_idx)
@@ -2685,7 +2756,13 @@ class MainWindow(QMainWindow):
         path = str(self.device_combo.currentData() or "")
         self._worker.set_device(path or None)
         if path:
-            self._profiles.save_settings({"last_device_path": path})
+            dev = self._detected_devices.get(path)
+            updates: dict[str, str] = {"last_device_path": path}
+            if dev is not None:
+                updates["last_device_vid_pid"] = f"{dev.vendor:04x}:{dev.product:04x}"
+                updates["last_device_name"] = dev.name
+            self._settings.update(updates)
+            self._profiles.save_settings(updates)
         self._update_proton_helper()
 
     # ------------------------------------------------------------------
@@ -3099,7 +3176,6 @@ class MainWindow(QMainWindow):
 
     def hideEvent(self, event: QHideEvent) -> None:
         self._ui_timer.stop()
-        self._hotplug_timer.stop()
         super().hideEvent(event)
 
     def showEvent(self, event: QShowEvent) -> None:
@@ -3115,6 +3191,7 @@ class MainWindow(QMainWindow):
         self._ui_timer.stop()
         self._hotplug_timer.stop()
         self._auto_switch_timer.stop()
+        self._battery_timer.stop()
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
@@ -3148,6 +3225,7 @@ class MainWindow(QMainWindow):
         self._ui_timer.stop()
         self._hotplug_timer.stop()
         self._auto_switch_timer.stop()
+        self._battery_timer.stop()
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)

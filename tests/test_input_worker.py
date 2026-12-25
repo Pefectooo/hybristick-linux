@@ -465,5 +465,23 @@ class TestInputWorker(unittest.TestCase):
         worker.stop()
         worker.close_fds()
 
+    def test_read_controller_battery_ignores_laptop_and_reads_wireless_pad(self) -> None:
+        import tempfile
+        from input_worker import read_controller_battery
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bat0 = root / "BAT0"
+            bat0.mkdir()
+            (bat0 / "capacity").write_text("95\n", encoding="utf-8")
+            (bat0 / "status").write_text("Discharging\n", encoding="utf-8")
+            self.assertIsNone(read_controller_battery(root))
+
+            ds = root / "sony_controller_battery_aa_bb"
+            ds.mkdir()
+            (ds / "capacity").write_text("72\n", encoding="utf-8")
+            (ds / "status").write_text("Charging\n", encoding="utf-8")
+            self.assertEqual(read_controller_battery(root), (72, "Charging"))
+
 if __name__ == "__main__":
     unittest.main()

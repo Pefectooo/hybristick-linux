@@ -532,6 +532,23 @@ class MacroEditorDialog(QDialog):
         self.speed_scale_slider.valueChanged.connect(self._refresh_timeline)
         fl.addWidget(self.speed_scale_slider)
 
+        cd_row = QHBoxLayout()
+        cd_row.setSpacing(8)
+        self.cooldown_lbl = QLabel("Cooldown / Debounce", form_card)
+        self.cooldown_lbl.setObjectName("ControlLabel")
+        self.cooldown_lbl.setToolTip("Ignore accidental double-taps within this window after triggering (0 = off)")
+        cd_row.addWidget(self.cooldown_lbl)
+        self.cooldown_spin = _SafeSpinBox(form_card)
+        self.cooldown_spin.setObjectName("ValueBadge")
+        self.cooldown_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.cooldown_spin.setRange(0, 2000)
+        self.cooldown_spin.setSingleStep(10)
+        self.cooldown_spin.setSuffix(" ms")
+        self.cooldown_spin.setValue(max(0, min(2000, int((existing or {}).get("cooldown_ms", 0) or 0))))
+        cd_row.addWidget(self.cooldown_spin)
+        cd_row.addStretch(1)
+        fl.addLayout(cd_row)
+
         root.addWidget(form_card)
 
         # Stage 1 & Stage 2 editor container
@@ -651,6 +668,8 @@ class MacroEditorDialog(QDialog):
         self.auto_ps_toggle.setVisible(not is_cond)
         self.auto_ps_lbl.setVisible(not is_cond)
         self.speed_scale_slider.setVisible(not is_cond)
+        self.cooldown_lbl.setVisible(not is_cond)
+        self.cooldown_spin.setVisible(not is_cond)
 
     def _on_save(self) -> None:
         name = self.name_edit.text().strip()
@@ -676,6 +695,7 @@ class MacroEditorDialog(QDialog):
             "auto_boost": bool(self.auto_boost_toggle.isChecked()),
             "auto_powerslide": bool(self.auto_ps_toggle.isChecked()),
             "speed_scale": round(float(self.speed_scale_slider.value()), 3),
+            "cooldown_ms": int(self.cooldown_spin.value()),
             "suppress_stick": str(self.suppress_ov_combo.currentData() or "inherit"),
             "swallow_button": str(self.swallow_ov_combo.currentData() or "inherit"),
             "profile": profile,
@@ -1350,6 +1370,9 @@ class MacroTabWidget(QWidget):
             sp_scale = max(0.50, min(2.00, sp_scale))
             if abs(sp_scale - 1.0) >= 0.005:
                 top_row.addWidget(_make_macro_badge(f"{sp_scale:.2f}×", "staged", card))
+            cd_ms = int(m.get("cooldown_ms", 0) or 0)
+            if cd_ms > 0:
+                top_row.addWidget(_make_macro_badge(f"CD {cd_ms}ms", "flag", card))
             if mid in conflicts:
                 c_badge = _make_macro_badge("CONFLICT", "warn", card)
                 c_badge.setToolTip("Hotkey conflicts with: " + ", ".join(conflicts[mid]))

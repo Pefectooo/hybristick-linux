@@ -544,6 +544,53 @@ class TestMacrosIntegration(unittest.TestCase):
             self.assertEqual(out.events, [])
             self.assertTrue(any("comma" in e.get("keys", []) for e in vkeys_events))
 
+            # Cooldown / Debounce blocks rapid double-triggers within cooldown_ms
+            from macros.engine import clean_recorded_steps
+
+            cleaned = clean_recorded_steps([
+                {"type": "delay", "ms": 400},
+                {"type": "press", "key": "w"},
+                {"type": "delay", "ms": 5000},
+                {"type": "release", "key": "w"},
+                {"type": "delay", "ms": 900},
+            ])
+            self.assertEqual(
+                cleaned,
+                [
+                    {"type": "press", "key": "w"},
+                    {"type": "delay", "ms": 1500},
+                    {"type": "release", "key": "w"},
+                ],
+            )
+
+            out.clear_events()
+            cfg.add_macro(
+                {
+                    "id": "cooldown_macro",
+                    "name": "Cooldown Test",
+                    "enabled": True,
+                    "hotkey": ["gamepad_a"],
+                    "type": "simple",
+                    "cooldown_ms": 200,
+                    "stage1": [{"type": "press", "key": "jump"}, {"type": "release", "key": "jump"}],
+                    "profile": "rocket_league",
+                }
+            )
+            engine.set_listening(True, play_sound=False)
+            engine.handle_key_event("gamepad_a", True)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and ("release", "comma") not in out.events:
+                time.sleep(0.01)
+            engine.handle_key_event("gamepad_a", False)
+            first_count = out.events.count(("press", "comma"))
+            self.assertEqual(first_count, 1)
+
+            # Immediate bounce within 200ms cooldown is ignored
+            engine.handle_key_event("gamepad_a", True)
+            time.sleep(0.03)
+            engine.handle_key_event("gamepad_a", False)
+            self.assertEqual(out.events.count(("press", "comma")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

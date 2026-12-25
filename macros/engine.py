@@ -70,6 +70,30 @@ def find_hotkey_conflicts(macros: List[Dict[str, Any]]) -> Dict[str, List[str]]:
     return conflicts
 
 
+def clean_recorded_steps(
+    steps: List[Dict[str, Any]],
+    max_gap_ms: int = 1500,
+) -> List[Dict[str, Any]]:
+    """Strip leading/trailing idle delays and clamp excessive pauses in recorded macro steps."""
+    cleaned: List[Dict[str, Any]] = []
+    for s in steps or []:
+        if not isinstance(s, dict):
+            continue
+        st = s.get("type")
+        if st == "delay":
+            ms = max(0, int(round(float(s.get("ms", 0) or 0))))
+            if ms == 0:
+                continue
+            cleaned.append({"type": "delay", "ms": min(max_gap_ms, ms)})
+        else:
+            cleaned.append(dict(s))
+    while cleaned and cleaned[0].get("type") == "delay":
+        cleaned.pop(0)
+    while cleaned and cleaned[-1].get("type") == "delay":
+        cleaned.pop()
+    return cleaned
+
+
 class _DispatchCache:
     """Immutable precompiled config view for zero-deepcopy hot-path macro dispatch."""
 
@@ -203,6 +227,7 @@ class MacroEngine:
         self._on_profile_cycle: Optional[Callable[[], None]] = None
         self._dry_run: bool = False
         self._virtual_held: Set[str] = set()
+        self._last_trigger_ts: Dict[str, float] = {}
 
         self._cache = _DispatchCache(self.config.get_fast_snapshot())
         self.config.add_listener(self._rebuild_cache)
@@ -461,6 +486,7 @@ class MacroEngine:
         if not was_recording:
             return {"steps": [], "macro_id": None, "stage": "stage1"}
 
+        steps = clean_recorded_steps(steps)
         self.log_activity("record", "Recording stopped", f"{len(steps)} steps captured")
         result = {"steps": steps, "macro_id": macro_id, "stage": stage}
         self._emit("record_result", result)
@@ -794,10 +820,20 @@ class MacroEngine:
         mid = str(macro.get("id"))
         name = str(macro.get("name", mid))
         want_sup = self._macro_wants_stick_suppress(macro)
+        try:
+            cooldown_ms = max(0, int(macro.get("cooldown_ms", 0) or 0))
+        except (TypeError, ValueError):
+            cooldown_ms = 0
+        now = time.monotonic()
         with self._lock:
             existing = self._active_macros.get(mid)
             if existing is not None and not existing.is_set():
                 return None
+            if cooldown_ms > 0 and not force_no_repeat:
+                last_ts = self._last_trigger_ts.get(mid, 0.0)
+                if (now - last_ts) * 1000.0 < cooldown_ms:
+                    return None
+            self._last_trigger_ts[mid] = now
             stop_ev = threading.Event()
             self._active_macros[mid] = stop_ev
             self._active_macro_names[mid] = name
@@ -853,6 +889,10 @@ class MacroEngine:
         name = str(macro.get("name", mid))
 
         run_stage = 1
+        try:
+            cooldown_ms = max(0, int(macro.get("cooldown_ms", 0) or 0))
+        except (TypeError, ValueError):
+            cooldown_ms = 0
         with self._lock:
             st = self._staged_state.get(mid)
             if st and (st.get("running_stage") == 1 or now <= float(st.get("window_until", 0.0))):
@@ -863,6 +903,12 @@ class MacroEngine:
                 self._staged_state.pop(mid, None)
             elif st and st.get("running_stage") == 2:
                 return None
+            elif cooldown_ms > 0 and not force_no_repeat:
+                last_ts = self._last_trigger_ts.get(mid, 0.0)
+                if (now - last_ts) * 1000.0 < cooldown_ms:
+                    return None
+            if run_stage == 1:
+                self._last_trigger_ts[mid] = now
 
             stop_ev = threading.Event()
             self._active_macros[mid] = stop_ev

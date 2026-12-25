@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 import os
+from pathlib import Path
 import selectors
 import threading
 import time
@@ -335,6 +336,59 @@ def _default_uinput_factory() -> Any:
         version=VIRTUAL_VERSION,
         bustype=BUS_USB,
     )
+
+
+_GAMEPAD_BATTERY_PREFIXES = (
+    "sony_controller_battery",
+    "ps-controller-battery",
+    "nintendo_switch_controller_battery",
+    "xpadneo_battery",
+    "xbox",
+    "hid-",
+    "gip",
+)
+
+
+def read_controller_battery(
+    power_supply_root: Path = Path("/sys/class/power_supply"),
+) -> tuple[int, str] | None:
+    """Read wireless gamepad battery (percent, status) from Linux /sys/class/power_supply."""
+    if not power_supply_root.is_dir():
+        return None
+    try:
+        entries = sorted(power_supply_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return None
+
+    for entry in entries:
+        name_l = entry.name.lower()
+        if name_l.startswith(("bat", "ac", "ucsi", "usb", "macsmc")):
+            continue
+        is_known = name_l.startswith(_GAMEPAD_BATTERY_PREFIXES)
+        if not is_known:
+            try:
+                scope = (entry / "scope").read_text(encoding="utf-8", errors="ignore").strip().lower()
+                if scope != "device":
+                    continue
+            except OSError:
+                continue
+        cap_file = entry / "capacity"
+        if not cap_file.is_file():
+            continue
+        try:
+            pct = int(cap_file.read_text(encoding="utf-8", errors="ignore").strip())
+        except (OSError, ValueError):
+            continue
+        pct = max(0, min(100, pct))
+        status = "Discharging"
+        try:
+            st_raw = (entry / "status").read_text(encoding="utf-8", errors="ignore").strip()
+            if st_raw:
+                status = st_raw
+        except OSError:
+            pass
+        return (pct, status)
+    return None
 
 
 def _default_device_factory(path: str) -> Any:

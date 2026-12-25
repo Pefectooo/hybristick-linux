@@ -209,6 +209,8 @@ class ProfileManager:
                     "minimize_to_tray": True,
                     "exclusive_grab": True,
                     "last_device_path": "",
+                    "last_device_vid_pid": "",
+                    "last_device_name": "",
                     "window_width": 0,
                     "window_height": 0,
                     "window_x": None,

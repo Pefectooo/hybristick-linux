@@ -283,6 +283,22 @@ class TestGuiHeadless(unittest.TestCase):
             win.macro_tab.bulk_enable_bound()
             self.assertTrue(any(m.get("enabled") for m in macro_cfg.get_macros()))
 
+            # Exercise v1.5.0 Battery pill & VID:PID device matching across changed event path
+            win._update_battery_pill((84, "Discharging"))
+            self.assertTrue(win.battery_pill.isVisible())
+            self.assertEqual(win.battery_pill.text(), "BAT 84%")
+            win._update_battery_pill((12, "Discharging"))
+            self.assertEqual(win.battery_pill.text(), "BAT 12%")
+            win._update_battery_pill((100, "Charging"))
+            self.assertEqual(win.battery_pill.text(), "CHG 100%")
+
+            win._settings["last_device_path"] = "/dev/input/event5"
+            win._settings["last_device_vid_pid"] = "045e:028e"
+            other_pad = GamepadInfo(path="/dev/input/event2", name="Other Pad", phys="usb-1", vendor=0x1234, product=0x5678)
+            replugged_pad = GamepadInfo(path="/dev/input/event9", name="Xbox 360 Controller", phys="usb-0", vendor=0x045E, product=0x028E)
+            win._set_detected_devices([other_pad, replugged_pad], select_saved=True, _from_scan=True)
+            self.assertEqual(win.device_combo.currentData(), "/dev/input/event9")
+
             macro_engine.stop_all_macros()
             win.quit_application()
             worker.close_fds()
