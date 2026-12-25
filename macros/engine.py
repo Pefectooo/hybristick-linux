@@ -504,9 +504,21 @@ class MacroEngine:
         humanize: bool,
         stop_event: threading.Event,
         auto_boost: bool = False,
+        auto_powerslide: bool = False,
     ) -> bool:
         pressed_by_run: List[str] = []
         completed = True
+        ps_tok = self.resolve_key("powerslide", profile_id) if auto_powerslide else ""
+        ps_pressed = False
+        elapsed_ms = 0.0
+        ps_start_ms = 0.0
+        if ps_tok:
+            total_ms = 0.0
+            for s in steps:
+                if s.get("type") in ("delay", "delay_var"):
+                    total_ms += self.resolve_delay_ms(s, False)
+            ps_start_ms = total_ms * 0.65
+
         try:
             if auto_boost and not stop_event.is_set():
                 boost_tok = self.resolve_key("boost", profile_id)
@@ -517,6 +529,11 @@ class MacroEngine:
                 if stop_event.is_set():
                     completed = False
                     break
+                if ps_tok and not ps_pressed and elapsed_ms >= ps_start_ms:
+                    self.output.press(ps_tok)
+                    if ps_tok not in pressed_by_run:
+                        pressed_by_run.append(ps_tok)
+                    ps_pressed = True
                 stype = step.get("type")
                 if stype == "press":
                     tok = self.resolve_key(str(step.get("key", "")), profile_id)
@@ -535,6 +552,15 @@ class MacroEngine:
                     if not self._sleep_fn(ms, stop_event):
                         completed = False
                         break
+                    elapsed_ms += ms
+            if completed and ps_tok and not stop_event.is_set():
+                if not ps_pressed:
+                    self.output.press(ps_tok)
+                    if ps_tok not in pressed_by_run:
+                        pressed_by_run.append(ps_tok)
+                    ps_pressed = True
+                # Brief landing slide tail so wheels stabilize with full supersonic momentum
+                self._sleep_fn(120.0, stop_event)
         finally:
             # Never leave stuck keys if interrupted or aborted
             for tok in pressed_by_run:
@@ -695,13 +721,21 @@ class MacroEngine:
         profile_id = str(macro.get("profile", "global"))
         humanize = bool(macro.get("humanize", False))
         auto_boost = bool(macro.get("auto_boost", False))
+        auto_powerslide = bool(macro.get("auto_powerslide", False))
         name = str(macro.get("name", mid))
 
         def _worker() -> None:
             self.log_activity("macro", f"Ran {name}", "repeat" if repeat else "simple")
             try:
                 while not stop_ev.is_set():
-                    ok = self._run_steps(steps, profile_id, humanize, stop_ev, auto_boost=auto_boost)
+                    ok = self._run_steps(
+                        steps,
+                        profile_id,
+                        humanize,
+                        stop_ev,
+                        auto_boost=auto_boost,
+                        auto_powerslide=auto_powerslide,
+                    )
                     if not ok or not repeat:
                         break
                     if not self._is_hotkey_held(hotkey):
@@ -757,6 +791,7 @@ class MacroEngine:
         stage2_steps = list(macro.get("stage2") or [])
         stage2_repeat = bool(macro.get("stage2_repeat_while_held", False)) and not force_no_repeat
         auto_boost = bool(macro.get("auto_boost", False))
+        auto_powerslide = bool(macro.get("auto_powerslide", False))
 
         def _worker() -> None:
             current_stage = run_stage
@@ -775,7 +810,14 @@ class MacroEngine:
                     self.log_activity("macro", f"Ran {name} (Stage {current_stage})", "repeat" if rep else "staged")
 
                     while not stop_ev.is_set():
-                        ok = self._run_steps(steps, profile_id, humanize, stop_ev, auto_boost=auto_boost)
+                        ok = self._run_steps(
+                            steps,
+                            profile_id,
+                            humanize,
+                            stop_ev,
+                            auto_boost=auto_boost,
+                            auto_powerslide=auto_powerslide,
+                        )
                         if not ok or not rep:
                             break
                         if not self._is_hotkey_held(hotkey):

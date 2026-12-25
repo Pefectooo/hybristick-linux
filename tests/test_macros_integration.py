@@ -430,9 +430,10 @@ class TestMacrosIntegration(unittest.TestCase):
                     "hotkey": ["gamepad_y"],
                     "type": "simple",
                     "auto_boost": True,
+                    "auto_powerslide": True,
                     "suppress_stick": "off",
                     "swallow_button": "off",
-                    "stage1": [{"type": "press", "key": "jump"}, {"type": "release", "key": "jump"}],
+                    "stage1": [{"type": "press", "key": "jump"}, {"type": "delay", "ms": 20}, {"type": "release", "key": "jump"}],
                     "profile": "rocket_league",
                 }
             )
@@ -441,10 +442,12 @@ class TestMacrosIntegration(unittest.TestCase):
 
             engine.handle_key_event("gamepad_y", True)
             deadline = time.monotonic() + 1.0
-            while time.monotonic() < deadline and ("release", "period") not in out.events:
+            while time.monotonic() < deadline and ("release", "shift") not in out.events:
                 time.sleep(0.01)
             self.assertIn(("press", "period"), out.events)
             self.assertIn(("release", "period"), out.events)
+            self.assertIn(("press", "shift"), out.events)
+            self.assertIn(("release", "shift"), out.events)
             self.assertIn(("press", "comma"), out.events)
 
             # Hotkey conflict detector flags two enabled macros sharing the same hotkey

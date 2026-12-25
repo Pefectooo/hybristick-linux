@@ -481,6 +481,13 @@ class MacroEditorDialog(QDialog):
         self.auto_boost_lbl = QLabel("Auto-Boost", form_card)
         opts_row.addWidget(self.auto_boost_lbl)
 
+        self.auto_ps_toggle = ToggleSwitch(form_card)
+        self.auto_ps_toggle.setChecked(bool((existing or {}).get("auto_powerslide", False)))
+        opts_row.addWidget(self.auto_ps_toggle)
+        self.auto_ps_lbl = QLabel("Auto-Drift", form_card)
+        self.auto_ps_lbl.setToolTip("Automatically holds Powerslide through landing + 120 ms tail")
+        opts_row.addWidget(self.auto_ps_lbl)
+
         opts_row.addStretch(1)
         fl.addLayout(opts_row)
 
@@ -616,6 +623,8 @@ class MacroEditorDialog(QDialog):
         self.s2_rep_lbl.setVisible(is_staged)
         self.auto_boost_toggle.setVisible(not is_cond)
         self.auto_boost_lbl.setVisible(not is_cond)
+        self.auto_ps_toggle.setVisible(not is_cond)
+        self.auto_ps_lbl.setVisible(not is_cond)
 
     def _on_save(self) -> None:
         name = self.name_edit.text().strip()
@@ -639,6 +648,7 @@ class MacroEditorDialog(QDialog):
             "type": mtype,
             "humanize": bool(self.humanize_toggle.isChecked()),
             "auto_boost": bool(self.auto_boost_toggle.isChecked()),
+            "auto_powerslide": bool(self.auto_ps_toggle.isChecked()),
             "suppress_stick": str(self.suppress_ov_combo.currentData() or "inherit"),
             "swallow_button": str(self.swallow_ov_combo.currentData() or "inherit"),
             "profile": profile,
@@ -1224,6 +1234,8 @@ class MacroTabWidget(QWidget):
                 top_row.addWidget(_make_macro_badge("HUM", "flag", card))
             if m.get("auto_boost"):
                 top_row.addWidget(_make_macro_badge("BOOST", "flag", card))
+            if m.get("auto_powerslide"):
+                top_row.addWidget(_make_macro_badge("DRIFT", "flag", card))
             if mid in conflicts:
                 c_badge = _make_macro_badge("CONFLICT", "warn", card)
                 c_badge.setToolTip("Hotkey conflicts with: " + ", ".join(conflicts[mid]))
