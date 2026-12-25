@@ -4,6 +4,9 @@ A native Linux desktop application combining **low-latency analog thumbstick tun
 
 Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible with any Linux or Proton game that supports XInput controllers.
 
+> [!IMPORTANT]
+> **Disclaimer:** Intended for Freeplay, private matches, training, and accessibility experimentation. Users are responsible for complying with individual game Terms of Service.
+
 ---
 
 ## Key Highlights
@@ -37,6 +40,8 @@ Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible wi
 - **Smooth Controls:** Click anywhere on a slider track to jump, double-click any slider row to reset to its default value, and scroll freely without accidentally nudging unfocused sliders or spinboxes.
 
 ### 3. Tab: `Deadzone & Shape`
+![Deadzone & Shape Tab](assets/screenshots/tab_deadzone.png)
+
 - **Inner Deadzone & Anti-Deadzone Shaping:**
   - Base shapes: `Circle` (radial), `Cross (Axial)`, or `Hybrid` (continuous `0.00–1.00` radial-to-axial blend).
   - `Inner Deadzone Radius` (`0.00–0.30`): Smoothly rescaled so output starts at `0.0` right at the deadzone edge with zero jump.
@@ -58,6 +63,8 @@ Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible wi
     Paste that into your Steam Launch Options or Heroic Game Wrapper/Environment variables to guarantee single-player recognition.
 
 ### 4. Tab: `Response Curve`
+![Response Curve Tab](assets/screenshots/tab_curve.png)
+
 - **Interactive Curve Editor:** Maps post-deadzone input magnitude `[0.0, 1.0]` to output magnitude `[0.0, 1.0]` with a 1:1 dashed reference line, labeled axes, and a live operating-point dot riding directly along the active curve.
 - **Two Modes:**
   - `Power`: Smooth exponent curve (`0.25–3.00`, `< 1.0` snappy, `1.0` linear, `> 1.0` precise center).
@@ -65,6 +72,8 @@ Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible wi
 - **Quick Presets:** `Linear 1.00`, `Precision 1.25`, `Dynamic S`, `Snappy 0.80`, and `Reset Linear`.
 
 ### 5. Tab: `Smoothing & Axes`
+![Smoothing & Axes Tab](assets/screenshots/tab_smoothing.png)
+
 - **Independent X / Y Outer Scaling:**
   - Separate `X-Axis Outer Scale` and `Y-Axis Outer Scale` multipliers (`0.50×–1.50×`) with a `Reset 1.00×` button.
 - **Diagonal Stability:**
@@ -92,7 +101,15 @@ Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible wi
   - Remap any physical Xbox button to any target virtual Xbox button before `uinput` output (persisted per profile).
 
 ### 6. Tab: `Macros` (Integrated KBM Macro Suite)
+![Macros Tab](assets/screenshots/tab_macros.png)
+
 Shares the single `EVIOCGRAB` controller connection (bridging `EV_KEY` buttons and Xbox `ABS_HAT0X` / `ABS_HAT0Y` D-pad hats) **and** runs a lightweight global `evdev` keyboard/mouse listener (`macros/kbm_listener.py`) so both gamepad and keyboard hotkeys work globally in-game on Wayland and X11.
+
+#### Requirements to Run Macros
+- **Linux `uinput` & `input` group permissions:** Run `./install.sh` once (which loads `uinput`, installs `/etc/udev/rules.d/99-hybristick-uinput.rules`, and adds your user to the `input` group), then **log out and back in** so the `KBM UINPUT` badge turns green (otherwise macros run in safe `MOCK KBM` preview mode).
+- **Matching Rocket League KBM Bindings:** Ensure your in-game Rocket League keyboard controls match the `Macros → Key Mappings` tab (defaults: `Jump = ,`, `Boost = .`, `Forward = W`, `Backward = S`, `Steer Left/Right = A/D`, `Air Roll Left/Right = Q/E`, `Powerslide = Shift`), or edit `Key Mappings` in HybriStick to match your existing bindings.
+- **Controller Speedflip Parity (Recommended):** Click **`Speedflip Check`** in the Macros header to verify & one-click auto-fix: `Exclusive Grab` ON, `RT` Hair-Trigger ON (`≤ 0.08`), `Neutralize Left Stick During Macros` ON, `Swallow Macro Hotkey Buttons` ON, and `Auto-Boost` + `Auto-Drift` ON.
+- **Optional Window Detection (`RL Focus Only` / Auto-Switch):** Works out of the box with `hyprctl` (Hyprland), `swaymsg` (Sway), `kdotool` (KDE Plasma), or `xdotool` (X11), with `/proc` fallback. Leave `RL Focus Only` OFF if you don't need window gating.
 
 - **Header Controls:** Master `Enable Macros` toggle, `RL Focus Only` toggle (default OFF for reliable Wayland/Proton/Heroic operation; enable to restrict macros to active Rocket League window detection), one-click **`Speedflip Check`** readiness wizard (verifies & auto-fixes Exclusive Grab, RT Hair-Trigger, Stick Neutralize, Button Swallow, Auto-Boost, and Auto-Drift), live **`Record`** button (captures real-time keyboard input sequences with a live step counter straight into the editor), **`+ New`** macro button, **`Stop All`** emergency stop, and live `KBM UINPUT` / `MOCK KBM` + `ACTIVE` / `PAUSED` pills.
 - **Sub-tab: `Library` (24 Built-in Macros + Full CRUD):**
@@ -114,6 +131,8 @@ Shares the single `EVIOCGRAB` controller connection (bridging `EV_KEY` buttons a
 - **Sub-tab: `Activity`:** Live log of macro executions (including Stage 1/2 and Conditional LEFT/RIGHT routing), toggles, and stops with a `Clear` button.
 
 ### 7. Tab: `Profiles`
+![Profiles Tab](assets/screenshots/tab_profiles.png)
+
 - JSON profiles stored in `~/.config/hybristick-linux/profiles/` (plus `settings.json` and `macros.json`).
 - Full CRUD: `Load`, `Save` (`Ctrl+S`, shows `Save *` when there are unsaved changes with confirmation feedback), **`Revert`** (one-click discard of unsaved edits), **`Undo` / `Redo` (`Ctrl+Z` / `Ctrl+Y`)**, `Save As...`, `Rename`, `Set Default`, `Delete`, plus **`Import Profile...`** and **`Export Profile...`** for sharing JSON presets.
 - Includes 3 starter profiles seeded automatically on first launch:
