@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -45,13 +46,14 @@ class TestGuiHeadless(unittest.TestCase):
             macro_cfg = MacroConfigManager(config_path=Path(tmp) / "macros.json")
             macro_engine = MacroEngine(config=macro_cfg, virtual_input=MockVirtualInput())
             worker = InputWorker(active=True, exclusive_grab=True)
-            win = MainWindow(
-                worker=worker,
-                profile_manager=mgr,
-                macro_config=macro_cfg,
-                macro_engine=macro_engine,
-                enable_tray=False,
-            )
+            with patch("gui.list_gamepads", return_value=[]):
+                win = MainWindow(
+                    worker=worker,
+                    profile_manager=mgr,
+                    macro_config=macro_cfg,
+                    macro_engine=macro_engine,
+                    enable_tray=False,
+                )
             win.show()
             self._pump(12)
 
@@ -132,7 +134,25 @@ class TestGuiHeadless(unittest.TestCase):
             self.assertEqual(win.tab_stack.currentIndex(), 3)
             self.assertIsNotNone(win.macro_tab)
             self.assertEqual(len(win.macro_tab._bind_buttons), 24)
+            # Instant search & filter toggles card visibility without recreating widgets
+            win.macro_tab.search_edit.setText("musty")
+            self._pump(2)
+            visible_cards = [e for e in win.macro_tab._macro_cards if e["card"].isVisible()]
+            self.assertEqual(len(visible_cards), 1)
+            win.macro_tab.search_edit.setText("")
+            self._pump(2)
+            # Record hotkey saves cleanly as a list of tokens
+            win.macro_tab.record_key_edit.setText("ctrl, shift, f9")
+            win.macro_tab._on_record_hotkey_edited()
+            self.assertEqual(macro_cfg.get_settings()["record_hotkey"], ["ctrl", "shift", "f9"])
             win.grab().save(str(screenshot_dir / "tab_macros.png"))
+
+            # Right stick banner stays hidden on Macros tab even when Right Stick is selected
+            win.stick_selector.set_current_key("right", emit=True)
+            self._pump(4)
+            self.assertFalse(win.right_stick_banner.isVisible())
+            win.stick_selector.set_current_key("left", emit=True)
+            self._pump(4)
 
             # Tab 5: Profiles
             win.tab_bar.set_current_key("profiles", emit=True)

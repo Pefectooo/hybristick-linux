@@ -45,6 +45,87 @@ def precision_sleep_ms(ms: float, stop_event: Optional[threading.Event] = None) 
         # Final <= 2 ms window spins cleanly for sub-millisecond accuracy
 
 
+class _DispatchCache:
+    """Immutable precompiled config view for zero-deepcopy hot-path macro dispatch."""
+
+    __slots__ = (
+        "settings",
+        "listening",
+        "stage2_window_s",
+        "humanize_pct",
+        "stick_deadzone",
+        "master_key",
+        "record_hk",
+        "delay_vars",
+        "profiles_by_id",
+        "profile_mappings",
+        "macros_by_id",
+        "enabled_by_tok",
+        "release_by_tok",
+    )
+
+    def __init__(self, snap: Dict[str, Any]) -> None:
+        settings = snap.get("settings") or {}
+        self.settings = settings
+        self.listening = bool(settings.get("listening", True))
+        self.stage2_window_s = float(settings.get("stage2_window_ms", 100)) / 1000.0
+        self.humanize_pct = float(settings.get("humanize_variance_percent", 0))
+        self.stick_deadzone = float(settings.get("stick_deadzone", 0.35))
+        self.master_key = normalize_token(str(settings.get("master_toggle_key", "f8")))
+
+        raw_rec = settings.get("record_hotkey") or []
+        if isinstance(raw_rec, str):
+            raw_rec = [tok.strip() for tok in raw_rec.split(",") if tok.strip()]
+        self.record_hk: tuple[str, ...] = tuple(
+            tok for tok in (normalize_token(str(k)) for k in raw_rec if k) if tok
+        )
+
+        self.delay_vars: Dict[str, float] = {
+            str(k): float(v) for k, v in (snap.get("delay_vars") or {}).items()
+        }
+
+        profiles_by_id: Dict[str, Dict[str, Any]] = {}
+        profile_mappings: Dict[str, Dict[str, str]] = {}
+        for p in snap.get("profiles") or []:
+            pid = str(p.get("id", ""))
+            if not pid:
+                continue
+            profiles_by_id[pid] = p
+            raw_map = p.get("mappings") or {}
+            profile_mappings[pid] = {
+                str(act): normalize_token(str(key_tok))
+                for act, key_tok in raw_map.items()
+                if key_tok
+            }
+        self.profiles_by_id = profiles_by_id
+        self.profile_mappings = profile_mappings
+
+        macros_by_id: Dict[str, Dict[str, Any]] = {}
+        enabled_tmp: Dict[str, List[tuple[Dict[str, Any], tuple[str, ...]]]] = {}
+        release_tmp: Dict[str, List[tuple[str, str, bool]]] = {}
+
+        for m in snap.get("macros") or []:
+            mid = str(m.get("id", ""))
+            if not mid:
+                continue
+            macros_by_id[mid] = m
+            norm_hk = tuple(
+                tok for tok in (normalize_token(str(k)) for k in (m.get("hotkey") or []) if k) if tok
+            )
+            if not norm_hk:
+                continue
+            mtype = str(m.get("type", "simple"))
+            rep1 = bool(m.get("stage1_repeat_while_held", False))
+            for tok in set(norm_hk):
+                release_tmp.setdefault(tok, []).append((mid, mtype, rep1))
+                if m.get("enabled", False):
+                    enabled_tmp.setdefault(tok, []).append((m, norm_hk))
+
+        self.macros_by_id = macros_by_id
+        self.enabled_by_tok = {k: tuple(v) for k, v in enabled_tmp.items()}
+        self.release_by_tok = {k: tuple(v) for k, v in release_tmp.items()}
+
+
 class MacroEngine:
     """Coordinates hotkeys, key mapping, recording, capture, and macro threads."""
 
@@ -83,6 +164,12 @@ class MacroEngine:
         self._record_last_ts = 0.0
         self._record_macro_id: Optional[str] = None
         self._record_stage: str = "stage1"
+
+        self._cache = _DispatchCache(self.config.get_fast_snapshot())
+        self.config.add_listener(self._rebuild_cache)
+
+    def _rebuild_cache(self) -> None:
+        self._cache = _DispatchCache(self.config.get_fast_snapshot())
 
     def attach_input_monitor(self, monitor: BaseInputMonitor) -> None:
         self.input_monitor = monitor
@@ -229,6 +316,8 @@ class MacroEngine:
                 "type": "press" if pressed else "release",
                 "key": token,
             })
+            count = len(self._recorded_steps)
+        self._emit("record_step", {"step_count": count})
 
     # ── Master Toggle ────────────────────────────────────────────────────────
 
@@ -263,29 +352,28 @@ class MacroEngine:
 
     def resolve_key(self, action_key: str, profile_id: str) -> str:
         """Resolve an action key via profile mappings -> global mappings -> literal token."""
-        profiles = self.config.get_profiles()
-        by_id = {p.get("id"): p for p in profiles}
-        prof = by_id.get(profile_id)
-        if prof:
-            mapped = (prof.get("mappings") or {}).get(action_key)
+        cache = self._cache
+        pmap = cache.profile_mappings.get(profile_id)
+        if pmap:
+            mapped = pmap.get(action_key)
             if mapped:
-                return normalize_token(str(mapped))
-        global_prof = by_id.get("global")
-        if global_prof:
-            mapped = (global_prof.get("mappings") or {}).get(action_key)
+                return mapped
+        gmap = cache.profile_mappings.get("global")
+        if gmap:
+            mapped = gmap.get(action_key)
             if mapped:
-                return normalize_token(str(mapped))
+                return mapped
         return normalize_token(action_key)
 
     def resolve_delay_ms(self, step: Dict[str, Any], humanize: bool) -> float:
         stype = step.get("type")
+        cache = self._cache
         if stype == "delay":
             base = float(step.get("ms", 0))
         elif stype == "delay_var":
             var_name = str(step.get("var", ""))
-            delay_vars = self.config.get_delay_vars()
-            if var_name in delay_vars:
-                base = float(delay_vars[var_name])
+            if var_name in cache.delay_vars:
+                base = cache.delay_vars[var_name]
             else:
                 base = float(step.get("default_ms", 0))
         else:
@@ -293,7 +381,7 @@ class MacroEngine:
 
         base = max(0.0, base)
         if humanize and base > 0:
-            pct = float(self.config.get_settings().get("humanize_variance_percent", 0))
+            pct = cache.humanize_pct
             if pct > 0:
                 factor = 1.0 + random.uniform(-pct / 100.0, pct / 100.0)
                 base = max(0.0, base * factor)
@@ -362,16 +450,11 @@ class MacroEngine:
     def _is_profile_active(self, profile_id: str) -> bool:
         if profile_id == "global":
             return True
-        profiles = self.config.get_profiles()
-        prof = next((p for p in profiles if p.get("id") == profile_id), None)
+        prof = self._cache.profiles_by_id.get(profile_id)
         if not prof or not prof.get("enabled", True):
             return False
         active = self._get_active_profiles()
-        # On Linux when no specific game is matched yet, allow macros if Rocket League is the only matched
-        # OR enforce active profile list when non-global profiles have exes.
-        if profile_id in active:
-            return True
-        return False
+        return profile_id in active
 
     # ── Main Input Event Handler ─────────────────────────────────────────────
 
@@ -381,7 +464,7 @@ class MacroEngine:
             return
 
         # 1. Capture mode intercepts everything
-        if self._handle_capture_key(tok, pressed):
+        if self._capture_active and self._handle_capture_key(tok, pressed):
             return
 
         with self._lock:
@@ -389,26 +472,29 @@ class MacroEngine:
                 self._pressed_keys.add(tok)
             else:
                 self._pressed_keys.discard(tok)
+            is_rec = self._recording
 
-        settings = self.config.get_settings()
+        cache = self._cache
 
         # 2. Record hotkey (always active)
-        rec_hk = [normalize_token(k) for k in (settings.get("record_hotkey") or []) if k]
-        if pressed and rec_hk and self._hotkey_matches(rec_hk, tok):
-            if self.is_recording():
-                self.stop_recording()
-            else:
-                self.start_recording()
-            return
+        rec_hk = cache.record_hk
+        if pressed and rec_hk and tok in rec_hk:
+            with self._lock:
+                rec_match = all(k in self._pressed_keys for k in rec_hk)
+            if rec_match:
+                if is_rec:
+                    self.stop_recording()
+                else:
+                    self.start_recording()
+                return
 
         # 3. Record incoming events while recording
-        if self.is_recording():
+        if is_rec:
             self._record_event(tok, pressed)
             return
 
         # 4. Master toggle key (always active)
-        master_key = normalize_token(str(settings.get("master_toggle_key", "f8")))
-        if pressed and master_key and tok == master_key:
+        if pressed and cache.master_key and tok == cache.master_key:
             self.toggle_listening()
             return
 
@@ -418,47 +504,44 @@ class MacroEngine:
             return
 
         # 6. Only run macros while listening
-        if not settings.get("listening", True):
+        if not cache.listening:
             return
 
-        # 7. Match enabled macros
-        macros = self.config.get_macros()
-        for macro in macros:
-            if not macro.get("enabled", False):
+        # 7. O(1) indexed lookup of enabled macros bound to this token
+        candidates = cache.enabled_by_tok.get(tok)
+        if not candidates:
+            return
+        with self._lock:
+            pressed_snap = frozenset(self._pressed_keys)
+        for macro, norm_hk in candidates:
+            if len(norm_hk) > 1 and not all(k in pressed_snap for k in norm_hk):
                 continue
-            hotkey = macro.get("hotkey") or []
-            if not self._hotkey_matches(hotkey, tok):
-                continue
-            # Profile scoping: if active detector only knows "global" on non-Linux preview,
-            # still allow unit tests / direct triggers. For real hotkeys check profile enabled.
             prof_id = str(macro.get("profile", "global"))
             if not self._is_profile_active(prof_id):
                 continue
             self._trigger_macro(macro)
 
     def _handle_releases(self, tok: str) -> None:
-        macros = self.config.get_macros()
+        rel_list = self._cache.release_by_tok.get(tok)
+        if not rel_list:
+            return
         with self._lock:
-            for macro in macros:
-                mid = str(macro.get("id"))
-                hotkey = [normalize_token(k) for k in (macro.get("hotkey") or []) if k]
-                if tok in hotkey:
-                    state = self._staged_state.get(mid)
-                    if state and state.get("repeating"):
-                        ev = self._active_macros.get(mid)
-                        if ev:
-                            ev.set()
-                    if macro.get("stage1_repeat_while_held") and mid in self._active_macros:
-                        if macro.get("type") == "simple":
-                            self._active_macros[mid].set()
+            for mid, mtype, rep1 in rel_list:
+                state = self._staged_state.get(mid)
+                if state and state.get("repeating"):
+                    ev = self._active_macros.get(mid)
+                    if ev:
+                        ev.set()
+                if rep1 and mtype == "simple" and mid in self._active_macros:
+                    self._active_macros[mid].set()
 
     def _choose_conditional_target(self, macro: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        deadzone = float(self.config.get_settings().get("stick_deadzone", 0.35))
+        cache = self._cache
         stick_x = self.input_monitor.get_left_stick_x() if self.input_monitor else 0.0
-        target_id = macro.get("left") if stick_x < -deadzone else macro.get("right")
+        target_id = macro.get("left") if stick_x < -cache.stick_deadzone else macro.get("right")
         if not target_id:
             return None
-        return self.config.get_macro(str(target_id))
+        return cache.macros_by_id.get(str(target_id))
 
     def _trigger_macro(self, macro: Dict[str, Any], force_no_repeat: bool = False) -> Optional[threading.Thread]:
         mtype = macro.get("type", "simple")
@@ -516,7 +599,7 @@ class MacroEngine:
     def _trigger_staged(self, macro: Dict[str, Any], force_no_repeat: bool = False) -> Optional[threading.Thread]:
         mid = str(macro.get("id"))
         now = time.monotonic()
-        window_s = float(self.config.get_settings().get("stage2_window_ms", 100)) / 1000.0
+        window_s = self._cache.stage2_window_s
         hotkey = list(macro.get("hotkey") or [])
         profile_id = str(macro.get("profile", "global"))
         humanize = bool(macro.get("humanize", False))

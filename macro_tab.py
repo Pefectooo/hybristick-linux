@@ -17,7 +17,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QLocale, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -53,10 +53,59 @@ def _make_section_label(text: str, parent: QWidget | None = None) -> QLabel:
 
 
 def _set_pill_state(pill: QLabel, text: str, state: str) -> None:
+    if pill.text() == text and pill.property("state") == state:
+        return
     pill.setText(text)
     pill.setProperty("state", state)
     pill.style().unpolish(pill)
     pill.style().polish(pill)
+
+
+def _set_btn_prop(btn: QPushButton, name: str, value: Any) -> None:
+    if btn.property(name) == value:
+        return
+    btn.setProperty(name, value)
+    btn.style().unpolish(btn)
+    btn.style().polish(btn)
+
+
+def _make_macro_badge(text: str, kind: str, parent: QWidget) -> QLabel:
+    lbl = QLabel(text, parent)
+    lbl.setObjectName("MacroBadge")
+    lbl.setProperty("kind", kind)
+    return lbl
+
+
+class _SafeSpinBox(QSpinBox):
+    """QSpinBox with C locale, no mid-typing spam, and scroll-area-safe wheel handling."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setLocale(QLocale.c())
+        self.setKeyboardTracking(False)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event) -> None:
+        if not self.hasFocus():
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+
+class _SafeDoubleSpinBox(QDoubleSpinBox):
+    """QDoubleSpinBox with C locale, no mid-typing spam, and scroll-area-safe wheel handling."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setLocale(QLocale.c())
+        self.setKeyboardTracking(False)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event) -> None:
+        if not self.hasFocus():
+            event.ignore()
+            return
+        super().wheelEvent(event)
 
 
 def _format_hotkey(tokens: list[str]) -> str:
@@ -80,14 +129,6 @@ def _calc_steps_ms(steps: list[dict[str, Any]], delay_vars: dict[str, float]) ->
 def _slugify_id(name: str) -> str:
     slug = re.sub(r"[^a-z0-9_]+", "_", name.strip().lower()).strip("_")
     return slug or "custom_macro"
-
-
-def _styled_spin_css() -> str:
-    return (
-        "font-family: 'JetBrains Mono', monospace; font-size: 11px; font-weight: 700; "
-        "background: #0D0F15; border: 1px solid #252A3A; border-radius: 6px; "
-        "color: #00E5FF; padding: 2px 6px; min-width: 72px;"
-    )
 
 
 class _StepsEditorWidget(QWidget):
@@ -131,13 +172,13 @@ class _StepsEditorWidget(QWidget):
             hdr.addWidget(btn)
         root.addLayout(hdr)
 
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll.setMinimumHeight(110)
-        scroll.setMaximumHeight(200)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setStyleSheet(
+        self._scroll = QScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setMinimumHeight(110)
+        self._scroll.setMaximumHeight(200)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setStyleSheet(
             "QScrollArea { background: #0D0F15; border: 1px solid #232734; border-radius: 8px; }"
         )
 
@@ -146,8 +187,8 @@ class _StepsEditorWidget(QWidget):
         self._rows_container = QVBoxLayout(inner)
         self._rows_container.setContentsMargins(6, 6, 6, 6)
         self._rows_container.setSpacing(4)
-        scroll.setWidget(inner)
-        root.addWidget(scroll)
+        self._scroll.setWidget(inner)
+        root.addWidget(self._scroll)
 
         self._rebuild_rows()
 
@@ -187,6 +228,9 @@ class _StepsEditorWidget(QWidget):
             default_var = self._delay_var_names[0] if self._delay_var_names else "repeat_delay_ms"
             self._steps.append({"type": "delay_var", "var": default_var, "default_ms": 20})
         self._rebuild_rows()
+        sb = self._scroll.verticalScrollBar()
+        if sb is not None:
+            QTimer.singleShot(0, lambda: sb.setValue(sb.maximum()))
 
     def _move_step(self, idx: int, delta: int) -> None:
         j = idx + delta
@@ -245,11 +289,13 @@ class _StepsEditorWidget(QWidget):
                 key_cb.currentTextChanged.connect(lambda val, i=idx: self._steps[i].__setitem__("key", val.strip()))
                 row.addWidget(key_cb, 1)
             elif cur_type == "delay":
-                ms_spin = QSpinBox(row_w)
+                ms_spin = _SafeSpinBox(row_w)
+                ms_spin.setObjectName("ValueBadge")
+                ms_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
                 ms_spin.setRange(0, 5000)
                 ms_spin.setSuffix(" ms")
+                ms_spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 ms_spin.setValue(int(round(float(step.get("ms", 10) or 0))))
-                ms_spin.setStyleSheet(_styled_spin_css())
                 ms_spin.valueChanged.connect(lambda v, i=idx: self._steps[i].__setitem__("ms", int(v)))
                 row.addWidget(ms_spin, 1)
             elif cur_type == "delay_var":
@@ -260,12 +306,14 @@ class _StepsEditorWidget(QWidget):
                 var_cb.currentTextChanged.connect(lambda val, i=idx: self._steps[i].__setitem__("var", val.strip()))
                 row.addWidget(var_cb, 1)
 
-                def_spin = QSpinBox(row_w)
+                def_spin = _SafeSpinBox(row_w)
+                def_spin.setObjectName("ValueBadge")
+                def_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
                 def_spin.setRange(0, 5000)
                 def_spin.setPrefix("def ")
                 def_spin.setSuffix(" ms")
+                def_spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 def_spin.setValue(int(round(float(step.get("default_ms", 10) or 0))))
-                def_spin.setStyleSheet(_styled_spin_css())
                 def_spin.valueChanged.connect(lambda v, i=idx: self._steps[i].__setitem__("default_ms", int(v)))
                 row.addWidget(def_spin)
 
@@ -570,6 +618,7 @@ class MacroTabWidget(QWidget):
     _capture_result_sig = pyqtSignal(str, list)
     _capture_cancelled_sig = pyqtSignal(str)
     _record_result_sig = pyqtSignal(dict)
+    _record_step_sig = pyqtSignal(int)
     _state_changed_sig = pyqtSignal(bool)
     _activity_sig = pyqtSignal(dict)
 
@@ -585,16 +634,20 @@ class MacroTabWidget(QWidget):
         self._binding_macro_id: str | None = None
         self._bind_buttons: dict[str, QPushButton] = {}
         self._enable_toggles: dict[str, ToggleSwitch] = {}
+        self._macro_cards: list[dict[str, Any]] = []
+        self._empty_library_lbl: QLabel | None = None
         self._delay_spins: dict[str, QSpinBox] = {}
         self._mapping_edits: dict[str, QLineEdit] = {}
         self._syncing = False
         self._filter_mode = "all"
         self._search_text = ""
         self._selected_profile_id = "rocket_league"
+        self._timings_dirty = False
 
         self._capture_result_sig.connect(self._on_capture_result)
         self._capture_cancelled_sig.connect(self._on_capture_cancelled)
         self._record_result_sig.connect(self._on_record_result)
+        self._record_step_sig.connect(self._on_record_step)
         self._state_changed_sig.connect(self._on_external_state_change)
         self._activity_sig.connect(self._append_activity_item)
 
@@ -612,6 +665,8 @@ class MacroTabWidget(QWidget):
             self._capture_cancelled_sig.emit(str(payload.get("target") or ""))
         elif event_type == "record_result":
             self._record_result_sig.emit(dict(payload))
+        elif event_type == "record_step":
+            self._record_step_sig.emit(int(payload.get("step_count", 0)))
         elif event_type == "state_changed":
             self._state_changed_sig.emit(bool(payload.get("listening", True)))
         elif event_type == "activity":
@@ -789,14 +844,13 @@ class MacroTabWidget(QWidget):
         dz_lbl = QLabel("Conditional Stick Deadzone", gen_card)
         dz_lbl.setObjectName("ControlLabel")
         dz_row.addWidget(dz_lbl, 1)
-        self.cond_dz_spin = QDoubleSpinBox(gen_card)
+        self.cond_dz_spin = _SafeDoubleSpinBox(gen_card)
         self.cond_dz_spin.setObjectName("ValueBadge")
         self.cond_dz_spin.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
         self.cond_dz_spin.setRange(0.05, 0.90)
         self.cond_dz_spin.setSingleStep(0.05)
         self.cond_dz_spin.setDecimals(2)
         self.cond_dz_spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.cond_dz_spin.setStyleSheet(_styled_spin_css())
         self.cond_dz_spin.valueChanged.connect(
             lambda v: self._cfg.update_settings({"stick_deadzone": round(float(v), 2)})
         )
@@ -808,8 +862,8 @@ class MacroTabWidget(QWidget):
         mk_lbl.setObjectName("ControlLabel")
         mk_row.addWidget(mk_lbl, 1)
         self.master_key_edit = QLineEdit(gen_card)
-        self.master_key_edit.setMaximumWidth(120)
-        self.master_key_edit.setPlaceholderText("f8")
+        self.master_key_edit.setMaximumWidth(140)
+        self.master_key_edit.setPlaceholderText("f8 or gamepad_back")
         self.master_key_edit.editingFinished.connect(
             lambda: self._cfg.update_settings({"master_toggle_key": normalize_token(self.master_key_edit.text() or "f8")})
         )
@@ -821,11 +875,9 @@ class MacroTabWidget(QWidget):
         rk_lbl.setObjectName("ControlLabel")
         rk_row.addWidget(rk_lbl, 1)
         self.record_key_edit = QLineEdit(gen_card)
-        self.record_key_edit.setMaximumWidth(120)
-        self.record_key_edit.setPlaceholderText("f9 (optional)")
-        self.record_key_edit.editingFinished.connect(
-            lambda: self._cfg.update_settings({"record_hotkey": normalize_token(self.record_key_edit.text()) if self.record_key_edit.text().strip() else ""})
-        )
+        self.record_key_edit.setMaximumWidth(140)
+        self.record_key_edit.setPlaceholderText("ctrl, shift, r")
+        self.record_key_edit.editingFinished.connect(self._on_record_hotkey_edited)
         rk_row.addWidget(self.record_key_edit)
         gl.addLayout(rk_row)
 
@@ -893,10 +945,18 @@ class MacroTabWidget(QWidget):
         self.profile_select.currentIndexChanged.connect(self._on_mapping_profile_changed)
         pl.addWidget(self.profile_select, 1)
         add_prof_btn = QPushButton("+ Add", prof_card)
+        add_prof_btn.setObjectName("CompactBtn")
         add_prof_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         add_prof_btn.clicked.connect(self._on_add_profile)
         pl.addWidget(add_prof_btn)
+        self.del_prof_btn = QPushButton("Del", prof_card)
+        self.del_prof_btn.setObjectName("DangerCompactBtn")
+        self.del_prof_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.del_prof_btn.setToolTip("Delete selected custom profile")
+        self.del_prof_btn.clicked.connect(self._on_delete_profile)
+        pl.addWidget(self.del_prof_btn)
         add_bind_btn = QPushButton("+ Key Bind", prof_card)
+        add_bind_btn.setObjectName("CompactBtn")
         add_bind_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         add_bind_btn.clicked.connect(self._on_add_mapping_key)
         pl.addWidget(add_bind_btn)
@@ -947,13 +1007,12 @@ class MacroTabWidget(QWidget):
         lbl = QLabel(label, parent_widget)
         lbl.setObjectName("ControlLabel")
         row.addWidget(lbl, 1)
-        spin = QSpinBox(parent_widget)
+        spin = _SafeSpinBox(parent_widget)
         spin.setObjectName("ValueBadge")
         spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
         spin.setRange(min_v, max_v)
         spin.setSuffix(suffix)
         spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        spin.setStyleSheet(_styled_spin_css())
         row.addWidget(spin)
         parent_layout.addLayout(row)
         return spin
@@ -1023,10 +1082,10 @@ class MacroTabWidget(QWidget):
         self._clear_layout(self._library_layout)
         self._bind_buttons.clear()
         self._enable_toggles.clear()
+        self._macro_cards.clear()
 
         delay_vars = self._cfg.get_delay_vars()
         macros = self._cfg.get_macros()
-        shown = 0
         for m in macros:
             mid = str(m.get("id", ""))
             name = str(m.get("name", mid))
@@ -1034,110 +1093,159 @@ class MacroTabWidget(QWidget):
             enabled = bool(m.get("enabled", False))
             hotkey = list(m.get("hotkey") or [])
 
-            # Filter check
-            if self._filter_mode == "enabled" and not enabled:
-                continue
-            if self._filter_mode in ("simple", "staged", "conditional") and mtype != self._filter_mode:
-                continue
-            if self._search_text and self._search_text not in name.lower() and self._search_text not in mid.lower():
-                continue
-            shown += 1
-
             card = QFrame()
-            card.setObjectName("Card")
-            row = QHBoxLayout(card)
-            row.setContentsMargins(10, 7, 10, 7)
-            row.setSpacing(6)
+            card.setObjectName("MacroCard")
+            card.setProperty("enabled", "true" if enabled else "false")
+            card_v = QVBoxLayout(card)
+            card_v.setContentsMargins(10, 8, 10, 8)
+            card_v.setSpacing(6)
+
+            # Row 1: Toggle + Name + Type/Flag Badges + Hotkey Bind/Clear
+            top_row = QHBoxLayout()
+            top_row.setContentsMargins(0, 0, 0, 0)
+            top_row.setSpacing(7)
 
             toggle = ToggleSwitch(card)
             toggle.setChecked(enabled)
             toggle.toggled.connect(lambda checked, _id=mid: self._on_macro_toggled(_id, checked))
-            row.addWidget(toggle)
+            top_row.addWidget(toggle)
             self._enable_toggles[mid] = toggle
 
-            info = QVBoxLayout()
-            info.setSpacing(1)
             title = QLabel(name, card)
             title.setObjectName("ControlLabel")
-            info.addWidget(title)
+            top_row.addWidget(title)
 
-            meta_parts: list[str] = []
+            if mtype == "staged":
+                top_row.addWidget(_make_macro_badge("2-STAGE", "staged", card))
+            elif mtype == "conditional":
+                top_row.addWidget(_make_macro_badge("COND", "cond", card))
+            else:
+                top_row.addWidget(_make_macro_badge("SIMPLE", "simple", card))
+
+            if m.get("stage1_repeat_while_held"):
+                top_row.addWidget(_make_macro_badge("REP S1", "flag", card))
+            if m.get("stage2_repeat_while_held"):
+                top_row.addWidget(_make_macro_badge("REP S2", "flag", card))
+            if m.get("humanize"):
+                top_row.addWidget(_make_macro_badge("HUM", "flag", card))
+
+            top_row.addStretch(1)
+
+            hk_btn = QPushButton(_format_hotkey(hotkey), card)
+            hk_btn.setObjectName("HotkeyBtn")
+            hk_btn.setMinimumWidth(92)
+            hk_btn.setMaximumWidth(150)
+            hk_btn.setProperty("unbound", "true" if not hotkey else "false")
+            hk_btn.setProperty("listening", "true" if self._binding_macro_id == mid else "false")
+            if self._binding_macro_id == mid:
+                hk_btn.setText("Press button...")
+            hk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            hk_btn.setToolTip("Click to bind a gamepad button or key (Esc to cancel; Edit for multi-key combos)")
+            hk_btn.clicked.connect(lambda _c=False, _id=mid: self._on_bind_clicked(_id))
+            top_row.addWidget(hk_btn)
+            self._bind_buttons[mid] = hk_btn
+
+            if hotkey:
+                clr_btn = QPushButton("×", card)
+                clr_btn.setObjectName("SmallIconBtn")
+                clr_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                clr_btn.setToolTip("Clear hotkey")
+                clr_btn.clicked.connect(lambda _c=False, _id=mid: self._on_clear_hotkey(_id))
+                top_row.addWidget(clr_btn)
+
+            card_v.addLayout(top_row)
+
+            # Row 2: Step/Duration Summary + Action Buttons (always 100% visible, zero clipping)
+            bot_row = QHBoxLayout()
+            bot_row.setContentsMargins(51, 0, 0, 0)
+            bot_row.setSpacing(6)
+
             if mtype == "staged":
                 s1 = m.get("stage1") or []
                 s2 = m.get("stage2") or []
                 ms1 = _calc_steps_ms(s1, delay_vars)
                 ms2 = _calc_steps_ms(s2, delay_vars)
-                meta_parts.append(f"2-STAGE (S1:{len(s1)}/{ms1:.0f}ms · S2:{len(s2)}/{ms2:.0f}ms)")
+                summary = f"S1: {len(s1)} steps · {ms1:.0f} ms   |   S2: {len(s2)} steps · {ms2:.0f} ms"
             elif mtype == "conditional":
-                meta_parts.append(f"COND ({m.get('left', '?')} / {m.get('right', '?')})")
+                summary = f"Left: {m.get('left', '?')}   ·   Right: {m.get('right', '?')}"
             else:
                 s1 = m.get("stage1") or []
                 ms1 = _calc_steps_ms(s1, delay_vars)
-                meta_parts.append(f"SIMPLE ({len(s1)} steps · {ms1:.0f}ms)")
+                summary = f"{len(s1)} steps · {ms1:.0f} ms"
 
-            if m.get("stage1_repeat_while_held"):
-                meta_parts.append("REP S1")
-            if m.get("stage2_repeat_while_held"):
-                meta_parts.append("REP S2")
-            if m.get("humanize"):
-                meta_parts.append("HUM")
-            meta = QLabel(" · ".join(meta_parts), card)
+            meta = QLabel(summary, card)
             meta.setObjectName("MutedText")
-            info.addWidget(meta)
-            row.addLayout(info, 1)
-
-            hk_btn = QPushButton(_format_hotkey(hotkey), card)
-            hk_btn.setMinimumWidth(98)
-            hk_btn.setMaximumWidth(140)
-            hk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            hk_btn.setToolTip("Click to bind a gamepad button/key (Shift+Click or Edit for combo)")
-            hk_btn.clicked.connect(lambda _c=False, _id=mid: self._on_bind_clicked(_id))
-            row.addWidget(hk_btn)
-            self._bind_buttons[mid] = hk_btn
-
-            if hotkey:
-                clr_btn = QPushButton("×", card)
-                clr_btn.setObjectName("IconBtn")
-                clr_btn.setMaximumWidth(24)
-                clr_btn.setToolTip("Clear hotkey")
-                clr_btn.clicked.connect(lambda _c=False, _id=mid: self._on_clear_hotkey(_id))
-                row.addWidget(clr_btn)
+            bot_row.addWidget(meta, 1)
 
             edit_btn = QPushButton("Edit", card)
+            edit_btn.setObjectName("CompactBtn")
             edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            edit_btn.setStyleSheet("padding: 3px 8px;")
             edit_btn.clicked.connect(lambda _c=False, _id=mid: self._on_edit_macro(_id))
-            row.addWidget(edit_btn)
+            bot_row.addWidget(edit_btn)
 
             dup_btn = QPushButton("Dup", card)
+            dup_btn.setObjectName("CompactBtn")
             dup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             dup_btn.setToolTip("Duplicate macro")
-            dup_btn.setStyleSheet("padding: 3px 7px;")
             dup_btn.clicked.connect(lambda _c=False, _id=mid: self._on_duplicate_macro(_id))
-            row.addWidget(dup_btn)
+            bot_row.addWidget(dup_btn)
 
             test_btn = QPushButton("Test", card)
+            test_btn.setObjectName("CompactBtn")
             test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            test_btn.setStyleSheet("padding: 3px 8px;")
+            test_btn.setToolTip("Run macro once to test")
             test_btn.clicked.connect(lambda _c=False, _id=mid: self._engine.trigger_macro_test(_id))
-            row.addWidget(test_btn)
+            bot_row.addWidget(test_btn)
 
             del_btn = QPushButton("Del", card)
-            del_btn.setObjectName("DangerBtn")
+            del_btn.setObjectName("DangerCompactBtn")
             del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            del_btn.setStyleSheet("padding: 3px 7px;")
             del_btn.clicked.connect(lambda _c=False, _id=mid, _n=name: self._on_delete_macro(_id, _n))
-            row.addWidget(del_btn)
+            bot_row.addWidget(del_btn)
+
+            card_v.addLayout(bot_row)
 
             self._library_layout.addWidget(card)
+            self._macro_cards.append(
+                {
+                    "id": mid,
+                    "name_lower": name.lower(),
+                    "id_lower": mid.lower(),
+                    "type": mtype,
+                    "enabled": enabled,
+                    "hotkey": hotkey,
+                    "card": card,
+                    "meta_lbl": meta,
+                }
+            )
 
-        if shown == 0:
-            empty = QLabel("No macros match the current filter.", self)
-            empty.setObjectName("MutedText")
-            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            self._library_layout.addWidget(empty)
+        self._empty_library_lbl = QLabel("No macros match the current filter.", self)
+        self._empty_library_lbl.setObjectName("MutedText")
+        self._empty_library_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._empty_library_lbl.setVisible(False)
+        self._library_layout.addWidget(self._empty_library_lbl)
 
         self._library_layout.addStretch(1)
+        self._apply_library_filter()
+
+    def _apply_library_filter(self) -> None:
+        """Instantly filter visible macro cards without tearing down/rebuilding widgets."""
+        shown = 0
+        q = self._search_text
+        mode = self._filter_mode
+        for entry in self._macro_cards:
+            vis = True
+            if mode == "enabled" and not entry["enabled"]:
+                vis = False
+            elif mode in ("simple", "staged", "conditional") and entry["type"] != mode:
+                vis = False
+            elif q and (q not in entry["name_lower"] and q not in entry["id_lower"]):
+                vis = False
+            entry["card"].setVisible(vis)
+            if vis:
+                shown += 1
+        if self._empty_library_lbl is not None:
+            self._empty_library_lbl.setVisible(shown == 0)
 
     def _rebuild_timings(self) -> None:
         self._clear_layout(self._timings_layout)
@@ -1147,8 +1255,8 @@ class MacroTabWidget(QWidget):
         hdr.addWidget(_make_section_label("MACRO DELAY VARIABLES (EXACT MS)", self._timings_card))
         hdr.addStretch(1)
         add_var_btn = QPushButton("+ Add Var", self._timings_card)
+        add_var_btn.setObjectName("CompactBtn")
         add_var_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        add_var_btn.setStyleSheet("padding: 2px 8px; font-size: 11px;")
         add_var_btn.clicked.connect(self._on_add_delay_var)
         hdr.addWidget(add_var_btn)
         self._timings_layout.addLayout(hdr)
@@ -1160,21 +1268,20 @@ class MacroTabWidget(QWidget):
             lbl.setObjectName("ControlLabel")
             row.addWidget(lbl, 1)
 
-            spin = QSpinBox(self._timings_card)
+            spin = _SafeSpinBox(self._timings_card)
             spin.setObjectName("ValueBadge")
             spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
             spin.setRange(0, 5000)
             spin.setSuffix(" ms")
             spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-            spin.setStyleSheet(_styled_spin_css())
             spin.setValue(int(round(float(val))))
-            spin.valueChanged.connect(lambda v, k=key: self._cfg.set_delay_var(k, int(v)))
+            spin.valueChanged.connect(lambda v, k=key: self._on_delay_var_changed(k, int(v)))
             row.addWidget(spin)
             self._delay_spins[key] = spin
 
             del_v = QPushButton("×", self._timings_card)
-            del_v.setObjectName("IconBtn")
-            del_v.setMaximumWidth(24)
+            del_v.setObjectName("SmallIconBtn")
+            del_v.setCursor(Qt.CursorShape.PointingHandCursor)
             del_v.setToolTip(f"Delete timing variable '{key}'")
             del_v.clicked.connect(lambda _c=False, k=key: self._on_delete_delay_var(k))
             row.addWidget(del_v)
@@ -1195,6 +1302,9 @@ class MacroTabWidget(QWidget):
         if sel_idx >= 0:
             self.profile_select.setCurrentIndex(sel_idx)
         self.profile_select.blockSignals(False)
+
+        if hasattr(self, "del_prof_btn"):
+            self.del_prof_btn.setEnabled(self._selected_profile_id not in ("global", "rocket_league"))
 
         self._clear_layout(self._mappings_layout)
         self._mapping_edits.clear()
@@ -1219,6 +1329,14 @@ class MacroTabWidget(QWidget):
                     lambda a=action, e=edit: self._on_mapping_edited(a, e.text())
                 )
                 row.addWidget(edit)
+
+                del_k = QPushButton("×", parent_w)
+                del_k.setObjectName("SmallIconBtn")
+                del_k.setCursor(Qt.CursorShape.PointingHandCursor)
+                del_k.setToolTip(f"Remove mapping '{action}'")
+                del_k.clicked.connect(lambda _c=False, a=action: self._on_delete_mapping_key(a))
+                row.addWidget(del_k)
+
                 self._mappings_layout.addLayout(row)
                 self._mapping_edits[action] = edit
 
@@ -1237,14 +1355,31 @@ class MacroTabWidget(QWidget):
     def _on_sub_tab_changed(self, key: str) -> None:
         order = {"library": 0, "timings": 1, "mappings": 2, "activity": 3}
         self.sub_stack.setCurrentIndex(order.get(key, 0))
+        if key == "library" and self._timings_dirty:
+            self._timings_dirty = False
+            self._rebuild_library()
 
     def _on_filter_changed(self, key: str) -> None:
         self._filter_mode = key
-        self._rebuild_library()
+        self._apply_library_filter()
 
     def _on_search_changed(self, text: str) -> None:
         self._search_text = text.strip().lower()
-        self._rebuild_library()
+        self._apply_library_filter()
+
+    def _on_delay_var_changed(self, key: str, value: int) -> None:
+        self._cfg.set_delay_var(key, value)
+        self._timings_dirty = True
+
+    def _on_record_hotkey_edited(self) -> None:
+        raw = self.record_key_edit.text().strip()
+        tokens = [normalize_token(t) for t in raw.split(",") if t.strip()] if raw else []
+        tokens = [t for t in tokens if t]
+        self._cfg.update_settings({"record_hotkey": tokens})
+
+    def _on_record_step(self, count: int) -> None:
+        if self._engine.is_recording():
+            self.record_btn.setText(f"Stop Rec ● ({count})")
 
     def _on_master_toggled(self, checked: bool) -> None:
         if self._syncing:
@@ -1282,6 +1417,16 @@ class MacroTabWidget(QWidget):
 
     def _on_macro_toggled(self, macro_id: str, enabled: bool) -> None:
         self._cfg.toggle_macro(macro_id, enabled=bool(enabled))
+        for entry in self._macro_cards:
+            if entry["id"] == macro_id:
+                entry["enabled"] = bool(enabled)
+                card = entry["card"]
+                card.setProperty("enabled", "true" if enabled else "false")
+                card.style().unpolish(card)
+                card.style().polish(card)
+                break
+        if self._filter_mode == "enabled":
+            self._apply_library_filter()
 
     def _on_new_macro(self) -> None:
         dlg = MacroEditorDialog(self._cfg, existing=None, parent=self)
@@ -1344,18 +1489,29 @@ class MacroTabWidget(QWidget):
             self._rebuild_library()
 
     def _on_bind_clicked(self, macro_id: str) -> None:
-        if self._binding_macro_id == macro_id:
+        prev_id = self._binding_macro_id
+        if prev_id == macro_id:
             self._binding_macro_id = None
             self._engine.cancel_capture()
             self._rebuild_library()
             return
+        if prev_id is not None:
+            prev_btn = self._bind_buttons.get(prev_id)
+            prev_entry = next((e for e in self._macro_cards if e["id"] == prev_id), None)
+            if prev_btn is not None and prev_entry is not None:
+                prev_btn.setText(_format_hotkey(prev_entry["hotkey"]))
+                _set_btn_prop(prev_btn, "listening", "false")
         self._binding_macro_id = macro_id
         btn = self._bind_buttons.get(macro_id)
         if btn is not None:
             btn.setText("Press button...")
+            _set_btn_prop(btn, "listening", "true")
         self._engine.start_capture(macro_id, allow_combo=True)
 
     def _on_clear_hotkey(self, macro_id: str) -> None:
+        if self._binding_macro_id == macro_id:
+            self._binding_macro_id = None
+            self._engine.cancel_capture()
         self._cfg.update_macro(macro_id, {"hotkey": []})
         self._rebuild_library()
 
@@ -1394,6 +1550,33 @@ class MacroTabWidget(QWidget):
         prof = self._cfg.add_profile({"name": name.strip(), "exes": [], "mappings": {}})
         self._selected_profile_id = str(prof.get("id", self._selected_profile_id))
         self._rebuild_mappings()
+
+    def _on_delete_profile(self) -> None:
+        if self._selected_profile_id in ("global", "rocket_league"):
+            return
+        ans = QMessageBox.question(
+            self,
+            "Delete Macro Profile",
+            f"Delete macro profile '{self._selected_profile_id}'?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        if self._cfg.delete_profile(self._selected_profile_id):
+            self._selected_profile_id = "rocket_league"
+            self._rebuild_mappings()
+
+    def _on_delete_mapping_key(self, action: str) -> None:
+        profiles = self._cfg.get_profiles()
+        prof = next((p for p in profiles if p.get("id") == self._selected_profile_id), None)
+        if not prof:
+            return
+        mappings = dict(prof.get("mappings") or {})
+        if action in mappings:
+            del mappings[action]
+            self._cfg.update_profile(self._selected_profile_id, {"mappings": mappings})
+            self._rebuild_mappings()
 
     def _on_add_mapping_key(self) -> None:
         action, ok = QInputDialog.getText(self, "New Key Binding", "Action name (e.g. air_roll_right):")

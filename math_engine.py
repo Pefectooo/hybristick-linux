@@ -117,6 +117,17 @@ class StickConfig:
     _tan_v: float = field(init=False, repr=False, compare=False)
     _tan_v_outer: float = field(init=False, repr=False, compare=False)
     _inv_tan_v_span: float = field(init=False, repr=False, compare=False)
+    _eff_blend: float = field(init=False, repr=False, compare=False)
+    _dz_a: float = field(init=False, repr=False, compare=False)
+    _inv_1_minus_dz_a: float = field(init=False, repr=False, compare=False)
+    _dz_r: float = field(init=False, repr=False, compare=False)
+    _inv_1_minus_dz_r: float = field(init=False, repr=False, compare=False)
+    _outer_mode: int = field(init=False, repr=False, compare=False)
+    _sq_blend: float = field(init=False, repr=False, compare=False)
+    _r_start: float = field(init=False, repr=False, compare=False)
+    _inv_sq_w: float = field(init=False, repr=False, compare=False)
+    _is_linear_power: bool = field(init=False, repr=False, compare=False)
+    _has_smoothing: bool = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         h_deg = _clamp(self.cardinal_snap_h_deg, 0.0, 15.0)
@@ -139,20 +150,65 @@ class StickConfig:
             tan_v_outer = 0.0
             inv_tan_v_span = 0.0
 
+        if self.inner_shape == "circle":
+            eff_blend = 0.0
+        elif self.inner_shape == "cross":
+            eff_blend = 1.0
+        else:
+            eff_blend = _clamp(self.inner_hybrid_blend, 0.0, 1.0)
+
+        dz = self.inner_deadzone
+        if dz > 1e-6:
+            dz_a = eff_blend * dz
+            if dz_a < 1.0 - 1e-9:
+                inv_a = 1.0 / (1.0 - dz_a)
+                dz_r = (dz - dz_a) * inv_a
+            else:
+                inv_a = 1.0
+                dz_r = 0.0
+            inv_r = (1.0 / (1.0 - dz_r)) if dz_r < 1.0 - 1e-9 else 1.0
+        else:
+            dz_a = 0.0
+            inv_a = 1.0
+            dz_r = 0.0
+            inv_r = 1.0
+
+        if self.outer_shape == "circle":
+            outer_mode = 0
+        elif self.outer_shape == "square":
+            outer_mode = 1
+        else:
+            outer_mode = 2
+        sq_w = _clamp(self.square_edge_width, 0.05, 1.0)
+        r_start = 1.0 - sq_w
+        inv_sq_w = 1.0 / sq_w
+        sq_blend = _clamp(self.square_blend, 0.0, 1.0)
+        is_linear_power = (
+            self.curve_mode == "power" and abs(self.curve_exponent - 1.0) < 1e-6
+        )
+        has_smoothing = self.center_smoothing > 1e-6 or self.outer_smoothing > 1e-6
+
         object.__setattr__(self, "_tan_h", tan_h)
         object.__setattr__(self, "_tan_h_outer", tan_h_outer)
         object.__setattr__(self, "_inv_tan_h_span", inv_tan_h_span)
         object.__setattr__(self, "_tan_v", tan_v)
         object.__setattr__(self, "_tan_v_outer", tan_v_outer)
         object.__setattr__(self, "_inv_tan_v_span", inv_tan_v_span)
+        object.__setattr__(self, "_eff_blend", eff_blend)
+        object.__setattr__(self, "_dz_a", dz_a)
+        object.__setattr__(self, "_inv_1_minus_dz_a", inv_a)
+        object.__setattr__(self, "_dz_r", dz_r)
+        object.__setattr__(self, "_inv_1_minus_dz_r", inv_r)
+        object.__setattr__(self, "_outer_mode", outer_mode)
+        object.__setattr__(self, "_sq_blend", sq_blend)
+        object.__setattr__(self, "_r_start", r_start)
+        object.__setattr__(self, "_inv_sq_w", inv_sq_w)
+        object.__setattr__(self, "_is_linear_power", is_linear_power)
+        object.__setattr__(self, "_has_smoothing", has_smoothing)
 
     def effective_inner_blend(self) -> float:
         """Return effective axial blend in [0.0, 1.0] for the active inner shape mode."""
-        if self.inner_shape == "circle":
-            return 0.0
-        if self.inner_shape == "cross":
-            return 1.0
-        return _clamp(self.inner_hybrid_blend, 0.0, 1.0)
+        return self._eff_blend
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize configuration to a JSON-compatible dictionary."""
@@ -462,48 +518,90 @@ def _apply_outer_and_scale(
     cfg: StickConfig,
 ) -> tuple[float, float]:
     """Apply Stage 4 (outer boundary shaping) and Stage 5 (independent X/Y scaling)."""
-    if r > 1e-9 and cfg.outer_shape != "circle":
-        max_ax = max(abs(x), abs(y))
+    outer_mode = cfg._outer_mode
+    if r > 1e-9 and outer_mode != 0:
+        ax = x if x >= 0.0 else -x
+        ay = y if y >= 0.0 else -y
+        max_ax = ax if ax >= ay else ay
         if max_ax > 1e-9:
             sq_factor = r / max_ax
-            if cfg.outer_shape == "square":
+            if outer_mode == 1:
                 scale = sq_factor
             else:
-                w = _clamp(cfg.square_edge_width, 0.05, 1.0)
-                r_start = 1.0 - w
-                edge_w = smoothstep(r_start, 1.0, r)
-                scale = 1.0 + (sq_factor - 1.0) * _clamp(cfg.square_blend, 0.0, 1.0) * edge_w
+                t = (r - cfg._r_start) * cfg._inv_sq_w
+                if t <= 0.0:
+                    edge_w = 0.0
+                elif t >= 1.0:
+                    edge_w = 1.0
+                else:
+                    edge_w = t * t * (3.0 - 2.0 * t)
+                scale = 1.0 + (sq_factor - 1.0) * cfg._sq_blend * edge_w
             x *= scale
             y *= scale
 
-    x = _clamp(x * cfg.x_outer_scale, -1.0, 1.0)
-    y = _clamp(y * cfg.y_outer_scale, -1.0, 1.0)
+    x *= cfg.x_outer_scale
+    if x < -1.0:
+        x = -1.0
+    elif x > 1.0:
+        x = 1.0
+    y *= cfg.y_outer_scale
+    if y < -1.0:
+        y = -1.0
+    elif y > 1.0:
+        y = 1.0
     return (x, y)
+
+
+def compute_post_deadzone_magnitude(rx: float, ry: float, cfg: StickConfig) -> float:
+    """Compute the exact Stage 1 post-deadzone normalized magnitude in [0.0, 1.0]."""
+    x = rx
+    y = ry
+    if cfg.inner_deadzone > 1e-6:
+        dz_a = cfg._dz_a
+        if dz_a > 1e-6:
+            inv_a = cfg._inv_1_minus_dz_a
+            ax = x if x >= 0.0 else -x
+            ay = y if y >= 0.0 else -y
+            x = math.copysign((ax - dz_a) * inv_a, x) if ax > dz_a + 1e-12 else 0.0
+            y = math.copysign((ay - dz_a) * inv_a, y) if ay > dz_a + 1e-12 else 0.0
+        dz_r = cfg._dz_r
+        if dz_r > 1e-6:
+            r1 = math.hypot(x, y)
+            if r1 <= dz_r + 1e-12:
+                return 0.0
+            r = (r1 - dz_r) * cfg._inv_1_minus_dz_r
+            return 1.0 if r > 1.0 else r
+    r = math.hypot(x, y)
+    return 1.0 if r > 1.0 else r
 
 
 class StickProcessor:
     """Stateful single-stick processor holding only previous output for selective smoothing."""
 
-    __slots__ = ("_prev_x", "_prev_y", "_has_prev")
+    __slots__ = ("_prev_x", "_prev_y", "_target_x", "_target_y", "_has_prev")
 
     def __init__(self) -> None:
         self._prev_x: float = 0.0
         self._prev_y: float = 0.0
+        self._target_x: float = 0.0
+        self._target_y: float = 0.0
         self._has_prev: bool = False
 
     def reset(self) -> None:
         """Clear internal smoothing filter state."""
         self._prev_x = 0.0
         self._prev_y = 0.0
+        self._target_x = 0.0
+        self._target_y = 0.0
         self._has_prev = False
 
     def needs_convergence_tick(self, target_x: float, target_y: float, cfg: StickConfig) -> bool:
         """Return True while smoothing output has not yet settled onto target."""
-        if cfg.center_smoothing <= 1e-6 and cfg.outer_smoothing <= 1e-6:
+        if not cfg._has_smoothing or not self._has_prev:
             return False
-        if not self._has_prev:
-            return False
-        return math.hypot(self._prev_x - target_x, self._prev_y - target_y) > 0.0015
+        dx = self._prev_x - self._target_x
+        dy = self._prev_y - self._target_y
+        return (dx * dx + dy * dy) > 2.25e-6
 
     def process(
         self,
@@ -514,34 +612,33 @@ class StickProcessor:
         dt: float = 0.001,
     ) -> tuple[float, float]:
         """Run the full 6-stage pipeline on raw normalized (rx, ry) in [-1.0, 1.0]."""
+        _hypot = math.hypot
+        _copysign = math.copysign
         x = rx
         y = ry
 
         # Stage 1: Inner deadzone shaping (exact zero-jump Circle / Cross / Hybrid).
-        dz = cfg.inner_deadzone
-        if dz > 1e-6:
-            eff_blend = cfg.effective_inner_blend()
-            dz_a = eff_blend * dz
-            dz_r = (dz - dz_a) / (1.0 - dz_a) if dz_a < 1.0 - 1e-9 else 0.0
-
+        if cfg.inner_deadzone > 1e-6:
+            dz_a = cfg._dz_a
             if dz_a > 1e-6:
-                inv_a = 1.0 / (1.0 - dz_a)
-                ax = abs(x)
-                ay = abs(y)
-                x = math.copysign((ax - dz_a) * inv_a, x) if ax > dz_a + 1e-12 else 0.0
-                y = math.copysign((ay - dz_a) * inv_a, y) if ay > dz_a + 1e-12 else 0.0
+                inv_a = cfg._inv_1_minus_dz_a
+                ax = x if x >= 0.0 else -x
+                ay = y if y >= 0.0 else -y
+                x = _copysign((ax - dz_a) * inv_a, x) if ax > dz_a + 1e-12 else 0.0
+                y = _copysign((ay - dz_a) * inv_a, y) if ay > dz_a + 1e-12 else 0.0
 
+            dz_r = cfg._dz_r
             if dz_r > 1e-6:
-                r1 = math.hypot(x, y)
+                r1 = _hypot(x, y)
                 if r1 <= dz_r + 1e-12:
                     x = 0.0
                     y = 0.0
                 else:
-                    scale = (r1 - dz_r) / ((1.0 - dz_r) * r1)
+                    scale = (r1 - dz_r) * cfg._inv_1_minus_dz_r / r1
                     x *= scale
                     y *= scale
 
-        r = math.hypot(x, y)
+        r = _hypot(x, y)
         if r > 1.0:
             inv_r = 1.0 / r
             x *= inv_r
@@ -549,30 +646,43 @@ class StickProcessor:
             r = 1.0
         r_post_dz = r
 
-        # Stage 2: Response curve lookup.
-        if r > 1e-9:
-            r_curved = eval_curve_lut(lut, r)
+        # Stage 2: Response curve lookup (bypassed cleanly for 1:1 linear power curve).
+        if r > 1e-9 and not cfg._is_linear_power:
+            if r >= 1.0:
+                r_curved = lut[-1]
+            else:
+                last = len(lut) - 1
+                pos = r * last
+                idx = int(pos)
+                if idx >= last:
+                    r_curved = lut[last]
+                else:
+                    v0 = lut[idx]
+                    r_curved = v0 + (lut[idx + 1] - v0) * (pos - idx)
             s = r_curved / r
             x *= s
             y *= s
             r = r_curved
 
         # Stage 3: Rim-weighted diagonal stability around 45 degrees.
-        if cfg.diagonal_stability > 1e-6 and r > 1e-6:
-            phi = math.atan2(abs(y), abs(x))
-            rim_w = smoothstep(0.50, 0.95, r)
+        if cfg.diagonal_stability > 1e-6 and r > 0.50:
+            t_rim = (r - 0.50) * (1.0 / 0.45)
+            rim_w = 1.0 if t_rim >= 1.0 else (t_rim * t_rim * (3.0 - 2.0 * t_rim))
             if rim_w > 1e-9:
+                ax = x if x >= 0.0 else -x
+                ay = y if y >= 0.0 else -y
+                phi = math.atan2(ay, ax)
                 s2 = math.sin(2.0 * phi)
                 phi_new = phi + 0.20 * cfg.diagonal_stability * rim_w * math.sin(4.0 * phi) * (s2 * s2)
-                x = math.copysign(r * math.cos(phi_new), x)
-                y = math.copysign(r * math.sin(phi_new), y)
+                x = _copysign(r * math.cos(phi_new), x)
+                y = _copysign(r * math.sin(phi_new), y)
 
         # Stage 3.5: Zero-trig Cardinal Axis Snap (Stall & Flip Cancel).
         if cfg.cardinal_snap_enabled and r_post_dz > cfg.cardinal_snap_threshold and r > 1e-9:
             t = (r_post_dz - cfg.cardinal_snap_threshold) * 20.0
             mag_w = 1.0 if t >= 1.0 else (t * t * (3.0 - 2.0 * t))
-            ax = abs(x)
-            ay = abs(y)
+            ax = x if x >= 0.0 else -x
+            ay = y if y >= 0.0 else -y
             if ax >= ay:
                 tan_h = cfg._tan_h
                 if tan_h > 0.0 and ax > 1e-9:
@@ -580,15 +690,17 @@ class StickProcessor:
                     if slope <= tan_h:
                         if mag_w >= 1.0:
                             y = 0.0
-                            x = math.copysign(r, x)
+                            x = _copysign(r, x)
                         else:
                             y *= 1.0 - mag_w
-                            x = math.copysign(math.sqrt(max(0.0, r * r - y * y)), x)
+                            rem = r * r - y * y
+                            x = _copysign(math.sqrt(rem) if rem > 0.0 else 0.0, x)
                     elif slope < cfg._tan_h_outer:
                         u = (slope - tan_h) * cfg._inv_tan_h_span
                         ang_snap = (1.0 - u) * (1.0 - u)
                         y *= 1.0 - mag_w * ang_snap
-                        x = math.copysign(math.sqrt(max(0.0, r * r - y * y)), x)
+                        rem = r * r - y * y
+                        x = _copysign(math.sqrt(rem) if rem > 0.0 else 0.0, x)
             else:
                 tan_v = cfg._tan_v
                 if tan_v > 0.0 and ay > 1e-9:
@@ -596,32 +708,76 @@ class StickProcessor:
                     if slope <= tan_v:
                         if mag_w >= 1.0:
                             x = 0.0
-                            y = math.copysign(r, y)
+                            y = _copysign(r, y)
                         else:
                             x *= 1.0 - mag_w
-                            y = math.copysign(math.sqrt(max(0.0, r * r - x * x)), y)
+                            rem = r * r - x * x
+                            y = _copysign(math.sqrt(rem) if rem > 0.0 else 0.0, y)
                     elif slope < cfg._tan_v_outer:
                         u = (slope - tan_v) * cfg._inv_tan_v_span
                         ang_snap = (1.0 - u) * (1.0 - u)
                         x *= 1.0 - mag_w * ang_snap
-                        y = math.copysign(math.sqrt(max(0.0, r * r - x * x)), y)
+                        rem = r * r - x * x
+                        y = _copysign(math.sqrt(rem) if rem > 0.0 else 0.0, y)
 
         # Stages 4 & 5: Outer boundary shaping + independent X/Y outer scaling.
-        x, y = _apply_outer_and_scale(x, y, r, cfg)
+        outer_mode = cfg._outer_mode
+        if r > 1e-9 and outer_mode != 0:
+            ax = x if x >= 0.0 else -x
+            ay = y if y >= 0.0 else -y
+            max_ax = ax if ax >= ay else ay
+            if max_ax > 1e-9:
+                sq_factor = r / max_ax
+                if outer_mode == 1:
+                    scale = sq_factor
+                else:
+                    t_sq = (r - cfg._r_start) * cfg._inv_sq_w
+                    if t_sq <= 0.0:
+                        edge_w = 0.0
+                    elif t_sq >= 1.0:
+                        edge_w = 1.0
+                    else:
+                        edge_w = t_sq * t_sq * (3.0 - 2.0 * t_sq)
+                    scale = 1.0 + (sq_factor - 1.0) * cfg._sq_blend * edge_w
+                x *= scale
+                y *= scale
+
+        x *= cfg.x_outer_scale
+        if x < -1.0:
+            x = -1.0
+        elif x > 1.0:
+            x = 1.0
+        y *= cfg.y_outer_scale
+        if y < -1.0:
+            y = -1.0
+        elif y > 1.0:
+            y = 1.0
+
+        self._target_x = x
+        self._target_y = y
 
         # Stage 6: Selective center & outer edge exponential smoothing (zero-lag bypass at 0.0).
-        c_sm = cfg.center_smoothing
-        o_sm = cfg.outer_smoothing
-        if c_sm <= 1e-6 and o_sm <= 1e-6:
+        if not cfg._has_smoothing:
             self._prev_x = x
             self._prev_y = y
             self._has_prev = True
             return (x, y)
 
-        r_out = min(1.0, math.hypot(x, y))
-        w_c = 1.0 - smoothstep(0.0, 0.50, r_out)
-        w_o = smoothstep(0.60, 1.0, r_out)
-        strength = min(0.99, c_sm * w_c + o_sm * w_o)
+        r_out = _hypot(x, y)
+        if r_out > 1.0:
+            r_out = 1.0
+        tc = r_out * 2.0
+        w_c = 0.0 if tc >= 1.0 else (1.0 - tc * tc * (3.0 - 2.0 * tc))
+        to = (r_out - 0.60) * 2.5
+        if to <= 0.0:
+            w_o = 0.0
+        elif to >= 1.0:
+            w_o = 1.0
+        else:
+            w_o = to * to * (3.0 - 2.0 * to)
+        strength = cfg.center_smoothing * w_c + cfg.outer_smoothing * w_o
+        if strength > 0.99:
+            strength = 0.99
 
         if strength <= 1e-6 or not self._has_prev:
             self._prev_x = x
@@ -629,12 +785,12 @@ class StickProcessor:
             self._has_prev = True
             return (x, y)
 
-        dt_c = _clamp(dt, 0.0002, 0.05)
+        dt_c = 0.0002 if dt < 0.0002 else (0.05 if dt > 0.05 else dt)
         tau = 0.040 * (strength ** 1.5)
         alpha = 1.0 - math.exp(-dt_c / tau)
         xs = self._prev_x + alpha * (x - self._prev_x)
         ys = self._prev_y + alpha * (y - self._prev_y)
-        if x == 0.0 and y == 0.0 and math.hypot(xs, ys) < 0.002:
+        if x == 0.0 and y == 0.0 and (xs * xs + ys * ys) < 4e-6:
             xs = 0.0
             ys = 0.0
 

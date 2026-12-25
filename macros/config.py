@@ -25,7 +25,7 @@ def get_autostart_desktop_path() -> Path:
     """Return the XDG autostart desktop entry path."""
     xdg = os.environ.get("XDG_CONFIG_HOME")
     base = Path(xdg) if xdg else Path.home() / ".config"
-    return base / "autostart" / "game-macro-assistant.desktop"
+    return base / "autostart" / "hybristick-linux.desktop"
 
 
 def sync_autostart_entry(enabled: bool) -> None:
@@ -39,14 +39,15 @@ def sync_autostart_entry(enabled: bool) -> None:
             pass
         return
 
-    run_sh = ROOT_DIR / "run.sh"
-    icon_path = ROOT_DIR / "static" / "icon.svg"
-    exec_cmd = f'"{run_sh}" --minimized' if run_sh.exists() else f'python3 "{ROOT_DIR / "app.py"}" --minimized'
+    app_root = ROOT_DIR.parent
+    run_sh = app_root / "run.sh"
+    icon_path = app_root / "assets" / "hybristick-linux.svg"
+    exec_cmd = f'"{run_sh}" --minimized' if run_sh.exists() else f'python3 "{app_root / "main.py"}" --minimized'
     content = (
         "[Desktop Entry]\n"
         "Type=Application\n"
-        "Name=Game Macro Assistant\n"
-        "Comment=Low-latency game macro & controller assistant for Linux\n"
+        "Name=HybriStick Linux\n"
+        "Comment=Low-latency stick tuner & Rocket League macro suite for Linux\n"
         f"Exec={exec_cmd}\n"
         f"Icon={icon_path}\n"
         "Terminal=false\n"
@@ -72,7 +73,15 @@ class ConfigManager:
         self._lock = threading.RLock()
         self._listeners: List[Callable[[], None]] = []
         self._data: Dict[str, Any] = {}
+        self._fast_snapshot: Dict[str, Any] = {}
         self.load()
+
+    def get_fast_snapshot(self) -> Dict[str, Any]:
+        """Lock-free read-only snapshot swapped atomically on mutation (zero deepcopy on hot path)."""
+        return self._fast_snapshot
+
+    def _refresh_fast_snapshot_locked(self) -> None:
+        self._fast_snapshot = copy.deepcopy(self._data)
 
     def add_listener(self, cb: Callable[[], None]) -> None:
         with self._lock:
@@ -105,7 +114,15 @@ class ConfigManager:
         settings.setdefault("master_toggle_key", "f8")
         settings.setdefault("close_to_tray", True)
         settings.setdefault("sound_cues", True)
-        settings.setdefault("record_hotkey", ["ctrl", "shift", "r"])
+        rk = settings.get("record_hotkey")
+        if rk is None:
+            settings["record_hotkey"] = ["ctrl", "shift", "r"]
+        elif isinstance(rk, str):
+            settings["record_hotkey"] = [tok.strip() for tok in rk.split(",") if tok.strip()]
+        elif isinstance(rk, list):
+            settings["record_hotkey"] = [str(tok).strip() for tok in rk if str(tok).strip()]
+        else:
+            settings["record_hotkey"] = []
         settings.setdefault("tray_hint_shown", True)
         settings.setdefault("autostart", False)
         settings.setdefault("only_when_rl_focused", False)
@@ -131,14 +148,17 @@ class ConfigManager:
                     with self.config_path.open("r", encoding="utf-8") as f:
                         loaded = json.load(f)
                     self._data = self._normalize(loaded)
+                    self._refresh_fast_snapshot_locked()
                     return copy.deepcopy(self._data)
                 except (json.JSONDecodeError, OSError):
                     pass
             self._data = self._read_default()
+            self._refresh_fast_snapshot_locked()
             self._save_locked()
             return copy.deepcopy(self._data)
 
     def _save_locked(self) -> None:
+        self._refresh_fast_snapshot_locked()
         self.config_path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(
             dir=str(self.config_path.parent),
@@ -176,6 +196,13 @@ class ConfigManager:
     def update_settings(self, patch: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
             for k, v in patch.items():
+                if k == "record_hotkey":
+                    if isinstance(v, str):
+                        v = [tok.strip() for tok in v.split(",") if tok.strip()]
+                    elif isinstance(v, (list, tuple)):
+                        v = [str(tok).strip() for tok in v if str(tok).strip()]
+                    else:
+                        v = []
                 self._data["settings"][k] = v
             self._save_locked()
             result = copy.deepcopy(self._data["settings"])

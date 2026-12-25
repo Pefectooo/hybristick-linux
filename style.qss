@@ -25,6 +25,21 @@ QFrame#Card, QFrame#HeaderBar, QFrame#TelemetryStrip, QFrame#RightStickBanner {
     border-radius: 12px;
 }
 
+QFrame#MacroCard {
+    background-color: #13151C;
+    border: 1px solid #222634;
+    border-radius: 10px;
+}
+
+QFrame#MacroCard:hover {
+    background-color: #161922;
+    border-color: #2E3448;
+}
+
+QFrame#MacroCard[enabled="true"] {
+    border-color: #2A3144;
+}
+
 QFrame#HeaderBar {
     border-radius: 12px;
 }
@@ -86,9 +101,57 @@ QLabel#ControlLabel {
     color: #D9DFEE;
 }
 
+QLabel#ControlLabel:disabled {
+    color: #555D75;
+}
+
 QLabel#MutedText {
     font-size: 11px;
     color: #7A8299;
+}
+
+QLabel#MutedText:disabled {
+    color: #3E4458;
+}
+
+QLabel:disabled {
+    color: #4D556D;
+}
+
+QLabel#MacroBadge {
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    font-size: 9px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    border-radius: 4px;
+    padding: 1px 5px;
+    background-color: #1A1E2B;
+    border: 1px solid #2A3144;
+    color: #9BA4BC;
+}
+
+QLabel#MacroBadge[kind="simple"] {
+    background-color: rgba(0, 229, 255, 0.10);
+    border-color: rgba(0, 229, 255, 0.30);
+    color: #5BE8FF;
+}
+
+QLabel#MacroBadge[kind="staged"] {
+    background-color: rgba(255, 46, 76, 0.12);
+    border-color: rgba(255, 46, 76, 0.35);
+    color: #FF6B81;
+}
+
+QLabel#MacroBadge[kind="cond"] {
+    background-color: rgba(168, 130, 255, 0.14);
+    border-color: rgba(168, 130, 255, 0.38);
+    color: #C4A6FF;
+}
+
+QLabel#MacroBadge[kind="flag"] {
+    background-color: rgba(54, 224, 128, 0.10);
+    border-color: rgba(54, 224, 128, 0.32);
+    color: #5EE89A;
 }
 
 QLabel#MonoValue {
@@ -239,6 +302,68 @@ QPushButton#DangerBtn:hover {
     color: #FFFFFF;
 }
 
+QPushButton#CompactBtn {
+    background-color: #191D29;
+    border: 1px solid #282E40;
+    border-radius: 6px;
+    color: #CBD3E6;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 9px;
+}
+
+QPushButton#CompactBtn:hover {
+    background-color: #242A3A;
+    border-color: #3C455E;
+    color: #FFFFFF;
+}
+
+QPushButton#CompactBtn:pressed {
+    background-color: #141720;
+}
+
+QPushButton#DangerCompactBtn {
+    background-color: rgba(255, 46, 76, 0.10);
+    border: 1px solid rgba(255, 46, 76, 0.34);
+    border-radius: 6px;
+    color: #FF657D;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 9px;
+}
+
+QPushButton#DangerCompactBtn:hover {
+    background-color: rgba(255, 46, 76, 0.24);
+    border-color: #FF2E4C;
+    color: #FFFFFF;
+}
+
+QPushButton#HotkeyBtn {
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    background-color: #0F1118;
+    border: 1px solid #282E40;
+    border-radius: 7px;
+    color: #00E5FF;
+    font-size: 11px;
+    font-weight: 700;
+    padding: 4px 10px;
+}
+
+QPushButton#HotkeyBtn:hover {
+    border-color: #00E5FF;
+    background-color: rgba(0, 229, 255, 0.08);
+}
+
+QPushButton#HotkeyBtn[unbound="true"] {
+    color: #7A8299;
+}
+
+QPushButton#HotkeyBtn[listening="true"] {
+    background-color: rgba(255, 46, 76, 0.16);
+    border: 1px solid #FF2E4C;
+    color: #FFFFFF;
+}
+
 QPushButton#IconBtn {
     background-color: #171A24;
     border: 1px solid #252B3B;
@@ -251,6 +376,21 @@ QPushButton#IconBtn {
 QPushButton#IconBtn:hover {
     border-color: #00E5FF;
     color: #00E5FF;
+}
+
+QPushButton#SmallIconBtn {
+    background-color: #171A24;
+    border: 1px solid #252B3B;
+    border-radius: 6px;
+    font-size: 12px;
+    padding: 2px 0px;
+    min-width: 24px;
+    max-width: 26px;
+}
+
+QPushButton#SmallIconBtn:hover {
+    border-color: #FF2E4C;
+    color: #FF5972;
 }
 
 /* Master Active / Grabbed Toggle */
@@ -319,7 +459,7 @@ QSlider::handle:horizontal:disabled {
 }
 
 /* Numeric Value Badge (SpinBox) */
-QDoubleSpinBox#ValueBadge {
+QSpinBox#ValueBadge, QDoubleSpinBox#ValueBadge {
     font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
     font-size: 11px;
     font-weight: 700;
@@ -328,16 +468,16 @@ QDoubleSpinBox#ValueBadge {
     border-radius: 6px;
     color: #00E5FF;
     padding: 2px 6px;
-    min-width: 62px;
-    max-width: 72px;
+    min-width: 64px;
+    max-width: 82px;
 }
 
-QDoubleSpinBox#ValueBadge:focus {
+QSpinBox#ValueBadge:focus, QDoubleSpinBox#ValueBadge:focus {
     border-color: #FF2E4C;
     color: #FFFFFF;
 }
 
-QDoubleSpinBox#ValueBadge:disabled {
+QSpinBox#ValueBadge:disabled, QDoubleSpinBox#ValueBadge:disabled {
     color: #4E556B;
     border-color: #1D212D;
 }
@@ -458,6 +598,30 @@ QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
 }
 
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: none;
+}
+
+QScrollBar:horizontal {
+    background: transparent;
+    height: 6px;
+    margin: 0 2px;
+}
+
+QScrollBar::handle:horizontal {
+    background: #2C3245;
+    border-radius: 3px;
+    min-width: 24px;
+}
+
+QScrollBar::handle:horizontal:hover {
+    background: #FF2E4C;
+}
+
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0px;
+}
+
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
     background: none;
 }
 

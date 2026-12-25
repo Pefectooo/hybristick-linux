@@ -258,6 +258,21 @@ class TestMathEngine(unittest.TestCase):
         self.assertGreater(x_rim, 0.80)
         self.assertLess(x_rim, 0.99)
 
+        # Smoothing convergence compares against Stage 5 target (not raw input) when deadzone/scaling is active
+        combo_cfg = StickConfig(
+            inner_deadzone=0.10,
+            outer_shape="hybrid",
+            square_blend=0.85,
+            y_outer_scale=1.15,
+            center_smoothing=0.50,
+            outer_smoothing=0.50,
+        )
+        proc_combo = StickProcessor()
+        lut_combo = build_curve_lut(combo_cfg)
+        for _ in range(120):
+            proc_combo.process(0.60, 0.60, combo_cfg, lut_combo, 0.005)
+        self.assertFalse(proc_combo.needs_convergence_tick(0.60, 0.60, combo_cfg))
+
     def test_cardinal_axis_snap_stall_and_flip_cancel(self) -> None:
         # Disabled bypass: exact identical output
         base_cfg = StickConfig(inner_deadzone=0.0, outer_shape="circle", cardinal_snap_enabled=False)

@@ -6,7 +6,7 @@ from collections import deque
 import math
 from pathlib import Path
 
-from PyQt6.QtCore import QPointF, QRectF, QSize, Qt, pyqtSignal
+from PyQt6.QtCore import QEasingCurve, QLocale, QPointF, QRectF, QSize, Qt, QVariantAnimation, pyqtSignal
 from PyQt6.QtGui import (
     QBrush,
     QColor,
@@ -41,6 +41,7 @@ from math_engine import (
     compute_boost_zone_inner_radius,
     compute_inner_deadzone_center_polygon,
     compute_outer_boundary_polygon,
+    compute_post_deadzone_magnitude,
     eval_curve_lut,
     get_axial_strip_halfwidth,
 )
@@ -134,14 +135,65 @@ def create_app_icon(svg_path: Path | None = None) -> QIcon:
     return icon
 
 
+def _lerp_color(c0: QColor, c1: QColor, t: float) -> QColor:
+    u = max(0.0, min(1.0, t))
+    return QColor(
+        int(round(c0.red() + (c1.red() - c0.red()) * u)),
+        int(round(c0.green() + (c1.green() - c0.green()) * u)),
+        int(round(c0.blue() + (c1.blue() - c0.blue()) * u)),
+        int(round(c0.alpha() + (c1.alpha() - c0.alpha()) * u)),
+    )
+
+
 class ToggleSwitch(QAbstractButton):
-    """Modern pill-shaped toggle switch replacing default checkboxes."""
+    """Modern pill-shaped animated toggle switch replacing default checkboxes."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setCheckable(True)
         self.setFixedSize(44, 24)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._knob_pos: float = 0.0
+        self._hovered: bool = False
+        self._anim = QVariantAnimation(self)
+        self._anim.setDuration(120)
+        self._anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim.valueChanged.connect(self._on_anim_value)
+        self.toggled.connect(self._on_toggled_anim)
+
+    def _on_anim_value(self, val) -> None:
+        self._knob_pos = float(val)
+        self.update()
+
+    def _on_toggled_anim(self, checked: bool) -> None:
+        target = 1.0 if checked else 0.0
+        if not self.isVisible():
+            self._anim.stop()
+            self._knob_pos = target
+            self.update()
+            return
+        self._anim.stop()
+        self._anim.setStartValue(self._knob_pos)
+        self._anim.setEndValue(target)
+        self._anim.start()
+
+    def setChecked(self, checked: bool) -> None:
+        was_blocked = self.signalsBlocked()
+        super().setChecked(checked)
+        if was_blocked or not self.isVisible():
+            self._anim.stop()
+            self._knob_pos = 1.0 if checked else 0.0
+            self.update()
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
 
     def sizeHint(self) -> QSize:
         return QSize(44, 24)
@@ -152,26 +204,29 @@ class ToggleSwitch(QAbstractButton):
 
         rect = QRectF(1.5, 1.5, self.width() - 3.0, self.height() - 3.0)
         radius = rect.height() * 0.5
-        checked = self.isChecked()
+        t = self._knob_pos
         enabled = self.isEnabled()
 
-        if checked and enabled:
-            p.setPen(QPen(QColor(255, 46, 76, 110), 2.5))
-            p.setBrush(QColor("#FF2E4C"))
-        elif checked and not enabled:
-            p.setPen(QPen(QColor("#434A5F"), 1.0))
-            p.setBrush(QColor("#6E2D38"))
-        elif enabled:
-            p.setPen(QPen(QColor("#31384B"), 1.0))
-            p.setBrush(QColor("#202431"))
+        if enabled:
+            track = _lerp_color(QColor("#202431"), QColor("#FF2E4C"), t)
+            border_off = QColor("#454E68") if self._hovered else QColor("#31384B")
+            border_on = QColor(255, 92, 117, 175) if self._hovered else QColor(255, 46, 76, 115)
+            border = _lerp_color(border_off, border_on, t)
+            pen_w = 1.0 + 1.2 * t
+            p.setPen(QPen(border, pen_w))
+            p.setBrush(track)
         else:
-            p.setPen(QPen(QColor("#222633"), 1.0))
-            p.setBrush(QColor("#171A22"))
+            track = _lerp_color(QColor("#171A22"), QColor("#6E2D38"), t)
+            border = _lerp_color(QColor("#222633"), QColor("#434A5F"), t)
+            p.setPen(QPen(border, 1.0))
+            p.setBrush(track)
 
         p.drawRoundedRect(rect, radius, radius)
 
         knob_d = rect.height() - 6.0
-        kx = rect.right() - knob_d - 3.0 if checked else rect.left() + 3.0
+        left_x = rect.left() + 3.0
+        right_x = rect.right() - knob_d - 3.0
+        kx = left_x + (right_x - left_x) * t
         ky = rect.top() + 3.0
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QColor("#FFFFFF") if enabled else QColor("#8A92A8"))
@@ -240,6 +295,63 @@ class SegmentedControl(QWidget):
             self.changed.emit(key)
 
 
+class _SmoothSlider(QSlider):
+    """Horizontal slider with click-anywhere jump and scroll-area-safe wheel handling."""
+
+    def __init__(self, orientation: Qt.Orientation, parent: QWidget | None = None) -> None:
+        super().__init__(orientation, parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def _value_from_x(self, x: float) -> int:
+        w = max(1.0, float(self.width() - 14))
+        ratio = max(0.0, min(1.0, (x - 7.0) / w))
+        return int(round(self.minimum() + ratio * (self.maximum() - self.minimum())))
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.setValue(self._value_from_x(event.position().x()))
+            self.setSliderDown(True)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if event.buttons() & Qt.MouseButton.LeftButton:
+            self.setValue(self._value_from_x(event.position().x()))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.isSliderDown():
+            self.setSliderDown(False)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event) -> None:
+        if not self.hasFocus():
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+
+class _SafeDoubleSpinBox(QDoubleSpinBox):
+    """QDoubleSpinBox using C locale (dot decimals) and scroll-area-safe wheel handling."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setLocale(QLocale.c())
+        self.setKeyboardTracking(False)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event) -> None:
+        if not self.hasFocus():
+            event.ignore()
+            return
+        super().wheelEvent(event)
+
+
 class ValueSliderRow(QWidget):
     """Slim QSS slider paired with a right-aligned editable monospace numeric badge."""
 
@@ -254,6 +366,7 @@ class ValueSliderRow(QWidget):
         decimals: int = 2,
         subtitle: str = "",
         suffix: str = "",
+        default_value: float | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -262,6 +375,7 @@ class ValueSliderRow(QWidget):
         self._step = float(step)
         self._scale = max(1, int(round(1.0 / self._step)))
         self._value = self._min
+        self._default_value = default_value
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 2, 0, 2)
@@ -273,6 +387,8 @@ class ValueSliderRow(QWidget):
 
         self.title_label = QLabel(title, self)
         self.title_label.setObjectName("ControlLabel")
+        if default_value is not None:
+            self.title_label.setToolTip(f"Double-click to reset to {default_value:.{decimals}f}{suffix}")
         top.addWidget(self.title_label)
 
         if subtitle:
@@ -289,7 +405,7 @@ class ValueSliderRow(QWidget):
         controls.setContentsMargins(0, 0, 0, 0)
         controls.setSpacing(10)
 
-        self.slider = QSlider(Qt.Orientation.Horizontal, self)
+        self.slider = _SmoothSlider(Qt.Orientation.Horizontal, self)
         self.slider.setMinimum(int(round(self._min * self._scale)))
         self.slider.setMaximum(int(round(self._max * self._scale)))
         self.slider.setSingleStep(1)
@@ -297,7 +413,7 @@ class ValueSliderRow(QWidget):
         self.slider.setCursor(Qt.CursorShape.PointingHandCursor)
         controls.addWidget(self.slider, 1)
 
-        self.spinbox = QDoubleSpinBox(self)
+        self.spinbox = _SafeDoubleSpinBox(self)
         self.spinbox.setObjectName("ValueBadge")
         self.spinbox.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
         self.spinbox.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
@@ -312,6 +428,13 @@ class ValueSliderRow(QWidget):
 
         self.slider.valueChanged.connect(self._on_slider_changed)
         self.spinbox.valueChanged.connect(self._on_spinbox_changed)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        if self._default_value is not None and self.isEnabled():
+            self.set_value(self._default_value, emit=True)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
     def _on_slider_changed(self, raw_int: int) -> None:
         val = max(self._min, min(self._max, raw_int / float(self._scale)))
@@ -368,13 +491,16 @@ class TelemetryBadge(QFrame):
 
         layout.addWidget(self._label)
         layout.addWidget(self._value)
+        self._last_text: str = initial_value
+        self._last_color: str | None = None
 
     def set_value(self, text: str, color: str | None = None) -> None:
-        self._value.setText(text)
-        if color:
-            self._value.setStyleSheet(f"color: {color};")
-        else:
-            self._value.setStyleSheet("")
+        if text != self._last_text:
+            self._last_text = text
+            self._value.setText(text)
+        if color != self._last_color:
+            self._last_color = color
+            self._value.setStyleSheet(f"color: {color};" if color else "")
 
 
 class StatusDot(QWidget):
@@ -436,15 +562,24 @@ class StickVisualizerWidget(QWidget):
         self._raw_y = 0.0
         self._out_x = 0.0
         self._out_y = 0.0
+        self._stall_suppressed = False
         self._trail: deque[tuple[float, float]] = deque(maxlen=22)
 
         self._dragging = False
         self._pinned = False
         self._sim_x = 0.0
         self._sim_y = 0.0
+
+        # Cached QPainterPath / QPolygonF geometry rebuilt only on config or resize.
+        self._cached_rect: QRectF | None = None
+        self._outer_path = QPainterPath()
+        self._boost_path = QPainterPath()
+        self._dz_qpoly = QPolygonF()
         self._rebuild_geometry()
 
     def set_config(self, cfg: StickConfig) -> None:
+        if cfg == self._config:
+            return
         self._config = cfg
         self._rebuild_geometry()
         self.update()
@@ -454,22 +589,67 @@ class StickVisualizerWidget(QWidget):
         self._outer_poly = compute_outer_boundary_polygon(self._config, 180)
         self._axial_hw = get_axial_strip_halfwidth(self._config)
         self._boost_r = compute_boost_zone_inner_radius(self._config)
+        self._cached_rect = None
+
+    def _ensure_cached_paths(self, rect: QRectF) -> None:
+        if self._cached_rect is not None and self._cached_rect == rect:
+            return
+        self._cached_rect = QRectF(rect)
+        center = rect.center()
+        half = rect.width() * 0.5
+
+        outer_path = QPainterPath()
+        if self._outer_poly:
+            poly = QPolygonF([self._to_px(x, y, rect) for x, y in self._outer_poly])
+            outer_path.addPolygon(poly)
+            outer_path.closeSubpath()
+        self._outer_path = outer_path
+
+        boost_path = QPainterPath()
+        if self._boost_r is not None and not outer_path.isEmpty() and self._boost_r < 0.999:
+            boost_path.setFillRule(Qt.FillRule.OddEvenFill)
+            boost_path.addPath(outer_path)
+            if self._boost_r > 0.01:
+                br = half * self._boost_r
+                boost_path.addEllipse(center, br, br)
+        self._boost_path = boost_path
+
+        if self._inner_poly:
+            self._dz_qpoly = QPolygonF([self._to_px(x, y, rect) for x, y in self._inner_poly])
+        else:
+            self._dz_qpoly = QPolygonF()
+
+    def set_stall_suppressed(self, suppressed: bool) -> None:
+        if bool(suppressed) != self._stall_suppressed:
+            self._stall_suppressed = bool(suppressed)
+            self.update()
 
     def set_state(self, raw_x: float, raw_y: float, out_x: float, out_y: float) -> None:
+        moved = (
+            abs(raw_x - self._raw_x) > 1e-4
+            or abs(raw_y - self._raw_y) > 1e-4
+            or abs(out_x - self._out_x) > 1e-4
+            or abs(out_y - self._out_y) > 1e-4
+        )
         self._raw_x = raw_x
         self._raw_y = raw_y
         self._out_x = out_x
         self._out_y = out_y
 
+        trail_changed = False
         # Update trail smoothly so it fades when returning to rest.
         if (
             not self._trail
             or math.hypot(out_x - self._trail[-1][0], out_y - self._trail[-1][1]) > 0.0025
         ):
             self._trail.append((out_x, out_y))
+            trail_changed = True
         elif len(self._trail) > 1:
             self._trail.popleft()
-        self.update()
+            trail_changed = True
+
+        if moved or trail_changed:
+            self.update()
 
     def clear_trail(self) -> None:
         self._trail.clear()
@@ -482,9 +662,9 @@ class StickVisualizerWidget(QWidget):
         return (self._sim_x, self._sim_y)
 
     def _plot_rect(self) -> QRectF:
-        top_pad = 38.0
+        top_pad = 44.0
         bot_pad = 26.0
-        side_pad = 28.0
+        side_pad = 30.0
         avail_w = self.width() - 2.0 * side_pad
         avail_h = self.height() - top_pad - bot_pad
         side = max(120.0, min(avail_w, avail_h))
@@ -552,6 +732,7 @@ class StickVisualizerWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         rect = self._plot_rect()
+        self._ensure_cached_paths(rect)
         center = rect.center()
         half = rect.width() * 0.5
 
@@ -583,40 +764,26 @@ class StickVisualizerWidget(QWidget):
         p.drawLine(rect.topLeft(), rect.bottomRight())
         p.drawLine(rect.topRight(), rect.bottomLeft())
 
-        # Construct outer hybrid boundary path once for both boost shading and glow outline.
-        outer_path = QPainterPath()
-        if self._outer_poly:
-            poly = QPolygonF([self._to_px(x, y, rect) for x, y in self._outer_poly])
-            outer_path.addPolygon(poly)
-            outer_path.closeSubpath()
-
-        # Diagonal boost zone fill (between inner boost radius circle and outer polygon).
-        if self._boost_r is not None and not outer_path.isEmpty() and self._boost_r < 0.999:
-            boost_path = QPainterPath()
-            boost_path.setFillRule(Qt.FillRule.OddEvenFill)
-            boost_path.addPath(outer_path)
-            if self._boost_r > 0.01:
-                br = half * self._boost_r
-                boost_path.addEllipse(center, br, br)
+        # Diagonal boost zone fill (cached path between inner boost radius circle and outer polygon).
+        if not self._boost_path.isEmpty():
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(255, 46, 76, 20))
-            p.drawPath(boost_path)
+            p.drawPath(self._boost_path)
 
-            # Inner boost start dashed ring.
-            if self._boost_r > 0.02:
+            if self._boost_r is not None and self._boost_r > 0.02:
                 br = half * self._boost_r
                 p.setPen(QPen(QColor(255, 46, 76, 65), 1.0, Qt.PenStyle.DotLine))
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 p.drawEllipse(center, br, br)
 
-        # Glowing outer hybrid boundary curve.
-        if not outer_path.isEmpty():
+        # Glowing outer hybrid boundary curve (cached).
+        if not self._outer_path.isEmpty():
             p.setBrush(QColor(255, 46, 76, 10))
             p.setPen(QPen(QColor(255, 46, 76, 48), 5.0))
-            p.drawPath(outer_path)
+            p.drawPath(self._outer_path)
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor("#FF2E4C"), 2.0))
-            p.drawPath(outer_path)
+            p.drawPath(self._outer_path)
 
         # Axial cross snap strips (for Cross or Hybrid inner deadzone).
         if self._axial_hw > 1e-4:
@@ -626,12 +793,11 @@ class StickVisualizerWidget(QWidget):
             p.drawRect(QRectF(rect.left(), center.y() - strip_px, rect.width(), 2.0 * strip_px))
             p.drawRect(QRectF(center.x() - strip_px, rect.top(), 2.0 * strip_px, rect.height()))
 
-        # Central inner deadzone polygon.
-        if self._inner_poly:
-            dz_poly = QPolygonF([self._to_px(x, y, rect) for x, y in self._inner_poly])
+        # Central inner deadzone polygon (cached).
+        if not self._dz_qpoly.isEmpty():
             p.setBrush(QColor(0, 229, 255, 34))
             p.setPen(QPen(QColor(0, 229, 255, 165), 1.5))
-            p.drawPolygon(dz_poly)
+            p.drawPolygon(self._dz_qpoly)
 
         # Cardinal axis snap wedges near the outer rim (Stall & Flip Cancel assist).
         if self._config.cardinal_snap_enabled:
@@ -649,8 +815,8 @@ class StickVisualizerWidget(QWidget):
                     wp.closeSubpath()
                     return wp
 
-                raw_r = math.hypot(self._raw_x, self._raw_y)
-                in_rim = raw_r > self._config.cardinal_snap_threshold
+                post_dz_r = compute_post_deadzone_magnitude(self._raw_x, self._raw_y, self._config)
+                in_rim = post_dz_r > self._config.cardinal_snap_threshold
                 arx = abs(self._raw_x)
                 ary = abs(self._raw_y)
 
@@ -669,23 +835,22 @@ class StickVisualizerWidget(QWidget):
 
                 for start_deg, span_deg, active_hit in wedges:
                     if active_hit:
-                        p.setBrush(QColor(0, 229, 255, 62))
-                        p.setPen(QPen(QColor(0, 229, 255, 215), 1.4))
+                        p.setBrush(QColor(0, 229, 255, 68))
+                        p.setPen(QPen(QColor(0, 229, 255, 225), 1.4))
                     else:
                         p.setBrush(QColor(0, 229, 255, 28))
                         p.setPen(QPen(QColor(0, 229, 255, 130), 1.1))
                     p.drawPath(_annular_sector_path(start_deg, span_deg))
 
-        # Axis & legend labels.
+        # Axis labels placed neatly around the plot border without colliding with top legend.
         label_font = QFont("JetBrains Mono", 8)
         label_font.setBold(True)
         p.setFont(label_font)
         p.setPen(QColor("#5C647C"))
-        leg_y = max(4.0, rect.top() - 28.0)
-        p.drawText(QRectF(center.x() - 18, leg_y, 36, 14), Qt.AlignmentFlag.AlignCenter, "+Y")
-        p.drawText(QRectF(center.x() - 18, rect.bottom() + 10, 36, 14), Qt.AlignmentFlag.AlignCenter, "-Y")
-        p.drawText(QRectF(rect.left() - 26, center.y() - 7, 20, 14), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, "-X")
-        p.drawText(QRectF(rect.right() + 6, center.y() - 7, 20, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "+X")
+        p.drawText(QRectF(center.x() - 18, rect.top() - 22, 36, 13), Qt.AlignmentFlag.AlignCenter, "+Y")
+        p.drawText(QRectF(center.x() - 18, rect.bottom() + 10, 36, 13), Qt.AlignmentFlag.AlignCenter, "-Y")
+        p.drawText(QRectF(rect.left() - 28, center.y() - 7, 20, 14), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, "-X")
+        p.drawText(QRectF(rect.right() + 8, center.y() - 7, 20, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "+X")
 
         # Connector line between raw and processed stick positions.
         raw_pt = self._to_px(self._raw_x, self._raw_y, rect)
@@ -726,27 +891,35 @@ class StickVisualizerWidget(QWidget):
         p.setBrush(QColor("#FFFFFF"))
         p.drawEllipse(out_pt, 2.2, 2.2)
 
-        # Legend & interactive hint placed cleanly above the plot frame (never overlapped by corner dots).
+        # Top legend row cleanly separated above +Y label (zero collision at any width).
         leg_font = QFont("JetBrains Mono", 8)
         leg_font.setBold(True)
         p.setFont(leg_font)
-        leg_y = max(4.0, rect.top() - 28.0)
+        leg_y = max(2.0, rect.top() - 38.0)
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(COLOR_CYAN)
         p.drawEllipse(QPointF(rect.left() + 4, leg_y + 7), 3.5, 3.5)
         p.setPen(QColor("#8C96B0"))
-        p.drawText(QRectF(rect.left() + 12, leg_y, 44, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "RAW")
+        p.drawText(QRectF(rect.left() + 12, leg_y, 34, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "RAW")
 
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(COLOR_CRIMSON)
-        p.drawEllipse(QPointF(rect.left() + 52, leg_y + 7), 3.5, 3.5)
+        p.drawEllipse(QPointF(rect.left() + 50, leg_y + 7), 3.5, 3.5)
         p.setPen(QColor("#8C96B0"))
-        p.drawText(QRectF(rect.left() + 60, leg_y, 44, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "OUT")
+        p.drawText(QRectF(rect.left() + 58, leg_y, 34, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, "OUT")
 
-        hint_text = "PINNED (R-CLICK CLEAR)" if self._pinned else "DRAG TO TEST"
+        if self._stall_suppressed:
+            pill_r = QRectF(center.x() - 44, leg_y, 88, 15)
+            p.setPen(QPen(QColor("#FF2E4C"), 1.0))
+            p.setBrush(QColor(255, 46, 76, 48))
+            p.drawRoundedRect(pill_r, 4, 4)
+            p.setPen(QColor("#FF7A8E"))
+            p.drawText(pill_r, Qt.AlignmentFlag.AlignCenter, "STALL LOCK")
+
+        hint_text = "PINNED (R-CLICK)" if self._pinned else "DRAG TO TEST"
         p.setPen(QColor("#00E5FF") if self._pinned else QColor("#59627B"))
         p.drawText(
-            QRectF(rect.right() - 160, leg_y, 160, 14),
+            QRectF(rect.right() - 135, leg_y, 135, 14),
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
             hint_text,
         )
@@ -785,7 +958,7 @@ class ResponseCurveWidget(QWidget):
             self.update()
 
     def _plot_rect(self) -> QRectF:
-        return QRectF(42.0, 16.0, max(120.0, self.width() - 60.0), max(120.0, self.height() - 48.0))
+        return QRectF(48.0, 16.0, max(120.0, self.width() - 66.0), max(120.0, self.height() - 56.0))
 
     def _to_px(self, x: float, y: float, rect: QRectF) -> QPointF:
         return QPointF(rect.left() + x * rect.width(), rect.bottom() - y * rect.height())
@@ -858,6 +1031,18 @@ class ResponseCurveWidget(QWidget):
             return
         super().mouseReleaseEvent(event)
 
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            idx = self._hit_test(event.position())
+            if idx is not None:
+                nodes = self._active_nodes()
+                nx = nodes[idx][0]
+                nodes[idx] = (round(nx, 4), round(nx, 4))
+                self.points_changed.emit(tuple(nodes))
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -881,14 +1066,20 @@ class ResponseCurveWidget(QWidget):
                 p.drawLine(QPointF(rect.left(), gy), QPointF(rect.right(), gy))
             p.setPen(QColor("#6C758E"))
             p.drawText(QRectF(gx - 18, rect.bottom() + 4, 36, 14), Qt.AlignmentFlag.AlignCenter, f"{frac:.2f}")
-            p.drawText(QRectF(2, gy - 7, 34, 14), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"{frac:.2f}")
+            p.drawText(QRectF(14, gy - 7, 30, 14), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"{frac:.2f}")
 
-        # Axis titles.
+        # Axis titles (cleanly separated from tick numbers).
         axis_font = QFont("Inter", 8)
         axis_font.setBold(True)
         p.setFont(axis_font)
         p.setPen(QColor("#7A8299"))
         p.drawText(QRectF(rect.left(), self.height() - 16, rect.width(), 14), Qt.AlignmentFlag.AlignCenter, "INPUT MAGNITUDE")
+
+        p.save()
+        p.translate(10.0, rect.center().y())
+        p.rotate(-90.0)
+        p.drawText(QRectF(-60.0, -7.0, 120.0, 14.0), Qt.AlignmentFlag.AlignCenter, "OUTPUT")
+        p.restore()
 
         # 1:1 linear dashed reference line.
         p.setPen(QPen(QColor(0, 229, 255, 70), 1.3, Qt.PenStyle.DashLine))

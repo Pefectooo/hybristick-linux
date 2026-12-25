@@ -20,6 +20,7 @@ from gui import MainWindow, load_stylesheet
 from input_worker import InputWorker
 from macros.config import ConfigManager as MacroConfigManager
 from macros.engine import MacroEngine
+from macros.sound import SoundCues
 from macros.uinput_out import create_virtual_input
 from macros.window_detect import ActiveProfileDetector
 from profiles import ProfileManager
@@ -59,15 +60,17 @@ def main(argv: list[str] | None = None) -> int:
 
     macro_config = MacroConfigManager()
     virtual_kbm = create_virtual_input()
+    sound_cues = SoundCues()
     profile_detector = ActiveProfileDetector(
         get_profiles=macro_config.get_profiles,
         on_change=lambda _ids: None,
     )
 
     def _get_active_macro_profiles() -> list[str]:
-        m_settings = macro_config.get_settings()
+        snap = macro_config.get_fast_snapshot()
+        m_settings = snap.get("settings") or {}
         if not bool(m_settings.get("only_when_rl_focused", False)):
-            return [str(p.get("id")) for p in macro_config.get_profiles() if p.get("enabled", True)]
+            return [str(p.get("id")) for p in (snap.get("profiles") or []) if p.get("enabled", True)]
         try:
             active = profile_detector.get_active_profiles()
             return active if active else ["global"]
@@ -83,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
     macro_engine = MacroEngine(
         config=macro_config,
         virtual_input=virtual_kbm,
+        sound=sound_cues,
         on_event=_on_macro_event,
         get_active_profiles=_get_active_macro_profiles,
     )

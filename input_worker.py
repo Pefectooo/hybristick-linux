@@ -364,6 +364,7 @@ class InputWorker:
         self._thread: threading.Thread | None = None
         self._desired_device_path: str | None = None
         self._device_dirty = False
+        self._state_dirty = True
         self._active = bool(active)
         self._exclusive_grab = bool(exclusive_grab)
 
@@ -376,6 +377,13 @@ class InputWorker:
         self._device_error: str = ""
 
         self._axis_ranges: dict[int, tuple[int, int]] = {}
+        # Fast precomputed axis normalization tuples: (min, max, center, pos_inv, neg_inv)
+        self._lx_norm: tuple[float, float, float] = (0.0, 1.0 / 32767.0, 1.0 / 32768.0)
+        self._ly_norm: tuple[float, float, float] = (0.0, 1.0 / 32767.0, 1.0 / 32768.0)
+        self._rx_norm: tuple[float, float, float] = (0.0, 1.0 / 32767.0, 1.0 / 32768.0)
+        self._ry_norm: tuple[float, float, float] = (0.0, 1.0 / 32767.0, 1.0 / 32768.0)
+        self._lt_range: tuple[int, int] = (0, 255)
+        self._rt_range: tuple[int, int] = (0, 255)
         self._has_analog_lt = False
         self._has_analog_rt = False
         self._dpad_state: dict[int, int] = {
@@ -469,18 +477,21 @@ class InputWorker:
         with self._lock:
             self._desired_device_path = clean or None
             self._device_dirty = True
+            self._state_dirty = True
         self._wake()
 
     def set_active(self, active: bool) -> None:
         """Enable or pause virtual processing (ungrabbing physical device when paused)."""
         with self._lock:
             self._active = bool(active)
+            self._state_dirty = True
         self._wake()
 
     def set_exclusive_grab(self, grab: bool) -> None:
         """Toggle EVIOCGRAB exclusivity on the connected physical controller."""
         with self._lock:
             self._exclusive_grab = bool(grab)
+            self._state_dirty = True
         self._wake()
 
     def is_running(self) -> bool:
@@ -632,6 +643,29 @@ class InputWorker:
         self._has_analog_lt = ABS_Z in self._axis_ranges or ABS_BRAKE in self._axis_ranges
         self._has_analog_rt = ABS_RZ in self._axis_ranges or ABS_GAS in self._axis_ranges
 
+        # Precompute reciprocal scale factors for stick axes (zero dict lookup / division on hot path).
+        def _build_norm(code: int) -> tuple[float, float, float]:
+            mn, mx = self._axis_ranges.get(code, (-32768, 32767))
+            if mx <= mn:
+                return (0.0, 0.0, 0.0)
+            if mn < 0 < mx:
+                return (0.0, 1.0 / float(mx), 1.0 / float(abs(mn)))
+            center = 128.0 if (mn == 0 and mx == 255) else 0.5 * (mn + mx)
+            pos_half = max(1.0, mx - center)
+            neg_half = max(1.0, center - mn)
+            return (center, 1.0 / pos_half, 1.0 / neg_half)
+
+        self._lx_norm = _build_norm(ABS_X)
+        self._ly_norm = _build_norm(ABS_Y)
+        self._rx_norm = _build_norm(ABS_RX)
+        self._ry_norm = _build_norm(ABS_RY)
+        self._lt_range = self._axis_ranges.get(
+            ABS_Z, self._axis_ranges.get(ABS_BRAKE, (0, 255))
+        )
+        self._rt_range = self._axis_ranges.get(
+            ABS_RZ, self._axis_ranges.get(ABS_GAS, (0, 255))
+        )
+
         # Seed initial stick coordinates if device supports absinfo.
         for code in STICK_AXES:
             if code in self._axis_ranges:
@@ -658,6 +692,7 @@ class InputWorker:
             desired_path = self._desired_device_path
             dirty = self._device_dirty
             self._device_dirty = False
+            self._state_dirty = False
             active = self._active
             want_grab = self._exclusive_grab and active
             err = ""
@@ -786,16 +821,47 @@ class InputWorker:
 
         self._last_latency_us = (time.perf_counter_ns() - t_start_ns) / 1000.0
 
+    @staticmethod
+    def _fast_norm(value: int, norm_params: tuple[float, float, float]) -> float:
+        center, pos_inv, neg_inv = norm_params
+        delta = value - center
+        v = delta * pos_inv if delta >= 0.0 else delta * neg_inv
+        if v < -1.0:
+            return -1.0
+        if v > 1.0:
+            return 1.0
+        return v
+
+    def _flush_macro_events(self, pending: list[tuple[str, bool]]) -> None:
+        if not pending:
+            return
+        cb = self._on_button_event
+        if cb is not None:
+            for tok, pressed in pending:
+                try:
+                    cb(tok, pressed)
+                except Exception:
+                    pass
+        pending.clear()
+
     def _process_events(self, events: list[Any]) -> None:
         cfg = self._config
         stall = cfg.stall_suppressor
         active = self._active
         write_ui = active and (self._uinput is not None)
         ui = self._uinput if write_ui else None
+        has_macro_cb = self._on_button_event is not None
+
+        lx_norm = self._lx_norm
+        ly_norm = self._ly_norm
+        rx_norm = self._rx_norm
+        ry_norm = self._ry_norm
+        fast_norm = self._fast_norm
 
         left_dirty = False
         right_dirty = False
         other_dirty = False
+        pending_macro_events: list[tuple[str, bool]] = []
         t_packet_start = time.perf_counter_ns()
 
         for ev in events:
@@ -805,65 +871,57 @@ class InputWorker:
 
             if ev_type == EV_ABS:
                 if ev_code == ABS_X:
-                    mn, mx = self._axis_ranges.get(ABS_X, (-32768, 32767))
-                    self._raw_lx = normalize_axis_value(ev_val, mn, mx)
+                    self._raw_lx = fast_norm(ev_val, lx_norm)
                     left_dirty = True
                 elif ev_code == ABS_Y:
-                    mn, mx = self._axis_ranges.get(ABS_Y, (-32768, 32767))
-                    self._raw_ly = normalize_axis_value(ev_val, mn, mx)
+                    self._raw_ly = fast_norm(ev_val, ly_norm)
                     left_dirty = True
                 elif ev_code == ABS_RX:
-                    mn, mx = self._axis_ranges.get(ABS_RX, (-32768, 32767))
-                    self._raw_rx = normalize_axis_value(ev_val, mn, mx)
+                    self._raw_rx = fast_norm(ev_val, rx_norm)
                     right_dirty = True
                 elif ev_code == ABS_RY:
-                    mn, mx = self._axis_ranges.get(ABS_RY, (-32768, 32767))
-                    self._raw_ry = normalize_axis_value(ev_val, mn, mx)
+                    self._raw_ry = fast_norm(ev_val, ry_norm)
                     right_dirty = True
                 elif ev_code in (ABS_Z, ABS_BRAKE):
-                    mn, mx = self._axis_ranges.get(ev_code, (0, 255))
+                    mn, mx = self._lt_range if ev_code == ABS_Z else self._axis_ranges.get(ev_code, (0, 255))
                     if ui is not None:
                         ui.write(EV_ABS, ABS_Z, normalize_trigger_value(ev_val, mn, mx))
                     other_dirty = True
                 elif ev_code in (ABS_RZ, ABS_GAS):
-                    mn, mx = self._axis_ranges.get(ev_code, (0, 255))
+                    mn, mx = self._rt_range if ev_code == ABS_RZ else self._axis_ranges.get(ev_code, (0, 255))
                     if ui is not None:
                         ui.write(EV_ABS, ABS_RZ, normalize_trigger_value(ev_val, mn, mx))
                     other_dirty = True
                 elif ev_code in (ABS_HAT0X, ABS_HAT0Y):
-                    hat_v = max(-1, min(1, int(ev_val)))
+                    hat_v = -1 if ev_val < 0 else (1 if ev_val > 0 else 0)
                     if ui is not None:
                         ui.write(EV_ABS, ev_code, hat_v)
                     other_dirty = True
-                    cb = self._on_button_event
-                    if cb is not None:
-                        try:
-                            if ev_code == ABS_HAT0X:
-                                prev = self._prev_hat_x
-                                self._prev_hat_x = hat_v
-                                if prev != hat_v:
-                                    if prev == -1:
-                                        cb("gamepad_dpad_left", False)
-                                    elif prev == 1:
-                                        cb("gamepad_dpad_right", False)
-                                    if hat_v == -1:
-                                        cb("gamepad_dpad_left", True)
-                                    elif hat_v == 1:
-                                        cb("gamepad_dpad_right", True)
-                            else:
-                                prev = self._prev_hat_y
-                                self._prev_hat_y = hat_v
-                                if prev != hat_v:
-                                    if prev == -1:
-                                        cb("gamepad_dpad_up", False)
-                                    elif prev == 1:
-                                        cb("gamepad_dpad_down", False)
-                                    if hat_v == -1:
-                                        cb("gamepad_dpad_up", True)
-                                    elif hat_v == 1:
-                                        cb("gamepad_dpad_down", True)
-                        except Exception:
-                            pass
+                    if has_macro_cb:
+                        if ev_code == ABS_HAT0X:
+                            prev = self._prev_hat_x
+                            self._prev_hat_x = hat_v
+                            if prev != hat_v:
+                                if prev == -1:
+                                    pending_macro_events.append(("gamepad_dpad_left", False))
+                                elif prev == 1:
+                                    pending_macro_events.append(("gamepad_dpad_right", False))
+                                if hat_v == -1:
+                                    pending_macro_events.append(("gamepad_dpad_left", True))
+                                elif hat_v == 1:
+                                    pending_macro_events.append(("gamepad_dpad_right", True))
+                        else:
+                            prev = self._prev_hat_y
+                            self._prev_hat_y = hat_v
+                            if prev != hat_v:
+                                if prev == -1:
+                                    pending_macro_events.append(("gamepad_dpad_up", False))
+                                elif prev == 1:
+                                    pending_macro_events.append(("gamepad_dpad_down", False))
+                                if hat_v == -1:
+                                    pending_macro_events.append(("gamepad_dpad_up", True))
+                                elif hat_v == 1:
+                                    pending_macro_events.append(("gamepad_dpad_down", True))
 
             elif ev_type == EV_KEY:
                 # One-shot capture listener for "Click to Bind Gamepad Button...".
@@ -871,15 +929,12 @@ class InputWorker:
                     self._captured_button = (ev_code, button_code_name(ev_code))
                     self._capturing_button = False
 
-                # Dispatch physical gamepad button transitions (ignore repeat=2) to MacroEngine.
-                cb = self._on_button_event
-                if cb is not None and ev_val in (0, 1) and _ECODE_TO_TOKEN is not None:
+                # Queue physical gamepad button transitions (ignore repeat=2) for post-SYN dispatch
+                # so virtual controller uinput writes are never delayed by macro engine logic.
+                if has_macro_cb and (ev_val == 0 or ev_val == 1) and _ECODE_TO_TOKEN is not None:
                     tok = _ECODE_TO_TOKEN(ev_code)
                     if tok:
-                        try:
-                            cb(tok, ev_val == 1)
-                        except Exception:
-                            pass
+                        pending_macro_events.append((tok, ev_val == 1))
 
                 swallow = False
                 if stall.enabled and stall.button_code >= 0 and ev_code == stall.button_code:
@@ -923,7 +978,7 @@ class InputWorker:
                 if self._last_syn_ns == 0:
                     dt_s = 0.002
                 else:
-                    dt_s = (now_ns - self._last_syn_ns) / 1_000_000_000.0
+                    dt_s = (now_ns - self._last_syn_ns) * 1e-9
                 self._last_syn_ns = now_ns
                 self._packet_times.append(now_ns)
 
@@ -938,7 +993,10 @@ class InputWorker:
                     )
                 elif other_dirty and ui is not None:
                     ui.syn()
-                    self._last_latency_us = (time.perf_counter_ns() - t_packet_start) / 1000.0
+                    self._last_latency_us = (time.perf_counter_ns() - t_packet_start) * 0.001
+
+                if pending_macro_events:
+                    self._flush_macro_events(pending_macro_events)
 
                 left_dirty = False
                 right_dirty = False
@@ -948,7 +1006,7 @@ class InputWorker:
         # If a batch arrived without a trailing SYN_REPORT, still keep telemetry fresh.
         if left_dirty or right_dirty:
             now_ns = time.monotonic_ns()
-            dt_s = 0.002 if self._last_syn_ns == 0 else (now_ns - self._last_syn_ns) / 1_000_000_000.0
+            dt_s = 0.002 if self._last_syn_ns == 0 else (now_ns - self._last_syn_ns) * 1e-9
             self._last_syn_ns = now_ns
             self._emit_sticks(
                 cfg=cfg,
@@ -961,6 +1019,9 @@ class InputWorker:
         elif other_dirty and ui is not None:
             ui.syn()
 
+        if pending_macro_events:
+            self._flush_macro_events(pending_macro_events)
+
         self._publish_snapshot(error_message=self._uinput_error)
 
     def _run_loop(self) -> None:
@@ -971,10 +1032,12 @@ class InputWorker:
             pass
 
         selector = selectors.DefaultSelector()
+        err = ""
         try:
             selector.register(self._wake_r, selectors.EVENT_READ, data="wake")
             while not self._stop_event.is_set():
-                err = self._sync_state(selector)
+                if self._state_dirty:
+                    err = self._sync_state(selector)
 
                 cfg = self._config
                 stall_now = self._is_stall_suppressed(cfg) if (self._device is not None and self._active) else False
@@ -992,7 +1055,17 @@ class InputWorker:
                         )
                     )
                 )
-                timeout = 0.002 if (smoothing_pending or stall_now or stall_transition) else 0.010
+                if stall_transition:
+                    timeout = 0.0
+                elif stall_now:
+                    rem = self._stall_until_s - time.perf_counter()
+                    timeout = 0.002 if rem <= 0.0 else max(0.0005, min(0.002, rem))
+                elif smoothing_pending:
+                    timeout = 0.002
+                elif self._device is not None:
+                    timeout = 0.025
+                else:
+                    timeout = 0.100
 
                 ready = selector.select(timeout=timeout)
                 if self._stop_event.is_set():
@@ -1041,7 +1114,7 @@ class InputWorker:
                     )
                     if emit_left_expire or emit_left_smooth or emit_right_smooth:
                         now_ns = time.monotonic_ns()
-                        dt_s = 0.002 if self._last_syn_ns == 0 else (now_ns - self._last_syn_ns) / 1_000_000_000.0
+                        dt_s = 0.002 if self._last_syn_ns == 0 else (now_ns - self._last_syn_ns) * 1e-9
                         self._last_syn_ns = now_ns
                         self._emit_sticks(
                             cfg=cfg_now,
@@ -1051,8 +1124,10 @@ class InputWorker:
                             should_write_uinput=self._active and (self._uinput is not None),
                             t_start_ns=time.perf_counter_ns(),
                         )
-                    # Keep rolling polling Hz decaying smoothly to 0 when idle.
-                    self._publish_snapshot(error_message=err)
+                        self._publish_snapshot(error_message=err)
+                    elif self._packet_times or self._snapshot.polling_hz > 0.0 or self._snapshot.stall_suppressed != stall_after:
+                        # Keep rolling polling Hz decaying smoothly to 0 when idle without spinning when already 0.
+                        self._publish_snapshot(error_message=err)
         finally:
             try:
                 selector.close()

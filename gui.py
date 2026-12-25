@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from dataclasses import replace
 import math
+import os
 from pathlib import Path
 
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QAction, QCloseEvent
+from PyQt6.QtCore import QEvent, Qt, QTimer
+from PyQt6.QtGui import QAction, QCloseEvent, QHideEvent, QKeyEvent, QShowEvent
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -38,6 +39,8 @@ from math_engine import (
     StickConfig,
     StickProcessor,
     build_curve_lut,
+    compute_post_deadzone_magnitude,
+    eval_curve_lut,
 )
 from profiles import Profile, ProfileManager
 from widgets import (
@@ -84,10 +87,60 @@ def _make_section_label(text: str, parent: QWidget | None = None) -> QLabel:
 
 
 def _set_pill_state(pill: QLabel, text: str, state: str) -> None:
+    if pill.text() == text and pill.property("state") == state:
+        return
     pill.setText(text)
     pill.setProperty("state", state)
     pill.style().unpolish(pill)
     pill.style().polish(pill)
+
+
+_QT_KEY_TO_TOKEN: dict[int, str] = {
+    Qt.Key.Key_Escape: "esc",
+    Qt.Key.Key_Tab: "tab",
+    Qt.Key.Key_Backspace: "backspace",
+    Qt.Key.Key_Return: "enter",
+    Qt.Key.Key_Enter: "enter",
+    Qt.Key.Key_Insert: "insert",
+    Qt.Key.Key_Delete: "delete",
+    Qt.Key.Key_Home: "home",
+    Qt.Key.Key_End: "end",
+    Qt.Key.Key_PageUp: "pageup",
+    Qt.Key.Key_PageDown: "pagedown",
+    Qt.Key.Key_Left: "left",
+    Qt.Key.Key_Up: "up",
+    Qt.Key.Key_Right: "right",
+    Qt.Key.Key_Down: "down",
+    Qt.Key.Key_Shift: "shift",
+    Qt.Key.Key_Control: "ctrl",
+    Qt.Key.Key_Alt: "alt",
+    Qt.Key.Key_Meta: "super",
+    Qt.Key.Key_CapsLock: "capslock",
+    Qt.Key.Key_Space: "space",
+    Qt.Key.Key_Comma: "comma",
+    Qt.Key.Key_Period: "period",
+    Qt.Key.Key_Slash: "slash",
+    Qt.Key.Key_Semicolon: "semicolon",
+    Qt.Key.Key_Apostrophe: "apostrophe",
+    Qt.Key.Key_Minus: "minus",
+    Qt.Key.Key_Equal: "equal",
+    Qt.Key.Key_BracketLeft: "leftbracket",
+    Qt.Key.Key_BracketRight: "rightbracket",
+    Qt.Key.Key_Backslash: "backslash",
+    Qt.Key.Key_QuoteLeft: "grave",
+}
+
+
+def _qt_key_to_macro_token(key: int) -> str:
+    if key in _QT_KEY_TO_TOKEN:
+        return _QT_KEY_TO_TOKEN[key]
+    if Qt.Key.Key_A <= key <= Qt.Key.Key_Z:
+        return chr(ord("a") + (key - Qt.Key.Key_A))
+    if Qt.Key.Key_0 <= key <= Qt.Key.Key_9:
+        return chr(ord("0") + (key - Qt.Key.Key_0))
+    if Qt.Key.Key_F1 <= key <= Qt.Key.Key_F12:
+        return f"f{1 + (key - Qt.Key.Key_F1)}"
+    return ""
 
 
 class MainWindow(QMainWindow):
@@ -131,11 +184,18 @@ class MainWindow(QMainWindow):
         self._force_quit = False
         self._syncing_controls = False
 
-        # Dedicated UI-side processor for mouse drag-to-test preview on the canvas.
+        # Dedicated UI-side processor & cached LUT for mouse drag-to-test preview & curve dot.
         self._sim_proc = StickProcessor()
         self._sim_active = False
         self._sim_raw_x = 0.0
         self._sim_raw_y = 0.0
+        self._active_lut: tuple[float, ...] = build_curve_lut(self._left_cfg)
+        self._profile_dirty = False
+        self._last_master_label = ""
+        self._last_status_msg = ""
+        self._last_status_err = False
+        self._manual_device_override = False
+        self._known_dev_input_entries: frozenset[str] = self._scan_dev_input_entries()
 
         self._tray: QSystemTrayIcon | None = None
         self._tray_active_action: QAction | None = None
@@ -145,6 +205,11 @@ class MainWindow(QMainWindow):
         self._copy_feedback_timer.setSingleShot(True)
         self._copy_feedback_timer.setInterval(3000)
         self._copy_feedback_timer.timeout.connect(self._clear_proton_feedback)
+
+        self._profile_feedback_timer = QTimer(self)
+        self._profile_feedback_timer.setSingleShot(True)
+        self._profile_feedback_timer.setInterval(2500)
+        self._profile_feedback_timer.timeout.connect(self._clear_profile_feedback)
 
         self._build_ui()
         self._load_initial_profile()
@@ -160,8 +225,16 @@ class MainWindow(QMainWindow):
         self._ui_timer.timeout.connect(self._on_ui_tick)
         self._ui_timer.start()
 
-        # Periodic controller hotplug indicator check (no blocking in UI loop).
-        self._last_device_error = ""
+        # Lightweight non-blocking hotplug watcher (only rescans evdev when /dev/input/event* changes).
+        self._hotplug_timer = QTimer(self)
+        self._hotplug_timer.setInterval(1500)
+        self._hotplug_timer.timeout.connect(self._check_hotplug)
+        self._hotplug_timer.start()
+
+        # Forward Qt key events to MacroEngine during live capture/recording.
+        app = QApplication.instance()
+        if app is not None and self._macro_engine is not None:
+            app.installEventFilter(self)
 
         if start_minimized and self._tray is not None and self._tray.isVisible():
             self.hide()
@@ -219,8 +292,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.status_dot)
 
         self.device_combo = QComboBox(bar)
-        self.device_combo.setMinimumWidth(210)
-        self.device_combo.setMaximumWidth(280)
+        self.device_combo.setMinimumWidth(220)
+        self.device_combo.setMaximumWidth(310)
+        self.device_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.device_combo.setToolTip("Select physical gamepad (/dev/input/event*)")
         self.device_combo.currentIndexChanged.connect(self._on_device_selected)
         layout.addWidget(self.device_combo)
@@ -430,6 +504,7 @@ class MainWindow(QMainWindow):
             step=0.01,
             decimals=2,
             subtitle="Smoothly rescaled from 0.0 at edge",
+            default_value=0.05,
             parent=inner_card,
         )
         self.inner_dz_slider.valueChanged.connect(self._on_control_changed)
@@ -442,6 +517,7 @@ class MainWindow(QMainWindow):
             step=0.01,
             decimals=2,
             subtitle="0.00 Circle  ·  1.00 Cross",
+            default_value=0.00,
             parent=inner_card,
         )
         self.inner_blend_slider.valueChanged.connect(self._on_control_changed)
@@ -472,6 +548,7 @@ class MainWindow(QMainWindow):
             step=0.01,
             decimals=2,
             subtitle="1.00 reaches (±1.0, ±1.0) at 45°",
+            default_value=0.00,
             parent=outer_card,
         )
         self.sq_blend_slider.valueChanged.connect(self._on_control_changed)
@@ -484,6 +561,7 @@ class MainWindow(QMainWindow):
             step=0.01,
             decimals=2,
             subtitle="Width of diagonal boost rim zone",
+            default_value=0.35,
             parent=outer_card,
         )
         self.sq_width_slider.valueChanged.connect(self._on_control_changed)
@@ -598,6 +676,7 @@ class MainWindow(QMainWindow):
             step=0.01,
             decimals=2,
             subtitle="< 1.0 Snappy  ·  1.0 Linear  ·  > 1.0 Precise",
+            default_value=1.00,
             parent=card,
         )
         self.curve_exp_slider.valueChanged.connect(self._on_curve_exponent_changed)
@@ -665,6 +744,7 @@ class MainWindow(QMainWindow):
             decimals=2,
             suffix="×",
             subtitle="Ground steer & horizontal control",
+            default_value=1.00,
             parent=axis_card,
         )
         self.x_scale_slider.valueChanged.connect(self._on_control_changed)
@@ -678,6 +758,7 @@ class MainWindow(QMainWindow):
             decimals=2,
             suffix="×",
             subtitle="Aerial pitch & vertical speed",
+            default_value=1.00,
             parent=axis_card,
         )
         self.y_scale_slider.valueChanged.connect(self._on_control_changed)
@@ -701,6 +782,7 @@ class MainWindow(QMainWindow):
             step=0.01,
             decimals=2,
             subtitle="Subtle rim-weighted pull toward 45° for clean flips/aerials",
+            default_value=0.00,
             parent=diag_card,
         )
         self.diag_stab_slider.valueChanged.connect(self._on_control_changed)
@@ -753,6 +835,7 @@ class MainWindow(QMainWindow):
             step=0.01,
             decimals=2,
             subtitle="Smooth 0.05 ramp-in above threshold; center untouched",
+            default_value=0.85,
             parent=snap_card,
         )
         self.cardinal_thresh_slider.valueChanged.connect(self._on_control_changed)
@@ -766,6 +849,7 @@ class MainWindow(QMainWindow):
             decimals=1,
             suffix="°",
             subtitle="Snaps Y → 0.00 within ±angle of Left/Right",
+            default_value=5.0,
             parent=snap_card,
         )
         self.cardinal_h_slider.valueChanged.connect(self._on_control_changed)
@@ -779,6 +863,7 @@ class MainWindow(QMainWindow):
             decimals=1,
             suffix="°",
             subtitle="Snaps X → 0.00 within ±angle of Up/Down",
+            default_value=3.0,
             parent=snap_card,
         )
         self.cardinal_v_slider.valueChanged.connect(self._on_control_changed)
@@ -856,6 +941,7 @@ class MainWindow(QMainWindow):
             decimals=0,
             suffix=" ms",
             subtitle="Minimum pulse window on trigger press",
+            default_value=50.0,
             parent=stall_card,
         )
         self.stall_duration_slider.set_value(50, emit=False)
@@ -914,6 +1000,7 @@ class MainWindow(QMainWindow):
             step=0.01,
             decimals=2,
             subtitle="Default 0.00 bypasses filter completely",
+            default_value=0.00,
             parent=sm_card,
         )
         self.center_smooth_slider.valueChanged.connect(self._on_control_changed)
@@ -926,6 +1013,7 @@ class MainWindow(QMainWindow):
             step=0.01,
             decimals=2,
             subtitle="Dampens jitter near the outer gate",
+            default_value=0.00,
             parent=sm_card,
         )
         self.outer_smooth_slider.valueChanged.connect(self._on_control_changed)
@@ -989,6 +1077,12 @@ class MainWindow(QMainWindow):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             row2.addWidget(btn)
         cl.addLayout(row2)
+
+        self.profile_feedback_lbl = QLabel("", card)
+        self.profile_feedback_lbl.setObjectName("MutedText")
+        self.profile_feedback_lbl.setStyleSheet("color: #36E080; font-weight: 600;")
+        self.profile_feedback_lbl.setVisible(False)
+        cl.addWidget(self.profile_feedback_lbl)
 
         layout.addWidget(card, 1)
 
@@ -1142,6 +1236,7 @@ class MainWindow(QMainWindow):
 
         self._sync_stall_controls()
         self._update_control_enablement()
+        self._active_lut = build_curve_lut(cfg)
         self.visualizer.set_config(cfg)
         self.curve_widget.set_config(cfg)
 
@@ -1190,6 +1285,7 @@ class MainWindow(QMainWindow):
         self._stall_cfg = replace(self._stall_cfg, button_code=-1, button_name="")
         self._update_stall_bind_label()
         self._update_control_enablement()
+        self._mark_profile_dirty(True)
         self._apply_pipeline_to_worker()
 
     def _on_stall_control_changed(self, _value=None) -> None:
@@ -1205,6 +1301,7 @@ class MainWindow(QMainWindow):
             swallow_button=self.stall_swallow_toggle.isChecked(),
         )
         self._update_control_enablement()
+        self._mark_profile_dirty(True)
         self._apply_pipeline_to_worker()
 
     def _update_control_enablement(self) -> None:
@@ -1259,8 +1356,24 @@ class MainWindow(QMainWindow):
 
         tab_key = self.tab_bar.current_key()
         self.right_stick_banner.setVisible(
-            self._editing_stick == "right" and tab_key != "profiles"
+            self._editing_stick == "right" and tab_key not in ("macros", "profiles")
         )
+
+    def _mark_profile_dirty(self, dirty: bool) -> None:
+        self._profile_dirty = bool(dirty)
+        if hasattr(self, "btn_prof_save"):
+            self.btn_prof_save.setText("Save *" if self._profile_dirty else "Save")
+
+    def _show_profile_feedback(self, message: str) -> None:
+        if hasattr(self, "profile_feedback_lbl"):
+            self.profile_feedback_lbl.setText(message)
+            self.profile_feedback_lbl.setVisible(True)
+            self._profile_feedback_timer.start()
+
+    def _clear_profile_feedback(self) -> None:
+        if hasattr(self, "profile_feedback_lbl"):
+            self.profile_feedback_lbl.setVisible(False)
+            self.profile_feedback_lbl.setText("")
 
     def _apply_pipeline_to_worker(self) -> None:
         pipeline = PipelineConfig.build(
@@ -1269,6 +1382,7 @@ class MainWindow(QMainWindow):
             right_stick_enabled=self._right_enabled,
             stall_suppressor=self._stall_cfg,
         )
+        self._active_lut = pipeline.left_lut if self._editing_stick == "left" else pipeline.right_lut
         self._worker.set_config(pipeline)
 
     def _on_control_changed(self, _value=None) -> None:
@@ -1297,6 +1411,7 @@ class MainWindow(QMainWindow):
         )
         self._set_active_stick_config(updated)
         self._update_control_enablement()
+        self._mark_profile_dirty(True)
         self.visualizer.set_config(updated)
         self.curve_widget.set_config(updated)
         self._apply_pipeline_to_worker()
@@ -1308,6 +1423,7 @@ class MainWindow(QMainWindow):
         cfg = replace(self._active_stick_config(), curve_mode="power", curve_exponent=val)
         self._set_active_stick_config(cfg)
         self._update_control_enablement()
+        self._mark_profile_dirty(True)
         self.curve_widget.set_config(cfg)
         self.visualizer.set_config(cfg)
         self._apply_pipeline_to_worker()
@@ -1323,13 +1439,16 @@ class MainWindow(QMainWindow):
         self.curve_mode_seg.set_current_key("custom", emit=False)
         self._syncing_controls = False
         self._update_control_enablement()
+        self._mark_profile_dirty(True)
         self.curve_widget.set_config(cfg)
+        self.visualizer.set_config(cfg)
         self._apply_pipeline_to_worker()
 
     def _apply_power_preset(self, exp: float) -> None:
         cfg = replace(self._active_stick_config(), curve_mode="power", curve_exponent=exp)
         self._set_active_stick_config(cfg)
         self._sync_controls_from_active_stick()
+        self._mark_profile_dirty(True)
         self._apply_pipeline_to_worker()
 
     def _apply_dynamic_s_curve(self) -> None:
@@ -1340,6 +1459,7 @@ class MainWindow(QMainWindow):
         )
         self._set_active_stick_config(cfg)
         self._sync_controls_from_active_stick()
+        self._mark_profile_dirty(True)
         self._apply_pipeline_to_worker()
 
     def _reset_curve_linear(self) -> None:
@@ -1351,12 +1471,14 @@ class MainWindow(QMainWindow):
         )
         self._set_active_stick_config(cfg)
         self._sync_controls_from_active_stick()
+        self._mark_profile_dirty(True)
         self._apply_pipeline_to_worker()
 
     def _reset_axis_scales(self) -> None:
         cfg = replace(self._active_stick_config(), x_outer_scale=1.00, y_outer_scale=1.00)
         self._set_active_stick_config(cfg)
         self._sync_controls_from_active_stick()
+        self._mark_profile_dirty(True)
         self._apply_pipeline_to_worker()
 
     def _on_stick_selected(self, key: str) -> None:
@@ -1375,6 +1497,7 @@ class MainWindow(QMainWindow):
     def _on_right_stick_enabled_toggled(self, checked: bool) -> None:
         self._right_enabled = bool(checked)
         self._update_control_enablement()
+        self._mark_profile_dirty(True)
         self._apply_pipeline_to_worker()
 
     def _on_master_toggled(self, checked: bool) -> None:
@@ -1403,13 +1526,38 @@ class MainWindow(QMainWindow):
             self._sim_proc.reset()
 
     # ------------------------------------------------------------------
-    # Devices
+    # Devices & Hotplug
     # ------------------------------------------------------------------
 
-    def _refresh_controllers(self, select_saved: bool = False) -> None:
-        self._set_detected_devices(list_gamepads(), select_saved=select_saved)
+    @staticmethod
+    def _scan_dev_input_entries() -> frozenset[str]:
+        try:
+            return frozenset(name for name in os.listdir("/dev/input") if name.startswith("event"))
+        except OSError:
+            return frozenset()
 
-    def _set_detected_devices(self, devices: list[GamepadInfo], select_saved: bool = False) -> None:
+    def _check_hotplug(self) -> None:
+        if self._manual_device_override or not self.isVisible():
+            return
+        current = self._scan_dev_input_entries()
+        if current != self._known_dev_input_entries:
+            self._known_dev_input_entries = current
+            self._refresh_controllers(select_saved=False)
+
+    def _refresh_controllers(self, select_saved: bool = False) -> None:
+        self._manual_device_override = False
+        self._known_dev_input_entries = self._scan_dev_input_entries()
+        self._set_detected_devices(list_gamepads(), select_saved=select_saved, _from_scan=True)
+
+    def _set_detected_devices(
+        self,
+        devices: list[GamepadInfo],
+        select_saved: bool = False,
+        *,
+        _from_scan: bool = False,
+    ) -> None:
+        if not _from_scan:
+            self._manual_device_override = True
         saved_path = str(self._settings.get("last_device_path", "")) if select_saved else ""
         prev_data = self.device_combo.currentData()
         target_path = saved_path or (str(prev_data) if prev_data else "")
@@ -1566,6 +1714,7 @@ class MainWindow(QMainWindow):
         self._binding_stall_btn = False
         self._worker.cancel_button_capture()
         self._sync_controls_from_active_stick()
+        self._mark_profile_dirty(False)
         self._apply_pipeline_to_worker()
         self._refresh_profile_views(select_name=prof.name)
 
@@ -1606,7 +1755,9 @@ class MainWindow(QMainWindow):
             pass
         prof = self._build_profile_from_ui(name, description=desc, builtin=builtin)
         self._profiles.save_profile(prof)
+        self._mark_profile_dirty(False)
         self._refresh_profile_views(select_name=name)
+        self._show_profile_feedback(f"Saved '{name}'")
 
     def _save_profile_as(self) -> None:
         name, ok = QInputDialog.getText(
@@ -1626,7 +1777,9 @@ class MainWindow(QMainWindow):
         prof = self._build_profile_from_ui(clean_name, description=desc.strip(), builtin=False)
         self._profiles.save_profile(prof)
         self._current_profile_name = clean_name
+        self._mark_profile_dirty(False)
         self._refresh_profile_views(select_name=clean_name)
+        self._show_profile_feedback(f"Created profile '{clean_name}'")
 
     def _rename_selected_profile(self) -> None:
         old_name = self._selected_list_profile_name()
@@ -1685,13 +1838,16 @@ class MainWindow(QMainWindow):
 
     def _update_master_label(self, snap) -> None:
         if not self._active:
-            self.master_btn.setText("PAUSED / UNGRABBED")
+            text = "PAUSED / UNGRABBED"
         elif snap.grabbed:
-            self.master_btn.setText("ACTIVE / GRABBED")
+            text = "ACTIVE / GRABBED"
         elif snap.connected and not self._exclusive_grab:
-            self.master_btn.setText("ACTIVE / SHARED")
+            text = "ACTIVE / SHARED"
         else:
-            self.master_btn.setText("ACTIVE / STANDBY")
+            text = "ACTIVE / STANDBY"
+        if text != self._last_master_label:
+            self._last_master_label = text
+            self.master_btn.setText(text)
 
     def _on_ui_tick(self) -> None:
         if self._binding_stall_btn:
@@ -1702,6 +1858,7 @@ class MainWindow(QMainWindow):
                 self._stall_cfg = replace(self._stall_cfg, button_code=code, button_name=name)
                 self._update_stall_bind_label()
                 self._update_control_enablement()
+                self._mark_profile_dirty(True)
                 self._apply_pipeline_to_worker()
 
         snap = self._worker.get_snapshot()
@@ -1709,12 +1866,10 @@ class MainWindow(QMainWindow):
         if snap.stall_suppressed:
             _set_pill_state(self.stall_status_pill, "SUPPRESSING", "err")
         elif self._stall_cfg.enabled and self._stall_cfg.button_code >= 0:
-            if self.stall_status_pill.text() != "ACTIVE":
-                _set_pill_state(self.stall_status_pill, "ACTIVE", "ok")
+            _set_pill_state(self.stall_status_pill, "ACTIVE", "ok")
         elif self._stall_cfg.enabled:
-            if self.stall_status_pill.text() != "UNBOUND":
-                _set_pill_state(self.stall_status_pill, "UNBOUND", "warn")
-        elif self.stall_status_pill.text() != "OFF":
+            _set_pill_state(self.stall_status_pill, "UNBOUND", "warn")
+        else:
             _set_pill_state(self.stall_status_pill, "OFF", "")
 
         # Connection status dot.
@@ -1737,27 +1892,35 @@ class MainWindow(QMainWindow):
             _set_pill_state(self.uinput_pill, "UINPUT: STANDBY", "")
 
         if snap.error_message:
-            self.status_message_lbl.setText(snap.error_message)
-            self.status_message_lbl.setStyleSheet("color: #FF6E83;")
+            msg_text = snap.error_message
+            is_err = True
         elif snap.connected:
-            mode = "Grabbed exclusively" if snap.grabbed else ("Paused (ungrabbed)" if not self._active else "Shared (not grabbed)")
-            self.status_message_lbl.setText(f"{snap.device_name}  ·  {mode}")
-            self.status_message_lbl.setStyleSheet("color: #7A8299;")
-        else:
-            self.status_message_lbl.setText(
-                "No physical controller detected — drag visualizer to preview curves."
+            mode = (
+                "Grabbed exclusively"
+                if snap.grabbed
+                else ("Paused (ungrabbed)" if not self._active else "Shared (not grabbed)")
             )
-            self.status_message_lbl.setStyleSheet("color: #7A8299;")
+            msg_text = f"{snap.device_name}  ·  {mode}"
+            is_err = False
+        else:
+            msg_text = "No physical controller detected — drag visualizer to preview curves."
+            is_err = False
+
+        if msg_text != self._last_status_msg:
+            self._last_status_msg = msg_text
+            self.status_message_lbl.setText(msg_text)
+        if is_err != self._last_status_err:
+            self._last_status_err = is_err
+            self.status_message_lbl.setStyleSheet("color: #FF6E83;" if is_err else "color: #7A8299;")
 
         # Select telemetry coordinates (convert evdev Y-down to Cartesian Y-up for display).
+        cfg = self._active_stick_config()
         if self._sim_active:
             rx, ry = self._sim_raw_x, self._sim_raw_y
-            cfg = self._active_stick_config()
             if self._editing_stick == "right" and not self._right_enabled:
                 ox, oy = rx, ry
             else:
-                lut = build_curve_lut(cfg)
-                ox, oy = self._sim_proc.process(rx, ry, cfg, lut, dt=0.012)
+                ox, oy = self._sim_proc.process(rx, ry, cfg, self._active_lut, dt=0.012)
         elif self._editing_stick == "left":
             rx, ry = snap.raw_lx, -snap.raw_ly
             ox, oy = snap.out_lx, -snap.out_ly
@@ -1765,12 +1928,15 @@ class MainWindow(QMainWindow):
             rx, ry = snap.raw_rx, -snap.raw_ry
             ox, oy = snap.out_rx, -snap.out_ry
 
+        self.visualizer.set_stall_suppressed(snap.stall_suppressed and self._editing_stick == "left")
         self.visualizer.set_state(rx, ry, ox, oy)
 
-        raw_mag = min(1.0, math.hypot(rx, ry))
-        out_mag = math.hypot(ox, oy)
-        self.curve_widget.set_operating_point(raw_mag, min(1.0, out_mag))
+        # Plot exact Stage 1 -> Stage 2 curve operating point so the dot rides directly on the curve.
+        post_dz_r = compute_post_deadzone_magnitude(rx, ry, cfg)
+        curved_r = eval_curve_lut(self._active_lut, post_dz_r) if post_dz_r > 1e-9 else 0.0
+        self.curve_widget.set_operating_point(post_dz_r, curved_r)
 
+        out_mag = math.hypot(ox, oy)
         self.badge_raw.set_value(f"{rx:+.2f}, {ry:+.2f}", "#00E5FF")
         self.badge_out.set_value(f"{ox:+.2f}, {oy:+.2f}", "#FF4D67")
         self.badge_mag.set_value(f"{out_mag:.3f}", "#E8ECF5")
@@ -1779,17 +1945,48 @@ class MainWindow(QMainWindow):
         self.badge_lat.set_value(lat_text, "#00E5FF" if snap.connected else "#7A8299")
 
     # ------------------------------------------------------------------
-    # Lifecycle & Clean Shutdown
+    # Event Filtering & Lifecycle
     # ------------------------------------------------------------------
+
+    def eventFilter(self, obj, event) -> bool:
+        if self._macro_engine is not None and event.type() in (
+            QEvent.Type.KeyPress,
+            QEvent.Type.KeyRelease,
+        ):
+            if self._macro_engine.is_capturing() or self._macro_engine.is_recording():
+                if isinstance(event, QKeyEvent) and not event.isAutoRepeat():
+                    tok = _qt_key_to_macro_token(event.key())
+                    if tok:
+                        self._macro_engine.handle_key_event(
+                            tok, event.type() == QEvent.Type.KeyPress
+                        )
+                        return True
+        return super().eventFilter(obj, event)
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        self._ui_timer.stop()
+        self._hotplug_timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        if not self._force_quit:
+            if not self._ui_timer.isActive():
+                self._ui_timer.start()
+            if not self._hotplug_timer.isActive():
+                self._hotplug_timer.start()
+        super().showEvent(event)
 
     def quit_application(self) -> None:
         self._force_quit = True
         self._ui_timer.stop()
+        self._hotplug_timer.stop()
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
         if self._tray is not None:
             self._tray.hide()
         self._worker.stop()
         self.close()
-        app = QApplication.instance()
         if app is not None:
             app.quit()
 
@@ -1813,6 +2010,10 @@ class MainWindow(QMainWindow):
             return
 
         self._ui_timer.stop()
+        self._hotplug_timer.stop()
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
         if self._tray is not None:
             self._tray.hide()
         self._worker.stop()
