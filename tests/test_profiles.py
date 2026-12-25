@@ -116,6 +116,27 @@ class TestProfiles(unittest.TestCase):
             loaded_stall = mgr.load_profile("Heli Stall Profile")
             self.assertEqual(loaded_stall.stall_suppressor, stall_prof.stall_suppressor)
 
+            # Export / import round-trip with triggers and button remaps
+            from math_engine import TriggerConfig
+
+            rich_prof = Profile(
+                name="Trigger Remap Test",
+                description="Hair trigger + button remap",
+                left_stick=StickConfig(anti_deadzone=0.06, center_offset_x=0.02),
+                right_stick=StickConfig(),
+                lt_trigger=TriggerConfig(hair_trigger=True, hair_threshold=0.12),
+                rt_trigger=TriggerConfig(inner_deadzone=0.05, outer_deadzone=0.05),
+                button_remaps=((317, 305),),
+            )
+            mgr.save_profile(rich_prof)
+            exp_path = Path(tmp) / "exported.json"
+            mgr.export_profile_to_file("Trigger Remap Test", exp_path)
+            imported = mgr.import_profile_from_file(exp_path)
+            self.assertNotEqual(imported.name, "Trigger Remap Test")
+            self.assertTrue(imported.lt_trigger.hair_trigger)
+            self.assertEqual(imported.button_remaps, ((317, 305),))
+            self.assertAlmostEqual(imported.left_stick.anti_deadzone, 0.06, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

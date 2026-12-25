@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from math_engine import PipelineConfig, StickConfig, StickProcessor
+from math_engine import PipelineConfig, StickConfig, StickProcessor, process_trigger_value
 
 try:
     import evdev  # type: ignore
@@ -174,6 +174,12 @@ class TelemetrySnapshot:
     timestamp_ns: int = 0
     stall_suppressed: bool = False
     macro_suppressed: bool = False
+    raw_lt: int = 0
+    out_lt: int = 0
+    raw_rt: int = 0
+    out_rt: int = 0
+    peak_lr: float = 0.0
+    peak_rr: float = 0.0
 
 
 def _make_absinfo(value: int, min_val: int, max_val: int) -> Any:
@@ -406,6 +412,12 @@ class InputWorker:
         self._out_ly = 0.0
         self._out_rx = 0.0
         self._out_ry = 0.0
+        self._raw_lt = 0
+        self._out_lt = 0
+        self._raw_rt = 0
+        self._out_rt = 0
+        self._peak_lr = 0.0
+        self._peak_rr = 0.0
         self._last_syn_ns = 0
         self._last_latency_us = 0.0
         self._packet_times: deque[int] = deque(maxlen=256)
@@ -457,6 +469,12 @@ class InputWorker:
     def get_left_stick_x(self) -> float:
         """Return latest normalized raw left-stick X coordinate (for conditional macros)."""
         return self._raw_lx
+
+    def reset_peak_reach(self) -> None:
+        """Reset recorded peak physical stick reach radii."""
+        self._peak_lr = 0.0
+        self._peak_rr = 0.0
+        self._wake()
 
     def _wake(self) -> None:
         try:
@@ -630,6 +648,8 @@ class InputWorker:
         self._packet_times.clear()
         self._raw_lx = self._raw_ly = self._raw_rx = self._raw_ry = 0.0
         self._out_lx = self._out_ly = self._out_rx = self._out_ry = 0.0
+        self._raw_lt = self._out_lt = self._raw_rt = self._out_rt = 0
+        self._peak_lr = self._peak_rr = 0.0
         self._last_latency_us = 0.0
         self._stall_until_s = 0.0
         self._stall_btn_held = False
@@ -807,6 +827,12 @@ class InputWorker:
             timestamp_ns=now_ns,
             stall_suppressed=suppressed,
             macro_suppressed=self._macro_stick_suppressed if self._device is not None else False,
+            raw_lt=self._raw_lt,
+            out_lt=self._out_lt,
+            raw_rt=self._raw_rt,
+            out_rt=self._out_rt,
+            peak_lr=self._peak_lr,
+            peak_rr=self._peak_rr,
         )
 
     def _emit_sticks(
@@ -911,25 +937,45 @@ class InputWorker:
             if ev_type == EV_ABS:
                 if ev_code == ABS_X:
                     self._raw_lx = fast_norm(ev_val, lx_norm)
+                    r_cur = (self._raw_lx * self._raw_lx + self._raw_ly * self._raw_ly) ** 0.5
+                    if r_cur > self._peak_lr:
+                        self._peak_lr = r_cur
                     left_dirty = True
                 elif ev_code == ABS_Y:
                     self._raw_ly = fast_norm(ev_val, ly_norm)
+                    r_cur = (self._raw_lx * self._raw_lx + self._raw_ly * self._raw_ly) ** 0.5
+                    if r_cur > self._peak_lr:
+                        self._peak_lr = r_cur
                     left_dirty = True
                 elif ev_code == ABS_RX:
                     self._raw_rx = fast_norm(ev_val, rx_norm)
+                    r_cur = (self._raw_rx * self._raw_rx + self._raw_ry * self._raw_ry) ** 0.5
+                    if r_cur > self._peak_rr:
+                        self._peak_rr = r_cur
                     right_dirty = True
                 elif ev_code == ABS_RY:
                     self._raw_ry = fast_norm(ev_val, ry_norm)
+                    r_cur = (self._raw_rx * self._raw_rx + self._raw_ry * self._raw_ry) ** 0.5
+                    if r_cur > self._peak_rr:
+                        self._peak_rr = r_cur
                     right_dirty = True
                 elif ev_code in (ABS_Z, ABS_BRAKE):
                     mn, mx = self._lt_range if ev_code == ABS_Z else self._axis_ranges.get(ev_code, (0, 255))
+                    raw_t = normalize_trigger_value(ev_val, mn, mx)
+                    out_t = process_trigger_value(raw_t, cfg.lt_trigger)
+                    self._raw_lt = raw_t
+                    self._out_lt = out_t
                     if ui is not None:
-                        ui.write(EV_ABS, ABS_Z, normalize_trigger_value(ev_val, mn, mx))
+                        ui.write(EV_ABS, ABS_Z, out_t)
                     other_dirty = True
                 elif ev_code in (ABS_RZ, ABS_GAS):
                     mn, mx = self._rt_range if ev_code == ABS_RZ else self._axis_ranges.get(ev_code, (0, 255))
+                    raw_t = normalize_trigger_value(ev_val, mn, mx)
+                    out_t = process_trigger_value(raw_t, cfg.rt_trigger)
+                    self._raw_rt = raw_t
+                    self._out_rt = out_t
                     if ui is not None:
-                        ui.write(EV_ABS, ABS_RZ, normalize_trigger_value(ev_val, mn, mx))
+                        ui.write(EV_ABS, ABS_RZ, out_t)
                     other_dirty = True
                 elif ev_code in (ABS_HAT0X, ABS_HAT0Y):
                     hat_v = -1 if ev_val < 0 else (1 if ev_val > 0 else 0)
@@ -1041,8 +1087,9 @@ class InputWorker:
                     continue
 
                 if ev_code in PASSTHROUGH_BUTTON_SET:
+                    out_code = cfg._remap_dict.get(ev_code, ev_code) if cfg._remap_dict else ev_code
                     if ui is not None:
-                        ui.write(EV_KEY, ev_code, 1 if ev_val else 0)
+                        ui.write(EV_KEY, out_code, 1 if ev_val else 0)
                     other_dirty = True
                 elif ev_code in DPAD_BUTTON_CODES:
                     self._dpad_state[ev_code] = 1 if ev_val else 0
@@ -1086,6 +1133,7 @@ class InputWorker:
                     self._last_latency_us = (time.perf_counter_ns() - t_packet_start) * 0.001
 
                 if pending_macro_events:
+                    self._publish_snapshot(error_message=self._uinput_error)
                     self._flush_macro_events(pending_macro_events)
 
                 left_dirty = False

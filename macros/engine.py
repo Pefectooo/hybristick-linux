@@ -45,6 +45,31 @@ def precision_sleep_ms(ms: float, stop_event: Optional[threading.Event] = None) 
         # Final <= 2 ms window spins cleanly for sub-millisecond accuracy
 
 
+def find_hotkey_conflicts(macros: List[Dict[str, Any]]) -> Dict[str, List[str]]:
+    """Return {macro_id: [conflicting_macro_names]} for enabled macros sharing a hotkey."""
+    by_hk: Dict[tuple[str, ...], List[Dict[str, Any]]] = {}
+    for m in macros:
+        if not m.get("enabled", False):
+            continue
+        hk = tuple(sorted(
+            tok for tok in (normalize_token(str(k)) for k in (m.get("hotkey") or []) if k) if tok
+        ))
+        if not hk:
+            continue
+        by_hk.setdefault(hk, []).append(m)
+
+    conflicts: Dict[str, List[str]] = {}
+    for group in by_hk.values():
+        if len(group) < 2:
+            continue
+        for m in group:
+            mid = str(m.get("id", ""))
+            others = [str(o.get("name", o.get("id", ""))) for o in group if o is not m]
+            if mid and others:
+                conflicts[mid] = others
+    return conflicts
+
+
 class _DispatchCache:
     """Immutable precompiled config view for zero-deepcopy hot-path macro dispatch."""
 
@@ -153,6 +178,7 @@ class MacroEngine:
         self._lock = threading.RLock()
         self._pressed_keys: Set[str] = set()
         self._active_macros: Dict[str, threading.Event] = {}
+        self._active_suppress_macros: Set[str] = set()
         self._staged_state: Dict[str, Dict[str, Any]] = {}
         self._activity: Deque[Dict[str, Any]] = deque(maxlen=200)
 
@@ -184,9 +210,25 @@ class MacroEngine:
         """Register callback invoked whenever macro stick-suppression state toggles."""
         self._on_active_macro_changed = callback
 
+    def _macro_wants_stick_suppress(self, macro: Dict[str, Any]) -> bool:
+        ov = str(macro.get("suppress_stick", "inherit") or "inherit").lower()
+        if ov == "on":
+            return True
+        if ov == "off":
+            return False
+        return self._cache.suppress_stick_during_macro
+
+    def _macro_wants_swallow(self, macro: Dict[str, Any]) -> bool:
+        ov = str(macro.get("swallow_button", "inherit") or "inherit").lower()
+        if ov == "on":
+            return True
+        if ov == "off":
+            return False
+        return self._cache.swallow_macro_buttons
+
     def _notify_active_macro_state(self) -> None:
         with self._lock:
-            want_suppress = bool(self._active_macros) and self._cache.suppress_stick_during_macro
+            want_suppress = bool(self._active_suppress_macros)
             if want_suppress == self._stick_suppressed_state:
                 return
             self._stick_suppressed_state = want_suppress
@@ -201,38 +243,39 @@ class MacroEngine:
         with self._lock:
             return bool(self._active_macros)
 
-    def _has_matching_enabled_macro(self, tok: str) -> bool:
+    def _matching_enabled_macros(self, tok: str) -> List[Dict[str, Any]]:
         cache = self._cache
         if not cache.listening or self._capture_active or self._recording:
-            return False
+            return []
         candidates = cache.enabled_by_tok.get(tok)
         if not candidates:
-            return False
+            return []
+        matched: List[Dict[str, Any]] = []
         for macro, _norm_hk in candidates:
             prof_id = str(macro.get("profile", "global"))
             if self._is_profile_active(prof_id):
-                return True
-        return False
+                matched.append(macro)
+        return matched
 
     def should_swallow_gamepad_token(self, token: str) -> bool:
         """Return True if InputWorker should swallow this gamepad button from the virtual pad."""
-        cache = self._cache
-        if not cache.swallow_macro_buttons:
-            return False
         tok = normalize_token(token)
         if not tok:
             return False
-        return self._has_matching_enabled_macro(tok)
+        for macro in self._matching_enabled_macros(tok):
+            if self._macro_wants_swallow(macro):
+                return True
+        return False
 
     def should_pre_suppress_stick(self, token: str) -> bool:
         """Return True if pressing `token` will start a macro that needs Left Stick neutralized."""
-        cache = self._cache
-        if not cache.suppress_stick_during_macro:
-            return False
         tok = normalize_token(token)
         if not tok:
             return False
-        return self._has_matching_enabled_macro(tok)
+        for macro in self._matching_enabled_macros(tok):
+            if self._macro_wants_stick_suppress(macro):
+                return True
+        return False
 
     def attach_input_monitor(self, monitor: BaseInputMonitor) -> None:
         self.input_monitor = monitor
@@ -408,6 +451,7 @@ class MacroEngine:
             for ev in self._active_macros.values():
                 ev.set()
             self._active_macros.clear()
+            self._active_suppress_macros.clear()
             self._staged_state.clear()
         self._notify_active_macro_state()
         self.output.release_all()
@@ -459,10 +503,16 @@ class MacroEngine:
         profile_id: str,
         humanize: bool,
         stop_event: threading.Event,
+        auto_boost: bool = False,
     ) -> bool:
         pressed_by_run: List[str] = []
         completed = True
         try:
+            if auto_boost and not stop_event.is_set():
+                boost_tok = self.resolve_key("boost", profile_id)
+                if boost_tok:
+                    self.output.press(boost_tok)
+                    pressed_by_run.append(boost_tok)
             for step in steps:
                 if stop_event.is_set():
                     completed = False
@@ -628,12 +678,15 @@ class MacroEngine:
 
     def _trigger_simple(self, macro: Dict[str, Any], force_no_repeat: bool = False) -> Optional[threading.Thread]:
         mid = str(macro.get("id"))
+        want_sup = self._macro_wants_stick_suppress(macro)
         with self._lock:
             existing = self._active_macros.get(mid)
             if existing is not None and not existing.is_set():
                 return None
             stop_ev = threading.Event()
             self._active_macros[mid] = stop_ev
+            if want_sup:
+                self._active_suppress_macros.add(mid)
         self._notify_active_macro_state()
 
         repeat = bool(macro.get("stage1_repeat_while_held", False)) and not force_no_repeat
@@ -641,13 +694,14 @@ class MacroEngine:
         steps = list(macro.get("stage1") or [])
         profile_id = str(macro.get("profile", "global"))
         humanize = bool(macro.get("humanize", False))
+        auto_boost = bool(macro.get("auto_boost", False))
         name = str(macro.get("name", mid))
 
         def _worker() -> None:
             self.log_activity("macro", f"Ran {name}", "repeat" if repeat else "simple")
             try:
                 while not stop_ev.is_set():
-                    ok = self._run_steps(steps, profile_id, humanize, stop_ev)
+                    ok = self._run_steps(steps, profile_id, humanize, stop_ev, auto_boost=auto_boost)
                     if not ok or not repeat:
                         break
                     if not self._is_hotkey_held(hotkey):
@@ -656,6 +710,7 @@ class MacroEngine:
                 with self._lock:
                     if self._active_macros.get(mid) is stop_ev:
                         self._active_macros.pop(mid, None)
+                        self._active_suppress_macros.discard(mid)
                 self._notify_active_macro_state()
 
         t = threading.Thread(target=_worker, name=f"macro-{mid}", daemon=True)
@@ -685,6 +740,8 @@ class MacroEngine:
 
             stop_ev = threading.Event()
             self._active_macros[mid] = stop_ev
+            if self._macro_wants_stick_suppress(macro):
+                self._active_suppress_macros.add(mid)
             repeat = bool(
                 macro.get("stage2_repeat_while_held" if run_stage == 2 else "stage1_repeat_while_held", False)
             ) and not force_no_repeat
@@ -699,6 +756,7 @@ class MacroEngine:
         stage1_steps = list(macro.get("stage1") or [])
         stage2_steps = list(macro.get("stage2") or [])
         stage2_repeat = bool(macro.get("stage2_repeat_while_held", False)) and not force_no_repeat
+        auto_boost = bool(macro.get("auto_boost", False))
 
         def _worker() -> None:
             current_stage = run_stage
@@ -717,7 +775,7 @@ class MacroEngine:
                     self.log_activity("macro", f"Ran {name} (Stage {current_stage})", "repeat" if rep else "staged")
 
                     while not stop_ev.is_set():
-                        ok = self._run_steps(steps, profile_id, humanize, stop_ev)
+                        ok = self._run_steps(steps, profile_id, humanize, stop_ev, auto_boost=auto_boost)
                         if not ok or not rep:
                             break
                         if not self._is_hotkey_held(hotkey):
@@ -748,6 +806,7 @@ class MacroEngine:
                 with self._lock:
                     if self._active_macros.get(mid) is stop_ev:
                         self._active_macros.pop(mid, None)
+                        self._active_suppress_macros.discard(mid)
                 self._notify_active_macro_state()
 
         t = threading.Thread(target=_worker, name=f"macro-{mid}-s{run_stage}", daemon=True)

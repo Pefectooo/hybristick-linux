@@ -409,6 +409,60 @@ class TestMacrosIntegration(unittest.TestCase):
             worker.stop()
             worker.close_fds()
 
+    def test_auto_boost_per_macro_overrides_and_hotkey_conflicts(self) -> None:
+        from macros.engine import find_hotkey_conflicts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = MacroConfigManager(config_path=Path(tmp) / "macros.json")
+            out = MockVirtualInput()
+            engine = MacroEngine(
+                config=cfg,
+                virtual_input=out,
+                get_active_profiles=lambda: ["global", "rocket_league"],
+                sleep_fn=lambda _ms, _ev=None: True,
+            )
+            # Per-macro override off bypasses global swallow/suppress
+            cfg.add_macro(
+                {
+                    "id": "boost_test_macro",
+                    "name": "Boost Test",
+                    "enabled": True,
+                    "hotkey": ["gamepad_y"],
+                    "type": "simple",
+                    "auto_boost": True,
+                    "suppress_stick": "off",
+                    "swallow_button": "off",
+                    "stage1": [{"type": "press", "key": "jump"}, {"type": "release", "key": "jump"}],
+                    "profile": "rocket_league",
+                }
+            )
+            self.assertFalse(engine.should_swallow_gamepad_token("gamepad_y"))
+            self.assertFalse(engine.should_pre_suppress_stick("gamepad_y"))
+
+            engine.handle_key_event("gamepad_y", True)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline and ("release", "period") not in out.events:
+                time.sleep(0.01)
+            self.assertIn(("press", "period"), out.events)
+            self.assertIn(("release", "period"), out.events)
+            self.assertIn(("press", "comma"), out.events)
+
+            # Hotkey conflict detector flags two enabled macros sharing the same hotkey
+            cfg.add_macro(
+                {
+                    "id": "conflict_macro",
+                    "name": "Conflict Macro",
+                    "enabled": True,
+                    "hotkey": ["gamepad_y"],
+                    "type": "simple",
+                    "stage1": [],
+                    "profile": "rocket_league",
+                }
+            )
+            conflicts = find_hotkey_conflicts(cfg.get_macros())
+            self.assertIn("boost_test_macro", conflicts)
+            self.assertIn("Conflict Macro", conflicts["boost_test_macro"])
+
 
 if __name__ == "__main__":
     unittest.main()

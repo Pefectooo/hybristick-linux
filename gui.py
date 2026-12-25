@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import json
 import math
 import os
 from pathlib import Path
+import threading
+import urllib.request
 
-from PyQt6.QtCore import QEvent, Qt, QTimer
+from PyQt6.QtCore import QEvent, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QCloseEvent, QHideEvent, QKeyEvent, QShowEvent
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QInputDialog,
@@ -31,13 +35,21 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from input_worker import GamepadInfo, InputWorker, list_gamepads
+from input_worker import (
+    GamepadInfo,
+    InputWorker,
+    VIRTUAL_BUTTON_CODES,
+    button_code_name,
+    list_gamepads,
+)
+from macros.config import sync_autostart_entry
 from math_engine import (
     DEFAULT_CURVE_POINTS,
     PipelineConfig,
     StallSuppressorConfig,
     StickConfig,
     StickProcessor,
+    TriggerConfig,
     build_curve_lut,
     compute_post_deadzone_magnitude,
     eval_curve_lut,
@@ -49,11 +61,13 @@ from widgets import (
     StatusDot,
     StickVisualizerWidget,
     TelemetryBadge,
+    ToastBanner,
     ToggleSwitch,
     ValueSliderRow,
     create_app_icon,
 )
 
+APP_VERSION = "1.1.0"
 APP_DIR = Path(__file__).resolve().parent
 ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
 CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
@@ -146,6 +160,8 @@ def _qt_key_to_macro_token(key: int) -> str:
 class MainWindow(QMainWindow):
     """Balanced 2-column HybriDynamiX-inspired desktop UI for HybriStick Linux."""
 
+    _update_check_sig = pyqtSignal(str, str)
+
     def __init__(
         self,
         worker: InputWorker,
@@ -171,15 +187,22 @@ class MainWindow(QMainWindow):
         self.resize(1140, 740)
 
         self._editing_stick = "left"  # "left" | "right"
+        self._editing_trigger = "lt"  # "lt" | "rt"
         self._left_cfg = StickConfig()
         self._right_cfg = StickConfig()
         self._right_enabled = False
         self._stall_cfg = StallSuppressorConfig()
+        self._lt_cfg = TriggerConfig()
+        self._rt_cfg = TriggerConfig()
+        self._button_remaps: dict[int, int] = {}
         self._binding_stall_btn = False
         self._current_profile_name = ""
         self._active = True
         self._exclusive_grab = bool(self._settings.get("exclusive_grab", True))
         self._minimize_to_tray = bool(self._settings.get("minimize_to_tray", True))
+        self._autostart_enabled = bool(self._settings.get("autostart", False))
+        self._mini_mode = False
+        self._saved_normal_size = None
         self._tray_notified = False
         self._force_quit = False
         self._syncing_controls = False
@@ -210,6 +233,12 @@ class MainWindow(QMainWindow):
         self._profile_feedback_timer.setSingleShot(True)
         self._profile_feedback_timer.setInterval(2500)
         self._profile_feedback_timer.timeout.connect(self._clear_profile_feedback)
+
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.setInterval(2800)
+        self._toast_timer.timeout.connect(self._hide_toast)
+        self._update_check_sig.connect(self._on_update_check_result)
 
         self._build_ui()
         self._load_initial_profile()
@@ -254,14 +283,19 @@ class MainWindow(QMainWindow):
 
         root.addWidget(self._build_header_bar())
 
+        self.toast_banner = ToastBanner(central)
+        root.addWidget(self.toast_banner)
+
         columns = QHBoxLayout()
         columns.setContentsMargins(0, 0, 0, 0)
         columns.setSpacing(12)
 
         left_col = self._build_left_column()
+        self._right_panel = QWidget(central)
         right_col = self._build_right_column()
+        self._right_panel.setLayout(right_col)
         columns.addLayout(left_col, 45)
-        columns.addLayout(right_col, 55)
+        columns.addWidget(self._right_panel, 55)
         root.addLayout(columns, 1)
 
     def _build_header_bar(self) -> QFrame:
@@ -280,7 +314,7 @@ class MainWindow(QMainWindow):
         title_lbl.setObjectName("BrandTitle")
         layout.addWidget(title_lbl)
 
-        badge_lbl = QLabel("LINUX", bar)
+        badge_lbl = QLabel(f"v{APP_VERSION}", bar)
         badge_lbl.setObjectName("BrandBadge")
         layout.addWidget(badge_lbl)
 
@@ -331,6 +365,15 @@ class MainWindow(QMainWindow):
         self.master_btn.clicked.connect(self._on_master_toggled)
         layout.addWidget(self.master_btn)
 
+        # Compact mini telemetry mode button.
+        self.mini_btn = QPushButton("Mini", bar)
+        self.mini_btn.setObjectName("CompactBtn")
+        self.mini_btn.setCheckable(True)
+        self.mini_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mini_btn.setToolTip("Toggle compact always-on-top telemetry monitor")
+        self.mini_btn.toggled.connect(self._on_mini_mode_toggled)
+        layout.addWidget(self.mini_btn)
+
         # Minimize to tray button.
         self.tray_btn = QPushButton("▾", bar)
         self.tray_btn.setObjectName("IconBtn")
@@ -338,6 +381,7 @@ class MainWindow(QMainWindow):
         self.tray_btn.clicked.connect(self._hide_to_tray_or_minimize)
         layout.addWidget(self.tray_btn)
 
+        self._header_hide_in_mini = [prof_lbl, self.header_profile_combo, self.refresh_btn, self.device_combo]
         return bar
 
     def _build_left_column(self) -> QVBoxLayout:
@@ -356,11 +400,26 @@ class MainWindow(QMainWindow):
         vis_head.addWidget(_make_section_label("LIVE STICK VISUALIZER", vis_card))
         vis_head.addStretch(1)
 
+        self.ghost_btn = QPushButton("Ghost", vis_card)
+        self.ghost_btn.setObjectName("CompactBtn")
+        self.ghost_btn.setCheckable(True)
+        self.ghost_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.ghost_btn.setToolTip("Overlay unmodified raw circle and live peak physical reach ring")
+        self.ghost_btn.toggled.connect(self._on_ghost_toggled)
+        vis_head.addWidget(self.ghost_btn)
+
+        self.reset_peak_btn = QPushButton("Reset Peak", vis_card)
+        self.reset_peak_btn.setObjectName("CompactBtn")
+        self.reset_peak_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reset_peak_btn.setVisible(False)
+        self.reset_peak_btn.clicked.connect(self._on_reset_peak_reach)
+        vis_head.addWidget(self.reset_peak_btn)
+
         self.stick_selector = SegmentedControl(
             [("left", "Left Stick"), ("right", "Right Stick")],
             vis_card,
         )
-        self.stick_selector.setFixedWidth(196)
+        self.stick_selector.setFixedWidth(186)
         self.stick_selector.changed.connect(self._on_stick_selected)
         vis_head.addWidget(self.stick_selector)
         vis_layout.addLayout(vis_head)
@@ -523,8 +582,67 @@ class MainWindow(QMainWindow):
         self.inner_blend_slider.valueChanged.connect(self._on_control_changed)
         il.addWidget(self.inner_blend_slider)
 
+        self.anti_dz_slider = ValueSliderRow(
+            "Anti-Deadzone (In-Game Compensation)",
+            0.00,
+            0.25,
+            step=0.01,
+            decimals=2,
+            subtitle="Compensates Rocket League's minimum deadzone",
+            default_value=0.00,
+            parent=inner_card,
+        )
+        self.anti_dz_slider.valueChanged.connect(self._on_control_changed)
+        il.addWidget(self.anti_dz_slider)
+
         self._inner_card = inner_card
         layout.addWidget(inner_card)
+
+        # Stick center drift & outer reach calibration card.
+        cal_card = QFrame(page)
+        cal_card.setObjectName("Card")
+        cal_l = QVBoxLayout(cal_card)
+        cal_l.setContentsMargins(16, 13, 16, 13)
+        cal_l.setSpacing(8)
+
+        cal_head = QHBoxLayout()
+        cal_head.addWidget(_make_section_label("STICK DRIFT & REACH CALIBRATION", cal_card))
+        cal_head.addStretch(1)
+        self.cal_status_pill = QLabel("DEFAULT", cal_card)
+        self.cal_status_pill.setObjectName("StatusPill")
+        _set_pill_state(self.cal_status_pill, "DEFAULT", "")
+        cal_head.addWidget(self.cal_status_pill)
+        cal_l.addLayout(cal_head)
+
+        cal_btns = QHBoxLayout()
+        cal_btns.setSpacing(8)
+        self.btn_cal_center = QPushButton("Calibrate Center", cal_card)
+        self.btn_cal_center.setObjectName("CompactBtn")
+        self.btn_cal_center.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cal_center.setToolTip("Capture current resting stick position as zero center")
+        self.btn_cal_center.clicked.connect(self._on_calibrate_center)
+        cal_btns.addWidget(self.btn_cal_center)
+
+        self.btn_cal_reach = QPushButton("Calibrate Reach (From Peak)", cal_card)
+        self.btn_cal_reach.setObjectName("CompactBtn")
+        self.btn_cal_reach.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cal_reach.setToolTip("Rotate stick in a full circle first, then click to normalize outer reach")
+        self.btn_cal_reach.clicked.connect(self._on_calibrate_reach)
+        cal_btns.addWidget(self.btn_cal_reach)
+
+        self.btn_cal_reset = QPushButton("Reset Cal", cal_card)
+        self.btn_cal_reset.setObjectName("CompactBtn")
+        self.btn_cal_reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cal_reset.clicked.connect(self._on_reset_calibration)
+        cal_btns.addWidget(self.btn_cal_reset)
+        cal_l.addLayout(cal_btns)
+
+        self.cal_summary_lbl = QLabel("Center offset: (+0.000, +0.000)  ·  Outer reach: (1.00, 1.00)", cal_card)
+        self.cal_summary_lbl.setObjectName("MutedText")
+        cal_l.addWidget(self.cal_summary_lbl)
+
+        self._cal_card = cal_card
+        layout.addWidget(cal_card)
 
         # Outer boundary shaping card.
         outer_card = QFrame(page)
@@ -1021,6 +1139,96 @@ class MainWindow(QMainWindow):
 
         self._smoothing_card = sm_card
         layout.addWidget(sm_card)
+
+        # Trigger tuning (LT / RT) card.
+        trig_card = QFrame(page)
+        trig_card.setObjectName("Card")
+        tl = QVBoxLayout(trig_card)
+        tl.setContentsMargins(16, 14, 16, 14)
+        tl.setSpacing(8)
+
+        t_head = QHBoxLayout()
+        t_head.addWidget(_make_section_label("TRIGGER TUNING (LT / RT)", trig_card))
+        t_head.addStretch(1)
+        self.trig_live_pill = QLabel("LT 0% · RT 0%", trig_card)
+        self.trig_live_pill.setObjectName("StatusPill")
+        t_head.addWidget(self.trig_live_pill)
+        tl.addLayout(t_head)
+
+        self.trig_seg = SegmentedControl(
+            [("lt", "Left Trigger (LT)"), ("rt", "Right Trigger (RT)")],
+            trig_card,
+        )
+        self.trig_seg.changed.connect(self._on_trigger_selected)
+        tl.addWidget(self.trig_seg)
+
+        self.trig_in_dz = ValueSliderRow(
+            "Inner Deadzone", 0.00, 0.45, step=0.01, decimals=2, default_value=0.00, parent=trig_card
+        )
+        self.trig_in_dz.valueChanged.connect(self._on_trigger_changed)
+        tl.addWidget(self.trig_in_dz)
+
+        self.trig_out_dz = ValueSliderRow(
+            "Outer Deadzone", 0.00, 0.45, step=0.01, decimals=2, default_value=0.00, parent=trig_card
+        )
+        self.trig_out_dz.valueChanged.connect(self._on_trigger_changed)
+        tl.addWidget(self.trig_out_dz)
+
+        hair_row = QHBoxLayout()
+        hair_lbl = QLabel("Hair-Trigger Mode (Instant 100% at Threshold)", trig_card)
+        hair_lbl.setObjectName("ControlLabel")
+        hair_row.addWidget(hair_lbl, 1)
+        self.trig_hair_toggle = ToggleSwitch(trig_card)
+        self.trig_hair_toggle.toggled.connect(self._on_trigger_changed)
+        hair_row.addWidget(self.trig_hair_toggle)
+        tl.addLayout(hair_row)
+
+        self.trig_hair_thresh = ValueSliderRow(
+            "Hair-Trigger Threshold", 0.02, 0.90, step=0.01, decimals=2, default_value=0.15, parent=trig_card
+        )
+        self.trig_hair_thresh.valueChanged.connect(self._on_trigger_changed)
+        tl.addWidget(self.trig_hair_thresh)
+
+        self.trig_curve_exp = ValueSliderRow(
+            "Trigger Curve Exponent", 0.25, 3.00, step=0.05, decimals=2, default_value=1.00, parent=trig_card
+        )
+        self.trig_curve_exp.valueChanged.connect(self._on_trigger_changed)
+        tl.addWidget(self.trig_curve_exp)
+        layout.addWidget(trig_card)
+
+        # Button remapper card.
+        remap_card = QFrame(page)
+        remap_card.setObjectName("Card")
+        rl = QVBoxLayout(remap_card)
+        rl.setContentsMargins(16, 14, 16, 14)
+        rl.setSpacing(8)
+        rl.addWidget(_make_section_label("VIRTUAL PAD BUTTON REMAPPER", remap_card))
+
+        add_rm_row = QHBoxLayout()
+        add_rm_row.setSpacing(6)
+        self.remap_src_combo = QComboBox(remap_card)
+        self.remap_dst_combo = QComboBox(remap_card)
+        for code in VIRTUAL_BUTTON_CODES:
+            bname = button_code_name(code)
+            self.remap_src_combo.addItem(bname, code)
+            self.remap_dst_combo.addItem(bname, code)
+        add_rm_row.addWidget(self.remap_src_combo, 1)
+        arrow_lbl = QLabel("→", remap_card)
+        arrow_lbl.setObjectName("MutedText")
+        add_rm_row.addWidget(arrow_lbl)
+        add_rm_row.addWidget(self.remap_dst_combo, 1)
+        add_rm_btn = QPushButton("+ Map", remap_card)
+        add_rm_btn.setObjectName("CompactBtn")
+        add_rm_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_rm_btn.clicked.connect(self._on_add_button_remap)
+        add_rm_row.addWidget(add_rm_btn)
+        rl.addLayout(add_rm_row)
+
+        self._remap_rows_layout = QVBoxLayout()
+        self._remap_rows_layout.setSpacing(4)
+        rl.addLayout(self._remap_rows_layout)
+        layout.addWidget(remap_card)
+
         layout.addStretch(1)
         return page
 
@@ -1078,6 +1286,18 @@ class MainWindow(QMainWindow):
             row2.addWidget(btn)
         cl.addLayout(row2)
 
+        row3 = QHBoxLayout()
+        row3.setSpacing(8)
+        self.btn_prof_import = QPushButton("Import Profile...", card)
+        self.btn_prof_import.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_prof_import.clicked.connect(self._import_profile_json)
+        row3.addWidget(self.btn_prof_import)
+        self.btn_prof_export = QPushButton("Export Profile...", card)
+        self.btn_prof_export.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_prof_export.clicked.connect(self._export_profile_json)
+        row3.addWidget(self.btn_prof_export)
+        cl.addLayout(row3)
+
         self.profile_feedback_lbl = QLabel("", card)
         self.profile_feedback_lbl.setObjectName("MutedText")
         self.profile_feedback_lbl.setStyleSheet("color: #36E080; font-weight: 600;")
@@ -1103,6 +1323,27 @@ class MainWindow(QMainWindow):
         self.tray_close_toggle.toggled.connect(self._on_minimize_to_tray_toggled)
         tray_row.addWidget(self.tray_close_toggle)
         pl.addLayout(tray_row)
+
+        auto_row = QHBoxLayout()
+        a_lbl = QLabel("Start Minimized on Login (Autostart)", pref_card)
+        a_lbl.setObjectName("ControlLabel")
+        auto_row.addWidget(a_lbl, 1)
+        self.autostart_toggle = ToggleSwitch(pref_card)
+        self.autostart_toggle.setChecked(self._autostart_enabled)
+        self.autostart_toggle.toggled.connect(self._on_autostart_toggled)
+        auto_row.addWidget(self.autostart_toggle)
+        pl.addLayout(auto_row)
+
+        upd_row = QHBoxLayout()
+        ver_lbl = QLabel(f"HybriStick Linux  v{APP_VERSION}", pref_card)
+        ver_lbl.setObjectName("MutedText")
+        upd_row.addWidget(ver_lbl, 1)
+        self.check_update_btn = QPushButton("Check for Updates", pref_card)
+        self.check_update_btn.setObjectName("CompactBtn")
+        self.check_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.check_update_btn.clicked.connect(self._on_check_updates)
+        upd_row.addWidget(self.check_update_btn)
+        pl.addLayout(upd_row)
 
         path_lbl = QLabel(f"Profiles directory: {self._profiles.profiles_dir}", pref_card)
         path_lbl.setObjectName("MutedText")
@@ -1208,6 +1449,7 @@ class MainWindow(QMainWindow):
             self.inner_shape_seg.set_current_key(cfg.inner_shape, emit=False)
             self.inner_dz_slider.set_value(cfg.inner_deadzone, emit=False)
             self.inner_blend_slider.set_value(cfg.inner_hybrid_blend, emit=False)
+            self.anti_dz_slider.set_value(cfg.anti_deadzone, emit=False)
 
             self.outer_shape_seg.set_current_key(cfg.outer_shape, emit=False)
             self.sq_blend_slider.set_value(cfg.square_blend, emit=False)
@@ -1235,6 +1477,9 @@ class MainWindow(QMainWindow):
             self._syncing_controls = False
 
         self._sync_stall_controls()
+        self._sync_trigger_controls()
+        self._rebuild_button_remap_rows()
+        self._update_calibration_labels()
         self._update_control_enablement()
         self._active_lut = build_curve_lut(cfg)
         self.visualizer.set_config(cfg)
@@ -1310,6 +1555,7 @@ class MainWindow(QMainWindow):
 
         for card in (
             self._inner_card,
+            self._cal_card,
             self._outer_card,
             self._curve_card,
             self._axis_card,
@@ -1381,6 +1627,9 @@ class MainWindow(QMainWindow):
             right=self._right_cfg,
             right_stick_enabled=self._right_enabled,
             stall_suppressor=self._stall_cfg,
+            lt_trigger=self._lt_cfg,
+            rt_trigger=self._rt_cfg,
+            button_remaps=self._button_remaps,
         )
         self._active_lut = pipeline.left_lut if self._editing_stick == "left" else pipeline.right_lut
         self._worker.set_config(pipeline)
@@ -1408,6 +1657,11 @@ class MainWindow(QMainWindow):
             curve_mode=self.curve_mode_seg.current_key(),
             curve_exponent=self.curve_exp_slider.value(),
             curve_points=prev.curve_points,
+            anti_deadzone=self.anti_dz_slider.value(),
+            center_offset_x=prev.center_offset_x,
+            center_offset_y=prev.center_offset_y,
+            outer_reach_x=prev.outer_reach_x,
+            outer_reach_y=prev.outer_reach_y,
         )
         self._set_active_stick_config(updated)
         self._update_control_enablement()
@@ -1517,6 +1771,244 @@ class MainWindow(QMainWindow):
     def _on_minimize_to_tray_toggled(self, checked: bool) -> None:
         self._minimize_to_tray = bool(checked)
         self._profiles.save_settings({"minimize_to_tray": self._minimize_to_tray})
+
+    def _on_autostart_toggled(self, checked: bool) -> None:
+        self._autostart_enabled = bool(checked)
+        self._profiles.save_settings({"autostart": self._autostart_enabled})
+        sync_autostart_entry(self._autostart_enabled)
+        self.show_toast(
+            "Autostart on login enabled." if checked else "Autostart on login disabled.",
+            "ok" if checked else "info",
+        )
+
+    def show_toast(self, message: str, level: str = "info") -> None:
+        if hasattr(self, "toast_banner"):
+            self.toast_banner.show_message(message, level)
+            self._toast_timer.start()
+
+    def _hide_toast(self) -> None:
+        if hasattr(self, "toast_banner"):
+            self.toast_banner.setVisible(False)
+
+    def _on_mini_mode_toggled(self, checked: bool) -> None:
+        self._mini_mode = bool(checked)
+        self._right_panel.setVisible(not self._mini_mode)
+        for w in self._header_hide_in_mini:
+            w.setVisible(not self._mini_mode)
+        if self._mini_mode:
+            self._saved_normal_size = self.size()
+            self.setMinimumSize(420, 480)
+            self.resize(450, 540)
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+            self.show()
+        else:
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
+            self.setMinimumSize(1020, 680)
+            if self._saved_normal_size is not None:
+                self.resize(self._saved_normal_size)
+            self.show()
+
+    def _on_ghost_toggled(self, checked: bool) -> None:
+        self.visualizer.set_show_ghost(bool(checked))
+        self.reset_peak_btn.setVisible(bool(checked))
+
+    def _on_reset_peak_reach(self) -> None:
+        self._worker.reset_peak_reach()
+        self.visualizer.set_peak_reach(0.0)
+        self.show_toast("Peak physical reach reset — rotate stick in a full circle to measure.", "info")
+
+    def _update_calibration_labels(self) -> None:
+        cfg = self._active_stick_config()
+        self.cal_summary_lbl.setText(
+            f"Center offset: ({cfg.center_offset_x:+.3f}, {cfg.center_offset_y:+.3f})  ·  "
+            f"Outer reach: ({cfg.outer_reach_x:.2f}, {cfg.outer_reach_y:.2f})"
+        )
+        if cfg._has_calibration:
+            _set_pill_state(self.cal_status_pill, "CALIBRATED", "ok")
+        else:
+            _set_pill_state(self.cal_status_pill, "DEFAULT", "")
+
+    def _on_calibrate_center(self) -> None:
+        snap = self._worker.get_snapshot()
+        rx, ry = (snap.raw_lx, snap.raw_ly) if self._editing_stick == "left" else (snap.raw_rx, snap.raw_ry)
+        ox = max(-0.25, min(0.25, rx))
+        oy = max(-0.25, min(0.25, ry))
+        cfg = replace(self._active_stick_config(), center_offset_x=round(ox, 4), center_offset_y=round(oy, 4))
+        self._set_active_stick_config(cfg)
+        self._update_calibration_labels()
+        self._mark_profile_dirty(True)
+        self._apply_pipeline_to_worker()
+        self.show_toast(f"Center calibrated to ({ox:+.3f}, {oy:+.3f}).", "ok")
+
+    def _on_calibrate_reach(self) -> None:
+        snap = self._worker.get_snapshot()
+        peak = snap.peak_lr if self._editing_stick == "left" else snap.peak_rr
+        if peak < 0.70:
+            self.show_toast("Rotate your stick in a full 360° circle first (peak < 0.70).", "warn")
+            return
+        reach = round(max(0.70, min(1.05, peak)), 4)
+        cfg = replace(self._active_stick_config(), outer_reach_x=reach, outer_reach_y=reach)
+        self._set_active_stick_config(cfg)
+        self._update_calibration_labels()
+        self._mark_profile_dirty(True)
+        self._apply_pipeline_to_worker()
+        self.show_toast(f"Outer reach normalized to {reach:.2f}.", "ok")
+
+    def _on_reset_calibration(self) -> None:
+        cfg = replace(
+            self._active_stick_config(),
+            center_offset_x=0.0,
+            center_offset_y=0.0,
+            outer_reach_x=1.0,
+            outer_reach_y=1.0,
+        )
+        self._set_active_stick_config(cfg)
+        self._update_calibration_labels()
+        self._mark_profile_dirty(True)
+        self._apply_pipeline_to_worker()
+        self.show_toast("Stick calibration reset to defaults.", "info")
+
+    def _active_trigger_cfg(self) -> TriggerConfig:
+        return self._lt_cfg if self._editing_trigger == "lt" else self._rt_cfg
+
+    def _sync_trigger_controls(self) -> None:
+        tcfg = self._active_trigger_cfg()
+        self._syncing_controls = True
+        try:
+            self.trig_in_dz.set_value(tcfg.inner_deadzone, emit=False)
+            self.trig_out_dz.set_value(tcfg.outer_deadzone, emit=False)
+            self.trig_hair_toggle.blockSignals(True)
+            self.trig_hair_toggle.setChecked(tcfg.hair_trigger)
+            self.trig_hair_toggle.blockSignals(False)
+            self.trig_hair_thresh.set_value(tcfg.hair_threshold, emit=False)
+            self.trig_curve_exp.set_value(tcfg.curve_exponent, emit=False)
+        finally:
+            self._syncing_controls = False
+        self.trig_hair_thresh.setEnabled(tcfg.hair_trigger)
+        self.trig_curve_exp.setEnabled(not tcfg.hair_trigger)
+
+    def _on_trigger_selected(self, key: str) -> None:
+        self._editing_trigger = key
+        self._sync_trigger_controls()
+
+    def _on_trigger_changed(self, _val=None) -> None:
+        if self._syncing_controls:
+            return
+        updated = TriggerConfig(
+            inner_deadzone=self.trig_in_dz.value(),
+            outer_deadzone=self.trig_out_dz.value(),
+            hair_trigger=self.trig_hair_toggle.isChecked(),
+            hair_threshold=self.trig_hair_thresh.value(),
+            curve_exponent=self.trig_curve_exp.value(),
+        )
+        if self._editing_trigger == "lt":
+            self._lt_cfg = updated
+        else:
+            self._rt_cfg = updated
+        self.trig_hair_thresh.setEnabled(updated.hair_trigger)
+        self.trig_curve_exp.setEnabled(not updated.hair_trigger)
+        self._mark_profile_dirty(True)
+        self._apply_pipeline_to_worker()
+
+    def _rebuild_button_remap_rows(self) -> None:
+        while self._remap_rows_layout.count():
+            item = self._remap_rows_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        if not self._button_remaps:
+            lbl = QLabel("No button remaps active (1:1 Xbox passthrough).")
+            lbl.setObjectName("MutedText")
+            self._remap_rows_layout.addWidget(lbl)
+            return
+        for src, dst in sorted(self._button_remaps.items()):
+            row_w = QWidget()
+            r = QHBoxLayout(row_w)
+            r.setContentsMargins(2, 1, 2, 1)
+            r.setSpacing(6)
+            lbl = QLabel(f"{button_code_name(src)}  →  {button_code_name(dst)}", row_w)
+            lbl.setObjectName("MonoValue")
+            r.addWidget(lbl, 1)
+            rm = QPushButton("×", row_w)
+            rm.setObjectName("SmallIconBtn")
+            rm.setCursor(Qt.CursorShape.PointingHandCursor)
+            rm.clicked.connect(lambda _c=False, s=src: self._on_remove_button_remap(s))
+            r.addWidget(rm)
+            self._remap_rows_layout.addWidget(row_w)
+
+    def _on_add_button_remap(self) -> None:
+        src = int(self.remap_src_combo.currentData())
+        dst = int(self.remap_dst_combo.currentData())
+        if src == dst:
+            self._button_remaps.pop(src, None)
+        else:
+            self._button_remaps[src] = dst
+        self._rebuild_button_remap_rows()
+        self._mark_profile_dirty(True)
+        self._apply_pipeline_to_worker()
+
+    def _on_remove_button_remap(self, src: int) -> None:
+        self._button_remaps.pop(src, None)
+        self._rebuild_button_remap_rows()
+        self._mark_profile_dirty(True)
+        self._apply_pipeline_to_worker()
+
+    def _import_profile_json(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Import Profile JSON", "", "JSON Files (*.json)")
+        if not path:
+            return
+        try:
+            prof = self._profiles.import_profile_from_file(Path(path))
+            self.load_profile_by_name(prof.name)
+            self.show_toast(f"Imported profile '{prof.name}'.", "ok")
+        except Exception as exc:
+            QMessageBox.warning(self, "Import Failed", str(exc))
+
+    def _export_profile_json(self) -> None:
+        name = self._selected_list_profile_name() or self._current_profile_name
+        if not name:
+            return
+        default_file = f"{name.lower().replace(' ', '-')}.json"
+        path, _ = QFileDialog.getSaveFileName(self, "Export Profile JSON", default_file, "JSON Files (*.json)")
+        if not path:
+            return
+        try:
+            self._profiles.export_profile_to_file(name, Path(path))
+            self.show_toast(f"Exported '{name}' to {Path(path).name}.", "ok")
+        except Exception as exc:
+            QMessageBox.warning(self, "Export Failed", str(exc))
+
+    def _on_check_updates(self) -> None:
+        self.check_update_btn.setEnabled(False)
+        self.check_update_btn.setText("Checking...")
+
+        def _fetch() -> None:
+            try:
+                req = urllib.request.Request(
+                    "https://api.github.com/repos/Pefectooo/hybristick-linux/releases/latest",
+                    headers={"User-Agent": f"HybriStick-Linux/{APP_VERSION}"},
+                )
+                with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                tag = str(data.get("tag_name", "")).lstrip("v")
+                if not tag:
+                    self._update_check_sig.emit("Could not read latest release tag.", "warn")
+                elif tag == APP_VERSION:
+                    self._update_check_sig.emit(f"You're up to date (v{APP_VERSION}).", "ok")
+                else:
+                    self._update_check_sig.emit(
+                        f"Update available: v{tag} (you have v{APP_VERSION}) — run git pull && ./install.sh",
+                        "warn",
+                    )
+            except Exception as exc:
+                self._update_check_sig.emit(f"Update check failed: {exc}", "err")
+
+        threading.Thread(target=_fetch, name="hybristick-update-check", daemon=True).start()
+
+    def _on_update_check_result(self, msg: str, level: str) -> None:
+        self.check_update_btn.setEnabled(True)
+        self.check_update_btn.setText("Check for Updates")
+        self.show_toast(msg, level)
 
     def _on_simulated_raw(self, rx: float, ry: float, active: bool) -> None:
         self._sim_active = active
@@ -1711,12 +2203,17 @@ class MainWindow(QMainWindow):
         self._right_cfg = prof.right_stick
         self._right_enabled = prof.right_stick_enabled
         self._stall_cfg = prof.stall_suppressor
+        self._lt_cfg = prof.lt_trigger
+        self._rt_cfg = prof.rt_trigger
+        self._button_remaps = dict(prof.button_remaps)
         self._binding_stall_btn = False
         self._worker.cancel_button_capture()
         self._sync_controls_from_active_stick()
         self._mark_profile_dirty(False)
         self._apply_pipeline_to_worker()
         self._refresh_profile_views(select_name=prof.name)
+        if self.isVisible():
+            self.show_toast(f"Loaded profile '{prof.name}'", "info")
 
     def _selected_list_profile_name(self) -> str:
         item = self.profile_list.currentItem()
@@ -1738,6 +2235,9 @@ class MainWindow(QMainWindow):
             right_stick_enabled=self._right_enabled,
             builtin=builtin,
             stall_suppressor=self._stall_cfg,
+            lt_trigger=self._lt_cfg,
+            rt_trigger=self._rt_cfg,
+            button_remaps=tuple(sorted(self._button_remaps.items())),
         )
 
     def _save_current_profile(self) -> None:
@@ -1930,7 +2430,16 @@ class MainWindow(QMainWindow):
 
         self.visualizer.set_stall_suppressed(snap.stall_suppressed and self._editing_stick == "left")
         self.visualizer.set_macro_suppressed(snap.macro_suppressed and self._editing_stick == "left")
+        self.visualizer.set_peak_reach(snap.peak_lr if self._editing_stick == "left" else snap.peak_rr)
         self.visualizer.set_state(rx, ry, ox, oy)
+
+        lt_pct = int(round(snap.out_lt * 100.0 / 255.0))
+        rt_pct = int(round(snap.out_rt * 100.0 / 255.0))
+        _set_pill_state(
+            self.trig_live_pill,
+            f"LT {lt_pct}% · RT {rt_pct}%",
+            "ok" if (lt_pct > 0 or rt_pct > 0) else "",
+        )
 
         # Plot exact Stage 1 -> Stage 2 curve operating point so the dot rides directly on the curve.
         post_dz_r = compute_post_deadzone_magnitude(rx, ry, cfg)

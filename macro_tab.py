@@ -41,9 +41,9 @@ from PyQt6.QtWidgets import (
 )
 
 from macros.config import ConfigManager as MacroConfigManager
-from macros.engine import MacroEngine
+from macros.engine import MacroEngine, find_hotkey_conflicts
 from macros.keymaps import display_label, normalize_token
-from widgets import SegmentedControl, ToggleSwitch
+from widgets import MacroTimelineWidget, SegmentedControl, ToggleSwitch
 
 
 def _make_section_label(text: str, parent: QWidget | None = None) -> QLabel:
@@ -133,6 +133,8 @@ def _slugify_id(name: str) -> str:
 
 class _StepsEditorWidget(QWidget):
     """Compact editable list of macro steps (`press`, `release`, `delay`, `delay_var`)."""
+
+    stepsChanged = pyqtSignal()
 
     def __init__(
         self,
@@ -258,6 +260,7 @@ class _StepsEditorWidget(QWidget):
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self._rows_container.addWidget(empty)
             self._rows_container.addStretch(1)
+            self.stepsChanged.emit()
             return
 
         for idx, step in enumerate(self._steps):
@@ -340,6 +343,7 @@ class _StepsEditorWidget(QWidget):
             self._rows_container.addWidget(row_w)
 
         self._rows_container.addStretch(1)
+        self.stepsChanged.emit()
 
     def _on_type_changed(self, idx: int, new_type: str) -> None:
         if new_type in ("press", "release"):
@@ -471,8 +475,36 @@ class MacroEditorDialog(QDialog):
         self.s2_rep_lbl = QLabel("Repeat S2", form_card)
         opts_row.addWidget(self.s2_rep_lbl)
 
+        self.auto_boost_toggle = ToggleSwitch(form_card)
+        self.auto_boost_toggle.setChecked(bool((existing or {}).get("auto_boost", False)))
+        opts_row.addWidget(self.auto_boost_toggle)
+        self.auto_boost_lbl = QLabel("Auto-Boost", form_card)
+        opts_row.addWidget(self.auto_boost_lbl)
+
         opts_row.addStretch(1)
         fl.addLayout(opts_row)
+
+        ov_row = QHBoxLayout()
+        ov_row.setSpacing(8)
+        ov_row.addWidget(QLabel("Stick Neutralize", form_card))
+        self.suppress_ov_combo = QComboBox(form_card)
+        for lbl, val in (("Inherit Global", "inherit"), ("Always On", "on"), ("Always Off", "off")):
+            self.suppress_ov_combo.addItem(lbl, val)
+        si = self.suppress_ov_combo.findData(str((existing or {}).get("suppress_stick", "inherit")))
+        if si >= 0:
+            self.suppress_ov_combo.setCurrentIndex(si)
+        ov_row.addWidget(self.suppress_ov_combo, 1)
+
+        ov_row.addWidget(QLabel("Swallow Hotkey", form_card))
+        self.swallow_ov_combo = QComboBox(form_card)
+        for lbl, val in (("Inherit Global", "inherit"), ("Always On", "on"), ("Always Off", "off")):
+            self.swallow_ov_combo.addItem(lbl, val)
+        wi = self.swallow_ov_combo.findData(str((existing or {}).get("swallow_button", "inherit")))
+        if wi >= 0:
+            self.swallow_ov_combo.setCurrentIndex(wi)
+        ov_row.addWidget(self.swallow_ov_combo, 1)
+        fl.addLayout(ov_row)
+
         root.addWidget(form_card)
 
         # Stage 1 & Stage 2 editor container
@@ -494,6 +526,11 @@ class MacroEditorDialog(QDialog):
         s1_init = initial_steps if initial_steps is not None else list((existing or {}).get("stage1") or [])
         self.stage1_editor = _StepsEditorWidget("STAGE 1 STEPS", s1_init, delay_vars, action_keys, self.stages_card)
         sl.addWidget(self.stage1_editor)
+
+        self.timeline = MacroTimelineWidget(self.stages_card)
+        sl.addWidget(self.timeline)
+        self.stage1_editor.stepsChanged.connect(self._refresh_timeline)
+        self._refresh_timeline()
 
         s2_init = list((existing or {}).get("stage2") or [])
         self.stage2_editor = _StepsEditorWidget("STAGE 2 STEPS (2-STAGE)", s2_init, delay_vars, action_keys, self.stages_card)
@@ -561,6 +598,10 @@ class MacroEditorDialog(QDialog):
 
         self._sync_type_visibility()
 
+    def _refresh_timeline(self) -> None:
+        if hasattr(self, "timeline"):
+            self.timeline.set_steps(self.stage1_editor.get_steps(), self._cfg.get_delay_vars())
+
     def _sync_type_visibility(self) -> None:
         mtype = str(self.type_combo.currentData())
         is_cond = mtype == "conditional"
@@ -573,6 +614,8 @@ class MacroEditorDialog(QDialog):
         self.s1_rep_lbl.setVisible(not is_cond)
         self.s2_repeat_toggle.setVisible(is_staged)
         self.s2_rep_lbl.setVisible(is_staged)
+        self.auto_boost_toggle.setVisible(not is_cond)
+        self.auto_boost_lbl.setVisible(not is_cond)
 
     def _on_save(self) -> None:
         name = self.name_edit.text().strip()
@@ -595,6 +638,9 @@ class MacroEditorDialog(QDialog):
             "hotkey": hotkey,
             "type": mtype,
             "humanize": bool(self.humanize_toggle.isChecked()),
+            "auto_boost": bool(self.auto_boost_toggle.isChecked()),
+            "suppress_stick": str(self.suppress_ov_combo.currentData() or "inherit"),
+            "swallow_button": str(self.swallow_ov_combo.currentData() or "inherit"),
             "profile": profile,
         }
 
@@ -1133,6 +1179,7 @@ class MacroTabWidget(QWidget):
 
         delay_vars = self._cfg.get_delay_vars()
         macros = self._cfg.get_macros()
+        conflicts = find_hotkey_conflicts(macros)
         for m in macros:
             mid = str(m.get("id", ""))
             name = str(m.get("name", mid))
@@ -1175,6 +1222,12 @@ class MacroTabWidget(QWidget):
                 top_row.addWidget(_make_macro_badge("REP S2", "flag", card))
             if m.get("humanize"):
                 top_row.addWidget(_make_macro_badge("HUM", "flag", card))
+            if m.get("auto_boost"):
+                top_row.addWidget(_make_macro_badge("BOOST", "flag", card))
+            if mid in conflicts:
+                c_badge = _make_macro_badge("CONFLICT", "warn", card)
+                c_badge.setToolTip("Hotkey conflicts with: " + ", ".join(conflicts[mid]))
+                top_row.addWidget(c_badge)
 
             top_row.addStretch(1)
 
@@ -1474,15 +1527,19 @@ class MacroTabWidget(QWidget):
 
     def _on_macro_toggled(self, macro_id: str, enabled: bool) -> None:
         self._cfg.toggle_macro(macro_id, enabled=bool(enabled))
+        has_hk = False
         for entry in self._macro_cards:
             if entry["id"] == macro_id:
                 entry["enabled"] = bool(enabled)
+                has_hk = bool(entry["hotkey"])
                 card = entry["card"]
                 card.setProperty("enabled", "true" if enabled else "false")
                 card.style().unpolish(card)
                 card.style().polish(card)
                 break
-        if self._filter_mode == "enabled":
+        if has_hk:
+            self._rebuild_library()
+        elif self._filter_mode == "enabled":
             self._apply_library_filter()
 
     def _on_new_macro(self) -> None:

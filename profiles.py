@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
 from typing import Any
 
-from math_engine import StallSuppressorConfig, StickConfig
+from math_engine import StallSuppressorConfig, StickConfig, TriggerConfig
 
 DEFAULT_PROFILE_NAME = "Comp Hybrid (Circle Center + Square Diagonals)"
 
@@ -20,7 +20,7 @@ def _slugify(name: str) -> str:
 
 @dataclass(frozen=True)
 class Profile:
-    """Serializable tuning profile covering left and right thumbsticks."""
+    """Serializable tuning profile covering sticks, triggers, stall suppressor, and button remaps."""
 
     name: str
     description: str
@@ -29,6 +29,9 @@ class Profile:
     right_stick_enabled: bool = False
     builtin: bool = False
     stall_suppressor: StallSuppressorConfig = StallSuppressorConfig()
+    lt_trigger: TriggerConfig = TriggerConfig()
+    rt_trigger: TriggerConfig = TriggerConfig()
+    button_remaps: tuple[tuple[int, int], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -40,6 +43,9 @@ class Profile:
             "left_stick": self.left_stick.to_dict(),
             "right_stick": self.right_stick.to_dict(),
             "stall_suppressor": self.stall_suppressor.to_dict(),
+            "lt_trigger": self.lt_trigger.to_dict(),
+            "rt_trigger": self.rt_trigger.to_dict(),
+            "button_remaps": {str(k): int(v) for k, v in self.button_remaps},
         }
 
     @classmethod
@@ -51,6 +57,16 @@ class Profile:
         left_raw = data.get("left_stick")
         right_raw = data.get("right_stick")
         stall_raw = data.get("stall_suppressor")
+        lt_raw = data.get("lt_trigger")
+        rt_raw = data.get("rt_trigger")
+        remaps_raw = data.get("button_remaps")
+        parsed_remaps: list[tuple[int, int]] = []
+        if isinstance(remaps_raw, dict):
+            for k, v in remaps_raw.items():
+                try:
+                    parsed_remaps.append((int(k), int(v)))
+                except (TypeError, ValueError):
+                    continue
         return cls(
             name=name,
             description=description,
@@ -61,6 +77,9 @@ class Profile:
             stall_suppressor=StallSuppressorConfig.from_dict(
                 stall_raw if isinstance(stall_raw, dict) else None
             ),
+            lt_trigger=TriggerConfig.from_dict(lt_raw if isinstance(lt_raw, dict) else None),
+            rt_trigger=TriggerConfig.from_dict(rt_raw if isinstance(rt_raw, dict) else None),
+            button_remaps=tuple(sorted(parsed_remaps)),
         )
 
 
@@ -252,6 +271,9 @@ class ProfileManager:
             right_stick_enabled=profile.right_stick_enabled,
             builtin=profile.builtin,
             stall_suppressor=profile.stall_suppressor,
+            lt_trigger=profile.lt_trigger,
+            rt_trigger=profile.rt_trigger,
+            button_remaps=profile.button_remaps,
         )
         existing = self._find_path_for_name(clean_name)
         target = existing if existing is not None else self._path_for_new_name(clean_name)
@@ -284,6 +306,9 @@ class ProfileManager:
             right_stick_enabled=old_profile.right_stick_enabled,
             builtin=False,
             stall_suppressor=old_profile.stall_suppressor,
+            lt_trigger=old_profile.lt_trigger,
+            rt_trigger=old_profile.rt_trigger,
+            button_remaps=old_profile.button_remaps,
         )
         new_path = self._path_for_new_name(new_clean)
         tmp = new_path.with_suffix(".json.tmp")
@@ -345,3 +370,38 @@ class ProfileManager:
     def set_default_profile(self, name: str) -> None:
         """Persist the default startup profile name."""
         self.save_settings({"default_profile": name.strip()})
+
+    def export_profile_to_file(self, name: str, dest_path: Path) -> Path:
+        """Export a saved profile to an external shareable JSON file."""
+        prof = self.load_profile(name)
+        out = Path(dest_path)
+        out.write_text(json.dumps(prof.to_dict(), indent=2) + "\n", encoding="utf-8")
+        return out
+
+    def import_profile_from_file(self, src_path: Path) -> Profile:
+        """Import a profile JSON file, avoiding name collisions if needed."""
+        src = Path(src_path)
+        raw = json.loads(src.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("Profile JSON must be an object.")
+        prof = Profile.from_dict(raw, fallback_name=src.stem)
+        name = prof.name
+        if self._find_path_for_name(name) is not None:
+            idx = 2
+            while self._find_path_for_name(f"{name} ({idx})") is not None:
+                idx += 1
+            name = f"{name} ({idx})"
+        imported = Profile(
+            name=name,
+            description=prof.description,
+            left_stick=prof.left_stick,
+            right_stick=prof.right_stick,
+            right_stick_enabled=prof.right_stick_enabled,
+            builtin=False,
+            stall_suppressor=prof.stall_suppressor,
+            lt_trigger=prof.lt_trigger,
+            rt_trigger=prof.rt_trigger,
+            button_remaps=prof.button_remaps,
+        )
+        self.save_profile(imported)
+        return imported

@@ -399,6 +399,41 @@ class TestMathEngine(unittest.TestCase):
         avg_us = (time.perf_counter_ns() - t0) / 1000.0 / n
         self.assertLess(avg_us, 15.0, f"Average processing latency too high: {avg_us:.2f} us")
 
+    def test_calibration_anti_deadzone_and_trigger_tuning(self) -> None:
+        from math_engine import TriggerConfig, process_trigger_value
+
+        # Calibration centers resting drift and expands short outer reach to 1.0
+        cal_cfg = StickConfig(
+            inner_deadzone=0.0,
+            outer_shape="circle",
+            center_offset_x=0.05,
+            center_offset_y=-0.04,
+            outer_reach_x=0.90,
+            outer_reach_y=0.90,
+        )
+        cx, cy = self._proc(cal_cfg, 0.05, -0.04)
+        self.assertAlmostEqual(cx, 0.0, places=6)
+        self.assertAlmostEqual(cy, 0.0, places=6)
+        fx, _ = self._proc(cal_cfg, 0.95, -0.04)
+        self.assertAlmostEqual(fx, 1.0, places=5)
+
+        # Anti-deadzone pushes tiny post-deadzone inputs out to anti_deadzone smoothly
+        adz_cfg = StickConfig(inner_deadzone=0.05, outer_shape="circle", anti_deadzone=0.08)
+        self.assertEqual(self._proc(adz_cfg, 0.04, 0.0), (0.0, 0.0))
+        ax, _ = self._proc(adz_cfg, 0.055, 0.0)
+        self.assertGreaterEqual(ax, 0.08)
+        self.assertLess(ax, 0.12)
+
+        # Trigger tuning: deadzone + hair-trigger
+        raw_t = TriggerConfig()
+        self.assertEqual(process_trigger_value(128, raw_t), 128)
+        dz_t = TriggerConfig(inner_deadzone=0.10, outer_deadzone=0.10)
+        self.assertEqual(process_trigger_value(20, dz_t), 0)
+        self.assertEqual(process_trigger_value(235, dz_t), 255)
+        hair_t = TriggerConfig(hair_trigger=True, hair_threshold=0.20)
+        self.assertEqual(process_trigger_value(40, hair_t), 0)
+        self.assertEqual(process_trigger_value(60, hair_t), 255)
+
 
 if __name__ == "__main__":
     unittest.main()

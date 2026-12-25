@@ -564,6 +564,8 @@ class StickVisualizerWidget(QWidget):
         self._out_y = 0.0
         self._stall_suppressed = False
         self._macro_suppressed = False
+        self._show_ghost = False
+        self._peak_reach = 0.0
         self._trail: deque[tuple[float, float]] = deque(maxlen=22)
 
         self._dragging = False
@@ -629,6 +631,18 @@ class StickVisualizerWidget(QWidget):
         if bool(suppressed) != self._macro_suppressed:
             self._macro_suppressed = bool(suppressed)
             self.update()
+
+    def set_show_ghost(self, show: bool) -> None:
+        if bool(show) != self._show_ghost:
+            self._show_ghost = bool(show)
+            self.update()
+
+    def set_peak_reach(self, peak_r: float) -> None:
+        clamped = max(0.0, min(1.42, float(peak_r)))
+        if abs(clamped - self._peak_reach) > 0.002:
+            self._peak_reach = clamped
+            if self._show_ghost:
+                self.update()
 
     def set_state(self, raw_x: float, raw_y: float, out_x: float, out_y: float) -> None:
         moved = (
@@ -790,6 +804,23 @@ class StickVisualizerWidget(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(QColor("#FF2E4C"), 2.0))
             p.drawPath(self._outer_path)
+
+        # Optional Ghost Reference & Peak Physical Reach overlay.
+        if self._show_ghost:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(0, 229, 255, 115), 1.3, Qt.PenStyle.DashLine))
+            p.drawEllipse(center, half, half)
+            if self._peak_reach > 0.05:
+                pr = min(1.0, self._peak_reach) * half
+                p.setPen(QPen(QColor(255, 182, 71, 185), 1.5, Qt.PenStyle.DotLine))
+                p.drawEllipse(center, pr, pr)
+                p.setFont(QFont("JetBrains Mono", 7, QFont.Weight.Bold))
+                p.setPen(QColor("#FFB647"))
+                p.drawText(
+                    QRectF(rect.left() + 4, rect.bottom() - 16, 110, 14),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    f"PEAK {self._peak_reach:.2f}",
+                )
 
         # Axial cross snap strips (for Cross or Hybrid inner deadzone).
         if self._axial_hw > 1e-4:
@@ -1183,3 +1214,136 @@ class ResponseCurveWidget(QWidget):
 
 def reset_curve_points() -> tuple[tuple[float, float], ...]:
     return DEFAULT_CURVE_POINTS
+
+
+class MacroTimelineWidget(QWidget):
+    """Compact horizontal Gantt-style timing preview for macro step sequences."""
+
+    _LANE_COLORS = (
+        QColor("#FF2E4C"),
+        QColor("#00E5FF"),
+        QColor("#36E080"),
+        QColor("#FFB647"),
+        QColor("#C4A6FF"),
+        QColor("#FF7A59"),
+    )
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setMinimumHeight(76)
+        self.setMaximumHeight(118)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._lanes: list[tuple[str, list[tuple[float, float]]]] = []
+        self._total_ms: float = 0.0
+
+    def set_steps(self, steps: list[dict], delay_vars: dict[str, float] | None = None) -> None:
+        dvars = delay_vars or {}
+        t = 0.0
+        open_press: dict[str, float] = {}
+        intervals: dict[str, list[tuple[float, float]]] = {}
+        order: list[str] = []
+
+        for s in steps or []:
+            st = s.get("type")
+            if st == "press":
+                k = str(s.get("key", "")).strip()
+                if k:
+                    if k not in intervals:
+                        intervals[k] = []
+                        order.append(k)
+                    if k not in open_press:
+                        open_press[k] = t
+            elif st == "release":
+                k = str(s.get("key", "")).strip()
+                if k and k in open_press:
+                    start = open_press.pop(k)
+                    intervals[k].append((start, max(start + 1.0, t)))
+            elif st == "delay":
+                t += max(0.0, float(s.get("ms", 0) or 0))
+            elif st == "delay_var":
+                vn = str(s.get("var", ""))
+                t += max(0.0, float(dvars.get(vn, s.get("default_ms", 0) or 0)))
+
+        for k, start in open_press.items():
+            intervals[k].append((start, max(start + 1.0, t)))
+
+        self._lanes = [(k, intervals[k]) for k in order[:6]]
+        self._total_ms = max(1.0, t)
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = float(self.width()), float(self.height())
+        p.setPen(QPen(QColor("#232734"), 1.0))
+        p.setBrush(COLOR_SURFACE)
+        p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 8, 8)
+
+        if not self._lanes:
+            p.setFont(QFont("JetBrains Mono", 8))
+            p.setPen(COLOR_MUTED)
+            p.drawText(QRectF(0, 0, w, h), Qt.AlignmentFlag.AlignCenter, "Timeline preview (add steps to visualize)")
+            p.end()
+            return
+
+        label_w = 96.0
+        pad_r = 12.0
+        pad_t = 8.0
+        pad_b = 18.0
+        plot_w = max(40.0, w - label_w - pad_r)
+        plot_h = max(20.0, h - pad_t - pad_b)
+        row_h = plot_h / float(len(self._lanes))
+
+        # Subtle vertical grid ticks (0%, 25%, 50%, 75%, 100%)
+        p.setFont(QFont("JetBrains Mono", 7))
+        for frac in (0.0, 0.25, 0.50, 0.75, 1.0):
+            gx = label_w + frac * plot_w
+            p.setPen(QPen(QColor("#1D2230"), 1.0))
+            p.drawLine(QPointF(gx, pad_t), QPointF(gx, h - pad_b))
+            p.setPen(QColor("#69728C"))
+            ms_lbl = f"{self._total_ms * frac:.0f}ms"
+            p.drawText(QRectF(gx - 22, h - pad_b + 2, 44, 13), Qt.AlignmentFlag.AlignCenter, ms_lbl)
+
+        # Draw each key lane
+        p.setFont(QFont("JetBrains Mono", 7, QFont.Weight.Bold))
+        for idx, (kname, spans) in enumerate(self._lanes):
+            y0 = pad_t + idx * row_h
+            col = self._LANE_COLORS[idx % len(self._LANE_COLORS)]
+            p.setPen(QColor("#B6BFD6"))
+            short = kname if len(kname) <= 13 else kname[:12] + "…"
+            p.drawText(QRectF(6, y0, label_w - 10, row_h), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, short)
+            bar_h = max(4.0, min(11.0, row_h - 4.0))
+            by = y0 + (row_h - bar_h) * 0.5
+            for s_ms, e_ms in spans:
+                x1 = label_w + (s_ms / self._total_ms) * plot_w
+                x2 = label_w + (e_ms / self._total_ms) * plot_w
+                bw = max(3.0, x2 - x1)
+                fill = QColor(col)
+                fill.setAlpha(185)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(fill)
+                p.drawRoundedRect(QRectF(x1, by, bw, bar_h), 3.0, 3.0)
+        p.end()
+
+
+class ToastBanner(QFrame):
+    """Subtle non-blocking in-app notification banner."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("ToastBanner")
+        self.setVisible(False)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 6, 12, 6)
+        lay.setSpacing(8)
+        self._lbl = QLabel("", self)
+        self._lbl.setObjectName("ControlLabel")
+        self._lbl.setWordWrap(True)
+        lay.addWidget(self._lbl, 1)
+
+    def show_message(self, text: str, level: str = "info") -> None:
+        self._lbl.setText(text)
+        self.setProperty("level", level)
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.setVisible(True)

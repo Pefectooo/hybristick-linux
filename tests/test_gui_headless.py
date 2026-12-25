@@ -174,6 +174,18 @@ class TestGuiHeadless(unittest.TestCase):
             win._on_curve_points_dragged(((0.25, 0.18), (0.50, 0.50), (0.75, 0.86)))
             self.assertEqual(win._right_cfg.curve_mode, "custom")
 
+            # Exercise Ghost overlay, Mini Mode toggle, and Toast banner
+            win.ghost_btn.setChecked(True)
+            self.assertTrue(win.reset_peak_btn.isVisible())
+            win.mini_btn.setChecked(True)
+            self._pump(4)
+            self.assertFalse(win._right_panel.isVisible())
+            win.mini_btn.setChecked(False)
+            self._pump(4)
+            self.assertTrue(win._right_panel.isVisible())
+            win.show_toast("Test toast", "ok")
+            self.assertTrue(win.toast_banner.isVisible())
+
             macro_engine.stop_all_macros()
             win.quit_application()
             worker.close_fds()

@@ -110,6 +110,11 @@ class StickConfig:
     curve_mode: str = "power"
     curve_exponent: float = 1.0
     curve_points: tuple[tuple[float, float], ...] = DEFAULT_CURVE_POINTS
+    anti_deadzone: float = 0.0
+    center_offset_x: float = 0.0
+    center_offset_y: float = 0.0
+    outer_reach_x: float = 1.0
+    outer_reach_y: float = 1.0
 
     _tan_h: float = field(init=False, repr=False, compare=False)
     _tan_h_outer: float = field(init=False, repr=False, compare=False)
@@ -128,6 +133,10 @@ class StickConfig:
     _inv_sq_w: float = field(init=False, repr=False, compare=False)
     _is_linear_power: bool = field(init=False, repr=False, compare=False)
     _has_smoothing: bool = field(init=False, repr=False, compare=False)
+    _has_calibration: bool = field(init=False, repr=False, compare=False)
+    _inv_reach_x: float = field(init=False, repr=False, compare=False)
+    _inv_reach_y: float = field(init=False, repr=False, compare=False)
+    _anti_dz: float = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         h_deg = _clamp(self.cardinal_snap_h_deg, 0.0, 15.0)
@@ -187,6 +196,15 @@ class StickConfig:
             self.curve_mode == "power" and abs(self.curve_exponent - 1.0) < 1e-6
         )
         has_smoothing = self.center_smoothing > 1e-6 or self.outer_smoothing > 1e-6
+        rx_cal = _clamp(self.outer_reach_x, 0.70, 1.10)
+        ry_cal = _clamp(self.outer_reach_y, 0.70, 1.10)
+        has_cal = (
+            abs(self.center_offset_x) > 1e-5
+            or abs(self.center_offset_y) > 1e-5
+            or abs(rx_cal - 1.0) > 1e-5
+            or abs(ry_cal - 1.0) > 1e-5
+        )
+        anti_dz = _clamp(self.anti_deadzone, 0.0, 0.25)
 
         object.__setattr__(self, "_tan_h", tan_h)
         object.__setattr__(self, "_tan_h_outer", tan_h_outer)
@@ -205,6 +223,10 @@ class StickConfig:
         object.__setattr__(self, "_inv_sq_w", inv_sq_w)
         object.__setattr__(self, "_is_linear_power", is_linear_power)
         object.__setattr__(self, "_has_smoothing", has_smoothing)
+        object.__setattr__(self, "_has_calibration", has_cal)
+        object.__setattr__(self, "_inv_reach_x", 1.0 / rx_cal)
+        object.__setattr__(self, "_inv_reach_y", 1.0 / ry_cal)
+        object.__setattr__(self, "_anti_dz", anti_dz)
 
     def effective_inner_blend(self) -> float:
         """Return effective axial blend in [0.0, 1.0] for the active inner shape mode."""
@@ -231,6 +253,11 @@ class StickConfig:
             "curve_mode": self.curve_mode,
             "curve_exponent": round(self.curve_exponent, 4),
             "curve_points": [[round(x, 4), round(y, 4)] for x, y in self.curve_points],
+            "anti_deadzone": round(self.anti_deadzone, 4),
+            "center_offset_x": round(self.center_offset_x, 4),
+            "center_offset_y": round(self.center_offset_y, 4),
+            "outer_reach_x": round(self.outer_reach_x, 4),
+            "outer_reach_y": round(self.outer_reach_y, 4),
         }
 
     @classmethod
@@ -280,6 +307,11 @@ class StickConfig:
             curve_mode=curve_mode,
             curve_exponent=_f("curve_exponent", 1.0, 0.25, 3.00),
             curve_points=sanitize_curve_points(data.get("curve_points")),
+            anti_deadzone=_f("anti_deadzone", 0.0, 0.0, 0.25),
+            center_offset_x=_f("center_offset_x", 0.0, -0.25, 0.25),
+            center_offset_y=_f("center_offset_y", 0.0, -0.25, 0.25),
+            outer_reach_x=_f("outer_reach_x", 1.0, 0.70, 1.10),
+            outer_reach_y=_f("outer_reach_y", 1.0, 0.70, 1.10),
         )
 
 
@@ -481,6 +513,89 @@ class StallSuppressorConfig:
 
 
 @dataclass(frozen=True)
+class TriggerConfig:
+    """Configuration for analog trigger deadzone, hair-trigger, and curve tuning."""
+
+    inner_deadzone: float = 0.0
+    outer_deadzone: float = 0.0
+    hair_trigger: bool = False
+    hair_threshold: float = 0.15
+    curve_exponent: float = 1.0
+
+    _is_raw: bool = field(init=False, repr=False, compare=False)
+    _in_dz: float = field(init=False, repr=False, compare=False)
+    _inv_span: float = field(init=False, repr=False, compare=False)
+    _hair_thresh: float = field(init=False, repr=False, compare=False)
+    _exp: float = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        in_dz = _clamp(self.inner_deadzone, 0.0, 0.45)
+        out_dz = _clamp(self.outer_deadzone, 0.0, 0.45)
+        span = max(0.05, 1.0 - in_dz - out_dz)
+        hair_t = _clamp(self.hair_threshold, 0.02, 0.90)
+        exp = _clamp(self.curve_exponent, 0.25, 3.00)
+        is_raw = (
+            in_dz <= 1e-6
+            and out_dz <= 1e-6
+            and not self.hair_trigger
+            and abs(exp - 1.0) < 1e-6
+        )
+        object.__setattr__(self, "_is_raw", is_raw)
+        object.__setattr__(self, "_in_dz", in_dz)
+        object.__setattr__(self, "_inv_span", 1.0 / span)
+        object.__setattr__(self, "_hair_thresh", hair_t)
+        object.__setattr__(self, "_exp", exp)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "inner_deadzone": round(self.inner_deadzone, 4),
+            "outer_deadzone": round(self.outer_deadzone, 4),
+            "hair_trigger": bool(self.hair_trigger),
+            "hair_threshold": round(self.hair_threshold, 4),
+            "curve_exponent": round(self.curve_exponent, 4),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> TriggerConfig:
+        if not isinstance(data, dict):
+            return cls()
+
+        def _f(key: str, default: float, lo: float, hi: float) -> float:
+            try:
+                v = float(data.get(key, default))
+            except (TypeError, ValueError):
+                return default
+            return _clamp(v, lo, hi) if math.isfinite(v) else default
+
+        return cls(
+            inner_deadzone=_f("inner_deadzone", 0.0, 0.0, 0.45),
+            outer_deadzone=_f("outer_deadzone", 0.0, 0.0, 0.45),
+            hair_trigger=bool(data.get("hair_trigger", False)),
+            hair_threshold=_f("hair_threshold", 0.15, 0.02, 0.90),
+            curve_exponent=_f("curve_exponent", 1.0, 0.25, 3.00),
+        )
+
+
+def process_trigger_value(raw_0_255: int, cfg: TriggerConfig) -> int:
+    """Process normalized [0, 255] trigger value through deadzone, hair-trigger, and curve."""
+    if cfg._is_raw:
+        return 0 if raw_0_255 <= 0 else (255 if raw_0_255 >= 255 else raw_0_255)
+    norm = raw_0_255 * (1.0 / 255.0)
+    if norm <= cfg._in_dz:
+        return 0
+    if cfg.hair_trigger:
+        return 255 if norm >= cfg._hair_thresh else 0
+    scaled = (norm - cfg._in_dz) * cfg._inv_span
+    if scaled <= 0.0:
+        return 0
+    if scaled >= 1.0:
+        return 255
+    if abs(cfg._exp - 1.0) >= 1e-6:
+        scaled = scaled ** cfg._exp
+    return int(round(scaled * 255.0))
+
+
+@dataclass(frozen=True)
 class PipelineConfig:
     """Immutable dual-stick runtime config with precompiled curve lookup tables."""
 
@@ -490,6 +605,13 @@ class PipelineConfig:
     left_lut: tuple[float, ...]
     right_lut: tuple[float, ...]
     stall_suppressor: StallSuppressorConfig = StallSuppressorConfig()
+    lt_trigger: TriggerConfig = TriggerConfig()
+    rt_trigger: TriggerConfig = TriggerConfig()
+    button_remaps: tuple[tuple[int, int], ...] = ()
+    _remap_dict: dict[int, int] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "_remap_dict", dict(self.button_remaps))
 
     @classmethod
     def build(
@@ -498,9 +620,20 @@ class PipelineConfig:
         right: StickConfig | None = None,
         right_stick_enabled: bool = False,
         stall_suppressor: StallSuppressorConfig | None = None,
+        lt_trigger: TriggerConfig | None = None,
+        rt_trigger: TriggerConfig | None = None,
+        button_remaps: dict[int, int] | tuple[tuple[int, int], ...] | None = None,
     ) -> PipelineConfig:
         r_cfg = right if right is not None else StickConfig()
         s_cfg = stall_suppressor if stall_suppressor is not None else StallSuppressorConfig()
+        lt_cfg = lt_trigger if lt_trigger is not None else TriggerConfig()
+        rt_cfg = rt_trigger if rt_trigger is not None else TriggerConfig()
+        if isinstance(button_remaps, dict):
+            remaps = tuple(sorted((int(k), int(v)) for k, v in button_remaps.items()))
+        elif isinstance(button_remaps, (tuple, list)):
+            remaps = tuple(sorted((int(k), int(v)) for k, v in button_remaps))
+        else:
+            remaps = ()
         return cls(
             left=left,
             right=r_cfg,
@@ -508,6 +641,9 @@ class PipelineConfig:
             left_lut=build_curve_lut(left),
             right_lut=build_curve_lut(r_cfg),
             stall_suppressor=s_cfg,
+            lt_trigger=lt_cfg,
+            rt_trigger=rt_cfg,
+            button_remaps=remaps,
         )
 
 
@@ -617,6 +753,19 @@ class StickProcessor:
         x = rx
         y = ry
 
+        # Stage 0: Optional center-drift & outer-reach calibration (bypassed at defaults).
+        if cfg._has_calibration:
+            x = (x - cfg.center_offset_x) * cfg._inv_reach_x
+            y = (y - cfg.center_offset_y) * cfg._inv_reach_y
+            if x < -1.0:
+                x = -1.0
+            elif x > 1.0:
+                x = 1.0
+            if y < -1.0:
+                y = -1.0
+            elif y > 1.0:
+                y = 1.0
+
         # Stage 1: Inner deadzone shaping (exact zero-jump Circle / Cross / Hybrid).
         if cfg.inner_deadzone > 1e-6:
             dz_a = cfg._dz_a
@@ -663,6 +812,14 @@ class StickProcessor:
             x *= s
             y *= s
             r = r_curved
+
+        # Stage 2.5: Anti-deadzone (compensates in-game minimum deadzone without jump).
+        if r > 1e-9 and cfg._anti_dz > 1e-6:
+            r_anti = cfg._anti_dz + r * (1.0 - cfg._anti_dz)
+            s_a = r_anti / r
+            x *= s_a
+            y *= s_a
+            r = r_anti
 
         # Stage 3: Rim-weighted diagonal stability around 45 degrees.
         if cfg.diagonal_stability > 1e-6 and r > 0.50:

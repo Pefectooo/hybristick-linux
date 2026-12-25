@@ -20,6 +20,7 @@ from gui import MainWindow, load_stylesheet
 from input_worker import InputWorker
 from macros.config import ConfigManager as MacroConfigManager
 from macros.engine import MacroEngine
+from macros.kbm_listener import GlobalKbmListener
 from macros.sound import SoundCues
 from macros.uinput_out import create_virtual_input
 from macros.window_detect import ActiveProfileDetector
@@ -98,10 +99,12 @@ def main(argv: list[str] | None = None) -> int:
         should_swallow=macro_engine.should_swallow_gamepad_token,
         should_pre_suppress=macro_engine.should_pre_suppress_stick,
     )
+    kbm_listener = GlobalKbmListener(macro_engine.handle_key_event)
 
     # Guarantee physical controller ungrab & macro key release on exit, signals, or crash.
     def _cleanup() -> None:
         try:
+            kbm_listener.stop()
             profile_detector.stop()
             macro_engine.stop_all_macros()
             virtual_kbm.close()
@@ -150,6 +153,7 @@ def main(argv: list[str] | None = None) -> int:
     if window.macro_tab is not None:
         macro_event_sink.append(window.macro_tab.handle_engine_event)
 
+    kbm_listener.start()
     profile_detector.start()
     worker.start()
 

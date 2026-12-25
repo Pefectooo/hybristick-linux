@@ -154,6 +154,33 @@ QLabel#MacroBadge[kind="flag"] {
     color: #5EE89A;
 }
 
+QLabel#MacroBadge[kind="warn"] {
+    background-color: rgba(255, 168, 38, 0.16);
+    border-color: rgba(255, 168, 38, 0.50);
+    color: #FFB647;
+}
+
+QFrame#ToastBanner {
+    background-color: #161A26;
+    border: 1px solid #2D354A;
+    border-radius: 9px;
+}
+
+QFrame#ToastBanner[level="ok"] {
+    background-color: rgba(46, 213, 115, 0.12);
+    border-color: rgba(46, 213, 115, 0.45);
+}
+
+QFrame#ToastBanner[level="warn"] {
+    background-color: rgba(255, 168, 38, 0.14);
+    border-color: rgba(255, 168, 38, 0.48);
+}
+
+QFrame#ToastBanner[level="err"] {
+    background-color: rgba(255, 46, 76, 0.14);
+    border-color: rgba(255, 46, 76, 0.48);
+}
+
 QLabel#MonoValue {
     font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
     font-size: 12px;
