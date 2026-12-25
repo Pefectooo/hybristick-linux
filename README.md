@@ -21,7 +21,7 @@ Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible wi
 ## Complete Feature & Function Reference
 
 ### 1. Header Bar & System Tray
-- **Controller Selector, Hotplug, Mini Mode & Status Dot:** Scans `/dev/input/event*` (automatically filtering out its own virtual devices and non-gamepad motion/touchpad nodes) and watches `/dev/input/event*` for controller plug/unplug events. Header includes a **`v1.2.0`** version badge, a **`Mini`** button to collapse into an always-on-top compact telemetry monitor, and a live status dot (green = grabbed, amber = connected/shared, cyan = paused, red = disconnected). Window size, position, and last active tab are persisted automatically.
+- **Controller Selector, Hotplug, Mini Mode & Status Dot:** Scans `/dev/input/event*` (automatically filtering out its own virtual devices and non-gamepad motion/touchpad nodes) and watches `/dev/input/event*` for controller plug/unplug events. Header includes a **`v1.3.0`** version badge, a **`Mini`** button to collapse into an always-on-top compact telemetry monitor, and a live status dot (green = grabbed, amber = connected/shared, cyan = paused, red = disconnected). Window size, position, and last active tab are persisted automatically.
 - **In-App Toast Notifications:** Non-blocking toast banner for profile switches, saves, imports/exports, calibration results, autostart changes, and update checks.
 - **Profile Quick-Switcher:** Instantly swap between saved JSON profiles from the header bar or system tray menu.
 - **Master `ACTIVE / GRABBED` Toggle:** Enables/pauses virtual processing and immediately grabs or ungrabs the physical controller.
@@ -30,6 +30,7 @@ Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible wi
 ### 2. Live 2D Stick Visualizer & Telemetry
 - **Antialiased `QPainter` Canvas:** Renders the radar grid, 45° diagonal guides, central inner deadzone polygon (+ axial snap strips when enabled), outer hybrid boundary curve, shaded diagonal boost zone, rim-level cardinal snap wedges (computed from exact post-deadzone magnitude), live `MACRO: <Name>` / `MACRO LOCK` / `STALL LOCK` indicator pills, optional **`Ghost` / Peak Physical Reach** overlay (with `Reset Peak`), raw physical stick position (cyan dot), and processed output (glowing crimson dot with fading motion trail).
 - **Live Trigger & Button Monitor Strip:** Compact dual-layer `LT`/`RT` bars (raw vs output + hair-trigger threshold tick) and live glowing button pills (`A`, `B`, `X`, `Y`, `LB`, `RB`, `L3`, `R3`, `DPAD`) directly beneath the visualizer.
+- **Stick Circularity & Health Diagnostics (`Diag`):** 72-sector 360° perimeter circularity test (Gamepad-Tester style average error %), resting center drift readout, and Min / Avg / Max polling rate stability monitor.
 - **Interactive Preview:** Drag inside the visualizer with the left mouse button to preview curves and boundaries without a controller attached. Right-click to pin/clear a test point.
 - **Left / Right Stick Selector:** Tune the Left Stick independently, and optionally enable processing for the Right Stick (when disabled, the Right Stick passes straight through unmodified).
 - **Live Telemetry Strip:** Real-time tabular monospace readouts for `RAW X/Y`, `OUT X/Y`, `MAGNITUDE`, `POLLING (Hz)`, and `LATENCY (µs)`.
@@ -93,7 +94,7 @@ Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible wi
 ### 6. Tab: `Macros` (Integrated KBM Macro Suite)
 Shares the single `EVIOCGRAB` controller connection (bridging `EV_KEY` buttons and Xbox `ABS_HAT0X` / `ABS_HAT0Y` D-pad hats) **and** runs a lightweight global `evdev` keyboard/mouse listener (`macros/kbm_listener.py`) so both gamepad and keyboard hotkeys work globally in-game on Wayland and X11.
 
-- **Header Controls:** Master `Enable Macros` toggle, `RL Focus Only` toggle (default OFF for reliable Wayland/Proton/Heroic operation; enable to restrict macros to active Rocket League window detection), live **`Record`** button (captures real-time keyboard input sequences with a live step counter straight into the editor), **`+ New`** macro button, **`Stop All`** emergency stop, and live `KBM UINPUT` / `MOCK KBM` + `ACTIVE` / `PAUSED` pills.
+- **Header Controls:** Master `Enable Macros` toggle, `RL Focus Only` toggle (default OFF for reliable Wayland/Proton/Heroic operation; enable to restrict macros to active Rocket League window detection), one-click **`Speedflip Check`** readiness wizard (verifies & auto-fixes Exclusive Grab, RT Hair-Trigger, Stick Neutralize, Button Swallow, Auto-Boost, and Auto-Drift), live **`Record`** button (captures real-time keyboard input sequences with a live step counter straight into the editor), **`+ New`** macro button, **`Stop All`** emergency stop, and live `KBM UINPUT` / `MOCK KBM` + `ACTIVE` / `PAUSED` pills.
 - **Sub-tab: `Library` (24 Built-in Macros + Full CRUD):**
   - Filter bar (`All`, `Simple`, `2-Stage`, `Cond.`, `On`) and instant search box (filters card visibility in place with zero widget rebuild lag).
   - Supports all 3 macro types:
@@ -119,7 +120,7 @@ Shares the single `EVIOCGRAB` controller connection (bridging `EV_KEY` buttons a
   1. `Raw Default`
   2. `Comp Hybrid (Circle Center + Square Diagonals)` (default)
   3. `Freestyle Aggressive`
-- Application Settings: `Minimize to System Tray on Close`, **`Start Minimized on Login (Autostart)`**, and one-click **`Check for Updates`** against GitHub Releases.
+- Application Settings: `Minimize to System Tray on Close`, **`Start Minimized on Login (Autostart)`**, **`Auto-Switch Profiles by Focused Game`** (per-profile `Linked Game Match` pattern for Hyprland/Sway/KDE/X11), **`In-Game Profile Cycle Hotkey`** (gamepad combo or keyboard key with audio/toast cue), and **`Updates & Changelog`** (per-version release notes viewer + safe one-click self-updater).
 
 ---
 

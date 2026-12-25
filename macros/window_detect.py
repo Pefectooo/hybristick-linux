@@ -12,6 +12,18 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set
 
 
+def match_window_pattern(win_text: str, pattern: str) -> bool:
+    """Return True if any comma-separated token in `pattern` matches `win_text` (case-insensitive)."""
+    if not win_text or not pattern:
+        return False
+    haystack = win_text.lower()
+    for part in pattern.split(","):
+        needle = part.strip().lower()
+        if needle and needle in haystack:
+            return True
+    return False
+
+
 class ActiveProfileDetector:
     """Polls running processes & focused window to activate matching profiles."""
 
@@ -46,6 +58,12 @@ class ActiveProfileDetector:
         self._stop_event.set()
         if self._thread:
             self._thread.join(timeout=2.0)
+
+    def get_focused_window_text(self) -> str:
+        """Public helper returning lowercased focused window title/class on Linux."""
+        if sys.platform != "linux":
+            return ""
+        return self._active_window_text()
 
     def _active_window_text(self) -> str:
         """Return lowercased window class/title from whichever Linux compositor tool exists."""

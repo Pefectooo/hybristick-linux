@@ -111,10 +111,17 @@ class TestProfiles(unittest.TestCase):
                     active_while_held=True,
                     swallow_button=True,
                 ),
+                match_window="rocketleague, rocket league",
             )
             mgr.save_profile(stall_prof)
             loaded_stall = mgr.load_profile("Heli Stall Profile")
             self.assertEqual(loaded_stall.stall_suppressor, stall_prof.stall_suppressor)
+            self.assertEqual(loaded_stall.match_window, "rocketleague, rocket league")
+
+            from macros.window_detect import match_window_pattern
+
+            self.assertTrue(match_window_pattern("Rocket League (64-bit, DX11)", loaded_stall.match_window))
+            self.assertFalse(match_window_pattern("Firefox Browser", loaded_stall.match_window))
 
             # Export / import round-trip with triggers and button remaps
             from math_engine import TriggerConfig

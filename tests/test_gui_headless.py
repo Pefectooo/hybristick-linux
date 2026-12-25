@@ -209,6 +209,46 @@ class TestGuiHeadless(unittest.TestCase):
             self.assertAlmostEqual(win._left_cfg.inner_deadzone, orig_dz, places=2)
             self.assertFalse(win.btn_prof_revert.isEnabled())
 
+            # Exercise v1.3.0 Circularity Diagnostics, Profile Cycle, Speedflip Check, and Per-Version Changelog
+            win.diag_btn.setChecked(True)
+            self.assertTrue(win.diag_bar.isVisible())
+            win.visualizer.set_state(1.0, 0.0, 1.0, 0.0)
+            win.visualizer.set_state(0.0, 0.90, 0.0, 0.90)
+            err_pct, cov = win.visualizer.get_circularity_stats()
+            self.assertEqual(cov, 2)
+            self.assertAlmostEqual(err_pct, 5.0, places=1)
+            win._on_reset_diag()
+            self.assertEqual(win.visualizer.get_circularity_stats(), (0.0, 0))
+            win.diag_btn.setChecked(False)
+
+            prev_prof = win._current_profile_name
+            nxt_prof = win.cycle_next_profile()
+            self.assertNotEqual(nxt_prof, prev_prof)
+
+            from dialogs import ReleaseUpdatesDialog, SpeedflipReadinessDialog
+
+            sf_dlg = SpeedflipReadinessDialog(
+                get_checks=win._get_speedflip_checks,
+                on_fix_all=win._apply_speedflip_fix_all,
+                parent=win,
+            )
+            sf_dlg._handle_fix_all()
+            checks_after = sf_dlg.refresh_checks()
+            self.assertTrue(all(ok for _, _, ok in checks_after))
+            sf_dlg.close()
+
+            mock_releases = [
+                {"tag_name": "v1.3.0", "name": "v1.3.0", "body": "Only v1.3.0 changes", "published_at": "2026-12-25T12:00:00Z"},
+                {"tag_name": "v1.2.0", "name": "v1.2.0", "body": "Only v1.2.0 changes", "published_at": "2026-12-25T11:00:00Z"},
+            ]
+            upd_dlg = ReleaseUpdatesDialog("1.3.0", initial_releases=mock_releases, parent=win)
+            self.assertIn("Only v1.3.0 changes", upd_dlg.notes_view.toPlainText())
+            self.assertNotIn("Only v1.2.0 changes", upd_dlg.notes_view.toPlainText())
+            upd_dlg.version_combo.setCurrentIndex(1)
+            self.assertIn("Only v1.2.0 changes", upd_dlg.notes_view.toPlainText())
+            self.assertNotIn("Only v1.3.0 changes", upd_dlg.notes_view.toPlainText())
+            upd_dlg.close()
+
             macro_engine.stop_all_macros()
             win.quit_application()
             worker.close_fds()

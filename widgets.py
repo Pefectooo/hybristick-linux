@@ -567,6 +567,8 @@ class StickVisualizerWidget(QWidget):
         self._active_macro_name = ""
         self._show_ghost = False
         self._peak_reach = 0.0
+        self._circ_mode = False
+        self._circ_sectors: list[float] = [0.0] * 72
         self._trail: deque[tuple[float, float]] = deque(maxlen=22)
 
         self._dragging = False
@@ -652,6 +654,24 @@ class StickVisualizerWidget(QWidget):
             if self._show_ghost:
                 self.update()
 
+    def set_circularity_mode(self, enabled: bool) -> None:
+        want = bool(enabled)
+        if want != self._circ_mode:
+            self._circ_mode = want
+            self.update()
+
+    def reset_circularity(self) -> None:
+        self._circ_sectors = [0.0] * 72
+        self.update()
+
+    def get_circularity_stats(self) -> tuple[float, int]:
+        """Return (avg_error_pct, covered_sectors) across the 72 5-degree perimeter sectors."""
+        covered = [r for r in self._circ_sectors if r > 0.0]
+        if not covered:
+            return (0.0, 0)
+        avg_err = sum(abs(r - 1.0) for r in covered) / float(len(covered)) * 100.0
+        return (avg_err, len(covered))
+
     def set_state(self, raw_x: float, raw_y: float, out_x: float, out_y: float) -> None:
         moved = (
             abs(raw_x - self._raw_x) > 1e-4
@@ -663,6 +683,15 @@ class StickVisualizerWidget(QWidget):
         self._raw_y = raw_y
         self._out_x = out_x
         self._out_y = out_y
+
+        if self._circ_mode:
+            raw_r = math.hypot(raw_x, raw_y)
+            if raw_r >= 0.55:
+                ang = math.degrees(math.atan2(raw_y, raw_x)) % 360.0
+                idx = int(ang / 5.0) % 72
+                if raw_r > self._circ_sectors[idx]:
+                    self._circ_sectors[idx] = min(1.42, raw_r)
+                    moved = True
 
         trail_changed = False
         # Update trail smoothly so it fades when returning to rest.
@@ -781,6 +810,20 @@ class StickVisualizerWidget(QWidget):
             p.drawEllipse(center, r, r)
         p.setPen(QPen(QColor("#2C3346"), 1.2, Qt.PenStyle.DashLine))
         p.drawEllipse(center, half, half)
+
+        # Circularity test polar trace (72 perimeter sectors, green near 1.00, amber if error > 6%).
+        if self._circ_mode:
+            for idx, r_val in enumerate(self._circ_sectors):
+                if r_val <= 0.0:
+                    continue
+                ang_rad = math.radians(idx * 5.0 + 2.5)
+                px = center.x() + math.cos(ang_rad) * r_val * half
+                py = center.y() - math.sin(ang_rad) * r_val * half
+                err = abs(r_val - 1.0)
+                col = QColor(54, 224, 128, 210) if err <= 0.06 else QColor(255, 182, 71, 220)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(col)
+                p.drawEllipse(QPointF(px, py), 3.0, 3.0)
 
         # Axes crosshairs & faint cyan 45° diagonal guides.
         p.setPen(QPen(QColor("#252C3D"), 1.0))

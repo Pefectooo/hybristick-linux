@@ -20,6 +20,7 @@ from PyQt6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
@@ -42,7 +43,10 @@ from input_worker import (
     button_code_name,
     list_gamepads,
 )
+from dialogs import ReleaseUpdatesDialog, SpeedflipReadinessDialog
 from macros.config import sync_autostart_entry
+from macros.keymaps import display_label as macro_display_label
+from macros.window_detect import ActiveProfileDetector, match_window_pattern
 from math_engine import (
     DEFAULT_CURVE_POINTS,
     PipelineConfig,
@@ -69,7 +73,7 @@ from widgets import (
     create_app_icon,
 )
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 APP_DIR = Path(__file__).resolve().parent
 ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
 CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
@@ -163,6 +167,7 @@ class MainWindow(QMainWindow):
     """Balanced 2-column HybriDynamiX-inspired desktop UI for HybriStick Linux."""
 
     _update_check_sig = pyqtSignal(str, str)
+    _profile_cycle_sig = pyqtSignal()
 
     def __init__(
         self,
@@ -197,12 +202,21 @@ class MainWindow(QMainWindow):
         self._lt_cfg = TriggerConfig()
         self._rt_cfg = TriggerConfig()
         self._button_remaps: dict[int, int] = {}
+        self._match_window: str = ""
         self._binding_stall_btn = False
         self._current_profile_name = ""
         self._active = True
         self._exclusive_grab = bool(self._settings.get("exclusive_grab", True))
         self._minimize_to_tray = bool(self._settings.get("minimize_to_tray", True))
         self._autostart_enabled = bool(self._settings.get("autostart", False))
+        self._auto_switch_enabled = bool(self._settings.get("auto_switch_profiles", False))
+        self._profile_cycle_hotkey: list[str] = list(self._settings.get("profile_cycle_hotkey") or [])
+        self._auto_switched_from_default = False
+        self._window_probe = ActiveProfileDetector(lambda: [], lambda _a: None)
+        self._hz_min = 0.0
+        self._hz_max = 0.0
+        self._hz_sum = 0.0
+        self._hz_count = 0
         self._mini_mode = False
         self._saved_normal_size = None
         self._tray_notified = False
@@ -241,6 +255,7 @@ class MainWindow(QMainWindow):
         self._toast_timer.setInterval(2800)
         self._toast_timer.timeout.connect(self._hide_toast)
         self._update_check_sig.connect(self._on_update_check_result)
+        self._profile_cycle_sig.connect(self.cycle_next_profile)
 
         # Undo / Redo state for profile tuning edits.
         self._undo_stack: list[Profile] = []
@@ -257,6 +272,14 @@ class MainWindow(QMainWindow):
         self._restore_window_state()
         self._refresh_controllers(select_saved=True)
         self._apply_pipeline_to_worker()
+        self._sync_profile_cycle_hotkey()
+
+        # Per-game Auto-Profile Switcher timer (1.2s interval, stays active in tray when enabled).
+        self._auto_switch_timer = QTimer(self)
+        self._auto_switch_timer.setInterval(1200)
+        self._auto_switch_timer.timeout.connect(self._check_auto_profile_switch)
+        if self._auto_switch_enabled:
+            self._auto_switch_timer.start()
 
         if enable_tray:
             self._setup_tray()
@@ -428,6 +451,14 @@ class MainWindow(QMainWindow):
         self.reset_peak_btn.clicked.connect(self._on_reset_peak_reach)
         vis_head.addWidget(self.reset_peak_btn)
 
+        self.diag_btn = QPushButton("Diag", vis_card)
+        self.diag_btn.setObjectName("CompactBtn")
+        self.diag_btn.setCheckable(True)
+        self.diag_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.diag_btn.setToolTip("360° Stick Circularity Error % & Polling Stability Diagnostics")
+        self.diag_btn.toggled.connect(self._on_diag_toggled)
+        vis_head.addWidget(self.diag_btn)
+
         self.stick_selector = SegmentedControl(
             [("left", "Left Stick"), ("right", "Right Stick")],
             vis_card,
@@ -440,6 +471,29 @@ class MainWindow(QMainWindow):
         self.visualizer = StickVisualizerWidget(vis_card)
         self.visualizer.simulated_raw_changed.connect(self._on_simulated_raw)
         vis_layout.addWidget(self.visualizer, 1)
+
+        # Inline Stick Circularity & Polling Diagnostics bar (visible when Diag is ON).
+        self.diag_bar = QFrame(vis_card)
+        self.diag_bar.setObjectName("TelemetryBadge")
+        diag_l = QHBoxLayout(self.diag_bar)
+        diag_l.setContentsMargins(10, 5, 10, 5)
+        diag_l.setSpacing(10)
+        self.diag_err_lbl = QLabel("CIRC ERR: -- (0/72)", self.diag_bar)
+        self.diag_err_lbl.setObjectName("MonoValue")
+        self.diag_drift_lbl = QLabel("DRIFT: 0.000", self.diag_bar)
+        self.diag_drift_lbl.setObjectName("MonoValue")
+        self.diag_hz_lbl = QLabel("HZ: -- / -- / --", self.diag_bar)
+        self.diag_hz_lbl.setObjectName("MonoValue")
+        diag_reset_btn = QPushButton("Reset", self.diag_bar)
+        diag_reset_btn.setObjectName("CompactBtn")
+        diag_reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        diag_reset_btn.clicked.connect(self._on_reset_diag)
+        diag_l.addWidget(self.diag_err_lbl)
+        diag_l.addWidget(self.diag_drift_lbl)
+        diag_l.addWidget(self.diag_hz_lbl, 1)
+        diag_l.addWidget(diag_reset_btn)
+        self.diag_bar.setVisible(False)
+        vis_layout.addWidget(self.diag_bar)
 
         # Error / status hint bar under visualizer.
         self.status_message_lbl = QLabel("No physical controller detected — drag visualizer to preview curves.", vis_card)
@@ -535,6 +589,9 @@ class MainWindow(QMainWindow):
 
             self.macro_tab = MacroTabWidget(self._macro_config, self._macro_engine, self)
             self.macro_tab.active_macros_changed.connect(self._on_active_macros_changed)
+            self.macro_tab.speedflip_check_requested.connect(self._open_speedflip_readiness_dialog)
+            self.macro_tab.profile_cycle_hotkey_captured.connect(self._on_profile_cycle_hotkey_captured)
+            self.macro_tab.profile_cycle_capture_cancelled.connect(self._on_profile_cycle_capture_cancelled)
             self.tab_stack.addWidget(self.macro_tab)
         else:
             empty_macros = QWidget(self)
@@ -1279,6 +1336,17 @@ class MainWindow(QMainWindow):
         self.profile_desc_lbl.setWordWrap(True)
         cl.addWidget(self.profile_desc_lbl)
 
+        mw_row = QHBoxLayout()
+        mw_row.setSpacing(8)
+        mw_lbl = QLabel("Linked Game Match", card)
+        mw_lbl.setObjectName("ControlLabel")
+        mw_row.addWidget(mw_lbl)
+        self.match_window_edit = QLineEdit(card)
+        self.match_window_edit.setPlaceholderText("e.g. rocketleague, cs2 (for Auto-Switch)")
+        self.match_window_edit.textEdited.connect(self._on_match_window_edited)
+        mw_row.addWidget(self.match_window_edit, 1)
+        cl.addLayout(mw_row)
+
         row1 = QHBoxLayout()
         row1.setSpacing(8)
         self.btn_prof_load = QPushButton("Load", card)
@@ -1359,11 +1427,41 @@ class MainWindow(QMainWindow):
         auto_row.addWidget(self.autostart_toggle)
         pl.addLayout(auto_row)
 
+        asw_row = QHBoxLayout()
+        asw_lbl = QLabel("Auto-Switch Profiles by Focused Game", pref_card)
+        asw_lbl.setObjectName("ControlLabel")
+        asw_row.addWidget(asw_lbl, 1)
+        self.auto_switch_toggle = ToggleSwitch(pref_card)
+        self.auto_switch_toggle.setChecked(self._auto_switch_enabled)
+        self.auto_switch_toggle.toggled.connect(self._on_auto_switch_toggled)
+        asw_row.addWidget(self.auto_switch_toggle)
+        pl.addLayout(asw_row)
+
+        cyc_row = QHBoxLayout()
+        cyc_row.setSpacing(6)
+        cyc_lbl = QLabel("In-Game Profile Cycle Hotkey", pref_card)
+        cyc_lbl.setObjectName("ControlLabel")
+        cyc_row.addWidget(cyc_lbl, 1)
+        self.cycle_hk_btn = QPushButton(self._format_cycle_hotkey(), pref_card)
+        self.cycle_hk_btn.setObjectName("HotkeyBtn")
+        self.cycle_hk_btn.setMinimumWidth(110)
+        self.cycle_hk_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cycle_hk_btn.setToolTip("Bind a gamepad combo or key to cycle profiles in-game (Esc to cancel)")
+        self.cycle_hk_btn.clicked.connect(self._on_bind_profile_cycle_hotkey)
+        cyc_row.addWidget(self.cycle_hk_btn)
+        self.cycle_hk_clr_btn = QPushButton("×", pref_card)
+        self.cycle_hk_clr_btn.setObjectName("SmallIconBtn")
+        self.cycle_hk_clr_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cycle_hk_clr_btn.setToolTip("Clear cycle hotkey")
+        self.cycle_hk_clr_btn.clicked.connect(self._on_clear_profile_cycle_hotkey)
+        cyc_row.addWidget(self.cycle_hk_clr_btn)
+        pl.addLayout(cyc_row)
+
         upd_row = QHBoxLayout()
         ver_lbl = QLabel(f"HybriStick Linux  v{APP_VERSION}", pref_card)
         ver_lbl.setObjectName("MutedText")
         upd_row.addWidget(ver_lbl, 1)
-        self.check_update_btn = QPushButton("Check for Updates", pref_card)
+        self.check_update_btn = QPushButton("Updates && Changelog", pref_card)
         self.check_update_btn.setObjectName("CompactBtn")
         self.check_update_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.check_update_btn.clicked.connect(self._on_check_updates)
@@ -2110,31 +2208,192 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Export Failed", str(exc))
 
     def _on_check_updates(self) -> None:
-        self.check_update_btn.setEnabled(False)
-        self.check_update_btn.setText("Checking...")
+        dlg = ReleaseUpdatesDialog(
+            current_version=APP_VERSION,
+            on_restart_requested=self._restart_after_upgrade,
+            parent=self,
+        )
+        dlg.exec()
 
-        def _fetch() -> None:
-            try:
-                req = urllib.request.Request(
-                    "https://api.github.com/repos/Pefectooo/hybristick-linux/releases/latest",
-                    headers={"User-Agent": f"HybriStick-Linux/{APP_VERSION}"},
-                )
-                with urllib.request.urlopen(req, timeout=4.0) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                tag = str(data.get("tag_name", "")).lstrip("v")
-                if not tag:
-                    self._update_check_sig.emit("Could not read latest release tag.", "warn")
-                elif tag == APP_VERSION:
-                    self._update_check_sig.emit(f"You're up to date (v{APP_VERSION}).", "ok")
-                else:
-                    self._update_check_sig.emit(
-                        f"Update available: v{tag} (you have v{APP_VERSION}) — run git pull && ./install.sh",
-                        "warn",
-                    )
-            except Exception as exc:
-                self._update_check_sig.emit(f"Update check failed: {exc}", "err")
+    def _restart_after_upgrade(self) -> None:
+        import subprocess
+        launcher = Path.home() / ".local" / "bin" / "hybristick-linux"
+        if launcher.exists():
+            subprocess.Popen([str(launcher)], start_new_session=True)
+        self.quit_application()
 
-        threading.Thread(target=_fetch, name="hybristick-update-check", daemon=True).start()
+    def _on_diag_toggled(self, checked: bool) -> None:
+        self.visualizer.set_circularity_mode(checked)
+        self.diag_bar.setVisible(checked)
+        if checked:
+            self._on_reset_diag()
+
+    def _on_reset_diag(self) -> None:
+        self.visualizer.reset_circularity()
+        self._hz_min = 0.0
+        self._hz_max = 0.0
+        self._hz_sum = 0.0
+        self._hz_count = 0
+        self.diag_err_lbl.setText("CIRC ERR: -- (0/72)")
+        self.diag_hz_lbl.setText("HZ: -- / -- / --")
+
+    def _on_match_window_edited(self, text: str) -> None:
+        self._match_window = text.strip()
+        self._mark_profile_dirty(True)
+
+    def _on_auto_switch_toggled(self, checked: bool) -> None:
+        self._auto_switch_enabled = bool(checked)
+        self._settings["auto_switch_profiles"] = self._auto_switch_enabled
+        self._profiles.save_settings(self._settings)
+        if self._auto_switch_enabled:
+            self._auto_switch_timer.start()
+            self.show_toast("Auto-Switch Profiles by Focused Game enabled.", "ok")
+        else:
+            self._auto_switch_timer.stop()
+            self._auto_switched_from_default = False
+
+    def _check_auto_profile_switch(self) -> None:
+        if not self._auto_switch_enabled or self._profile_dirty:
+            return
+        win_text = self._window_probe.get_focused_window_text()
+        matched_name = ""
+        if win_text:
+            for prof in self._profiles.list_profiles():
+                if prof.match_window and match_window_pattern(win_text, prof.match_window):
+                    matched_name = prof.name
+                    break
+        if matched_name:
+            if matched_name != self._current_profile_name:
+                self._auto_switched_from_default = True
+                self.load_profile_by_name(matched_name)
+                self.show_toast(f"Auto-switched profile → {matched_name}", "info")
+        elif self._auto_switched_from_default:
+            default_name = self._profiles.get_default_profile_name()
+            self._auto_switched_from_default = False
+            if default_name and default_name != self._current_profile_name:
+                self.load_profile_by_name(default_name)
+
+    def _format_cycle_hotkey(self) -> str:
+        if not self._profile_cycle_hotkey:
+            return "Unbound"
+        return " + ".join(macro_display_label(t) for t in self._profile_cycle_hotkey)
+
+    def _sync_profile_cycle_hotkey(self) -> None:
+        if self._macro_engine is not None:
+            self._macro_engine.set_profile_cycle_hotkey(
+                self._profile_cycle_hotkey,
+                callback=self._profile_cycle_sig.emit,
+            )
+        if hasattr(self, "cycle_hk_btn"):
+            self.cycle_hk_btn.setText(self._format_cycle_hotkey())
+
+    def _on_bind_profile_cycle_hotkey(self) -> None:
+        if self._macro_engine is None:
+            return
+        self.cycle_hk_btn.setText("Press combo...")
+        self._macro_engine.start_capture("profile_cycle_hotkey", allow_combo=True)
+
+    def _on_profile_cycle_hotkey_captured(self, tokens: list) -> None:
+        self._profile_cycle_hotkey = [str(t) for t in tokens if t]
+        self._settings["profile_cycle_hotkey"] = self._profile_cycle_hotkey
+        self._profiles.save_settings(self._settings)
+        self._sync_profile_cycle_hotkey()
+        self.show_toast(f"Profile cycle hotkey bound to {self._format_cycle_hotkey()}", "ok")
+
+    def _on_profile_cycle_capture_cancelled(self) -> None:
+        self.cycle_hk_btn.setText(self._format_cycle_hotkey())
+
+    def _on_clear_profile_cycle_hotkey(self) -> None:
+        self._profile_cycle_hotkey = []
+        self._settings["profile_cycle_hotkey"] = []
+        self._profiles.save_settings(self._settings)
+        self._sync_profile_cycle_hotkey()
+        self.show_toast("Cleared profile cycle hotkey.", "info")
+
+    def cycle_next_profile(self) -> str:
+        profs = self._profiles.list_profiles()
+        if not profs:
+            return ""
+        names = [p.name for p in profs]
+        try:
+            idx = (names.index(self._current_profile_name) + 1) % len(names)
+        except ValueError:
+            idx = 0
+        nxt = names[idx]
+        self.load_profile_by_name(nxt)
+        if self._macro_engine is not None and self._macro_engine.sound is not None:
+            if self._macro_config is None or self._macro_config.get_settings().get("sound_cues", True):
+                self._macro_engine.sound.play(True)
+        self.show_toast(f"Switched profile → {nxt}", "info")
+        return nxt
+
+    def _get_speedflip_checks(self) -> list[tuple[str, str, bool]]:
+        checks: list[tuple[str, str, bool]] = []
+        checks.append((
+            "Exclusive Grab (EVIOCGRAB)",
+            "Hides physical controller so Rocket League only reads the tuned virtual Xbox pad.",
+            bool(self._exclusive_grab),
+        ))
+        rt_ok = bool(self._rt_cfg.hair_trigger and self._rt_cfg.hair_threshold <= 0.08)
+        checks.append((
+            "Right Trigger (RT) Hair-Trigger (≤ 0.08)",
+            "Eliminates 40–80 ms analog trigger ramp-up on shot start (matches instant keyboard W).",
+            rt_ok,
+        ))
+        if self._macro_config is not None:
+            mset = self._macro_config.get_settings()
+            sf_r = self._macro_config.get_macro("speed_flip_right_simple") or {}
+            sf_l = self._macro_config.get_macro("speed_flip_left_simple") or {}
+            sup_ok = bool(mset.get("suppress_stick_during_macro", True)) or (
+                str(sf_r.get("suppress_stick", "inherit")) == "on"
+            )
+            checks.append((
+                "Neutralize Left Stick During Macros",
+                "Zeros virtual Left Stick (0, 0) before the first key so analog tilt doesn't skew flip angles.",
+                sup_ok,
+            ))
+            sw_ok = bool(mset.get("swallow_macro_buttons", True))
+            checks.append((
+                "Swallow Macro Hotkey Buttons",
+                "Prevents macro-bound gamepad buttons from double-firing in-game.",
+                sw_ok,
+            ))
+            bd_ok = bool(sf_r.get("auto_boost", False) and sf_r.get("auto_powerslide", False)) and (
+                not sf_l or bool(sf_l.get("auto_boost", False) and sf_l.get("auto_powerslide", False))
+            )
+            checks.append((
+                "Auto-Boost & Auto-Drift on Speedflip Macros",
+                "Holds Boost throughout and Powerslide through landing + 120 ms tail for full supersonic speed.",
+                bd_ok,
+            ))
+        return checks
+
+    def _apply_speedflip_fix_all(self) -> None:
+        if not self._exclusive_grab:
+            self.grab_toggle.setChecked(True)
+        self._rt_cfg = replace(self._rt_cfg, hair_trigger=True, hair_threshold=0.05)
+        self._sync_trigger_controls()
+        self._apply_pipeline_to_worker()
+        self._save_current_profile()
+        if self._macro_config is not None:
+            self._macro_config.update_settings({
+                "suppress_stick_during_macro": True,
+                "swallow_macro_buttons": True,
+            })
+            for mid in ("speed_flip_right_simple", "speed_flip_left_simple"):
+                if self._macro_config.get_macro(mid) is not None:
+                    self._macro_config.update_macro(mid, {"auto_boost": True, "auto_powerslide": True})
+            if self.macro_tab is not None:
+                self.macro_tab.refresh_all()
+        self.show_toast("Speedflip parity settings applied & saved!", "ok")
+
+    def _open_speedflip_readiness_dialog(self) -> None:
+        dlg = SpeedflipReadinessDialog(
+            get_checks=self._get_speedflip_checks,
+            on_fix_all=self._apply_speedflip_fix_all,
+            parent=self,
+        )
+        dlg.exec()
 
     def _on_update_check_result(self, msg: str, level: str) -> None:
         self.check_update_btn.setEnabled(True)
@@ -2337,6 +2596,11 @@ class MainWindow(QMainWindow):
         self._lt_cfg = prof.lt_trigger
         self._rt_cfg = prof.rt_trigger
         self._button_remaps = dict(prof.button_remaps)
+        self._match_window = prof.match_window
+        if hasattr(self, "match_window_edit"):
+            self.match_window_edit.blockSignals(True)
+            self.match_window_edit.setText(self._match_window)
+            self.match_window_edit.blockSignals(False)
         self._binding_stall_btn = False
         self._worker.cancel_button_capture()
         self._sync_controls_from_active_stick()
@@ -2370,6 +2634,7 @@ class MainWindow(QMainWindow):
             lt_trigger=self._lt_cfg,
             rt_trigger=self._rt_cfg,
             button_remaps=tuple(sorted(self._button_remaps.items())),
+            match_window=self._match_window,
         )
 
     def _save_current_profile(self) -> None:
@@ -2569,6 +2834,22 @@ class MainWindow(QMainWindow):
         self.visualizer.set_peak_reach(snap.peak_lr if self._editing_stick == "left" else snap.peak_rr)
         self.visualizer.set_state(rx, ry, ox, oy)
 
+        if self.diag_bar.isVisible():
+            err_pct, cov = self.visualizer.get_circularity_stats()
+            self.diag_err_lbl.setText(
+                f"CIRC ERR: {err_pct:.1f}% ({cov}/72)" if cov > 0 else "CIRC ERR: -- (0/72)"
+            )
+            raw_mag = math.hypot(rx, ry)
+            if raw_mag < 0.35:
+                self.diag_drift_lbl.setText(f"DRIFT: {raw_mag:.3f}")
+            if snap.polling_hz > 1.0:
+                self._hz_min = snap.polling_hz if self._hz_count == 0 else min(self._hz_min, snap.polling_hz)
+                self._hz_max = max(self._hz_max, snap.polling_hz)
+                self._hz_sum += snap.polling_hz
+                self._hz_count += 1
+                avg_hz = self._hz_sum / float(self._hz_count)
+                self.diag_hz_lbl.setText(f"HZ: {self._hz_min:.0f} / {avg_hz:.0f} / {self._hz_max:.0f}")
+
         self.input_monitor.set_state(
             snap.raw_lt,
             snap.out_lt,
@@ -2649,6 +2930,7 @@ class MainWindow(QMainWindow):
         self._force_quit = True
         self._ui_timer.stop()
         self._hotplug_timer.stop()
+        self._auto_switch_timer.stop()
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
@@ -2681,6 +2963,7 @@ class MainWindow(QMainWindow):
         self._save_window_state()
         self._ui_timer.stop()
         self._hotplug_timer.stop()
+        self._auto_switch_timer.stop()
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)

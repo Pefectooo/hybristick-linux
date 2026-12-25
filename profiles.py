@@ -32,6 +32,7 @@ class Profile:
     lt_trigger: TriggerConfig = TriggerConfig()
     rt_trigger: TriggerConfig = TriggerConfig()
     button_remaps: tuple[tuple[int, int], ...] = ()
+    match_window: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -46,6 +47,7 @@ class Profile:
             "lt_trigger": self.lt_trigger.to_dict(),
             "rt_trigger": self.rt_trigger.to_dict(),
             "button_remaps": {str(k): int(v) for k, v in self.button_remaps},
+            "match_window": self.match_window,
         }
 
     @classmethod
@@ -80,6 +82,7 @@ class Profile:
             lt_trigger=TriggerConfig.from_dict(lt_raw if isinstance(lt_raw, dict) else None),
             rt_trigger=TriggerConfig.from_dict(rt_raw if isinstance(rt_raw, dict) else None),
             button_remaps=tuple(sorted(parsed_remaps)),
+            match_window=str(data.get("match_window", "") or "").strip(),
         )
 
 
@@ -206,6 +209,8 @@ class ProfileManager:
                     "window_x": None,
                     "window_y": None,
                     "last_tab": "deadzone",
+                    "auto_switch_profiles": False,
+                    "profile_cycle_hotkey": [],
                 }
             )
 
@@ -279,6 +284,7 @@ class ProfileManager:
             lt_trigger=profile.lt_trigger,
             rt_trigger=profile.rt_trigger,
             button_remaps=profile.button_remaps,
+            match_window=profile.match_window.strip(),
         )
         existing = self._find_path_for_name(clean_name)
         target = existing if existing is not None else self._path_for_new_name(clean_name)

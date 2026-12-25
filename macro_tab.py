@@ -698,6 +698,9 @@ class MacroTabWidget(QWidget):
     """All-in-one Rocket League KBM Macro control panel styled to match HybriStick Linux."""
 
     active_macros_changed = pyqtSignal(list)
+    speedflip_check_requested = pyqtSignal()
+    profile_cycle_hotkey_captured = pyqtSignal(list)
+    profile_cycle_capture_cancelled = pyqtSignal()
 
     _capture_result_sig = pyqtSignal(str, list)
     _capture_cancelled_sig = pyqtSignal(str)
@@ -826,6 +829,13 @@ class MacroTabWidget(QWidget):
         ctrl_row.addWidget(self.focus_toggle)
 
         ctrl_row.addStretch(1)
+
+        self.speedflip_check_btn = QPushButton("Speedflip Check", head_card)
+        self.speedflip_check_btn.setObjectName("CompactBtn")
+        self.speedflip_check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.speedflip_check_btn.setToolTip("Verify & auto-fix controller Speedflip readiness settings")
+        self.speedflip_check_btn.clicked.connect(self.speedflip_check_requested.emit)
+        ctrl_row.addWidget(self.speedflip_check_btn)
 
         self.record_btn = QPushButton("Record", head_card)
         self.record_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1701,12 +1711,18 @@ class MacroTabWidget(QWidget):
         self._rebuild_library()
 
     def _on_capture_result(self, target: str, tokens: list) -> None:
+        if target == "profile_cycle_hotkey":
+            self.profile_cycle_hotkey_captured.emit([normalize_token(t) for t in tokens])
+            return
         self._binding_macro_id = None
         if target and tokens:
             self._cfg.update_macro(target, {"hotkey": [normalize_token(t) for t in tokens]})
         self._rebuild_library()
 
-    def _on_capture_cancelled(self, _target: str) -> None:
+    def _on_capture_cancelled(self, target: str) -> None:
+        if target == "profile_cycle_hotkey":
+            self.profile_cycle_capture_cancelled.emit()
+            return
         self._binding_macro_id = None
         self._rebuild_library()
 

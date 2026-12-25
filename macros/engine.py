@@ -199,6 +199,8 @@ class MacroEngine:
 
         self._on_active_macro_changed: Optional[Callable[[bool], None]] = None
         self._stick_suppressed_state = False
+        self._profile_cycle_hk: List[str] = []
+        self._on_profile_cycle: Optional[Callable[[], None]] = None
 
         self._cache = _DispatchCache(self.config.get_fast_snapshot())
         self.config.add_listener(self._rebuild_cache)
@@ -211,6 +213,18 @@ class MacroEngine:
     def set_active_macro_callback(self, callback: Optional[Callable[[bool], None]]) -> None:
         """Register callback invoked whenever macro stick-suppression state toggles."""
         self._on_active_macro_changed = callback
+
+    def set_profile_cycle_hotkey(
+        self,
+        tokens: List[str],
+        callback: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """Register a global gamepad/keyboard combo to cycle stick tuning profiles."""
+        norm = [normalize_token(t) for t in (tokens or []) if normalize_token(t)]
+        with self._lock:
+            self._profile_cycle_hk = norm
+            if callback is not None:
+                self._on_profile_cycle = callback
 
     def _macro_wants_stick_suppress(self, macro: Dict[str, Any]) -> bool:
         ov = str(macro.get("suppress_stick", "inherit") or "inherit").lower()
@@ -662,6 +676,20 @@ class MacroEngine:
         if pressed and cache.master_key and tok == cache.master_key:
             self.toggle_listening()
             return
+
+        # 4b. In-game Profile Cycle hotkey (always active, supports combos)
+        if pressed:
+            cycle_cb = None
+            with self._lock:
+                chk = self._profile_cycle_hk
+                if chk and tok in chk and all(k in self._pressed_keys for k in chk):
+                    cycle_cb = self._on_profile_cycle
+            if cycle_cb is not None:
+                try:
+                    cycle_cb()
+                except Exception:
+                    pass
+                return
 
         # 5. Stop repeating macros whose hotkey was released
         if not pressed:

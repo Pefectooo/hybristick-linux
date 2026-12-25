@@ -515,6 +515,17 @@ class TestMacrosIntegration(unittest.TestCase):
             self.assertEqual(active_events[0]["active_names"], ["Scaled Speedflip"])
             self.assertEqual(active_events[-1]["active_names"], [])
 
+            # Profile cycle hotkey fires on combo even when macros are paused
+            cycled: list[bool] = []
+            engine.set_listening(False, play_sound=False)
+            engine.set_profile_cycle_hotkey(["gamepad_select", "gamepad_rb"], callback=lambda: cycled.append(True))
+            engine.handle_key_event("gamepad_select", True)
+            self.assertEqual(len(cycled), 0)
+            engine.handle_key_event("gamepad_rb", True)
+            self.assertEqual(len(cycled), 1)
+            engine.handle_key_event("gamepad_rb", False)
+            engine.handle_key_event("gamepad_select", False)
+
 
 if __name__ == "__main__":
     unittest.main()

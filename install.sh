@@ -280,7 +280,7 @@ fi
 echo "[4/5] Installing application files to ${INSTALL_DIR}..."
 mkdir -p "${INSTALL_DIR}/assets" "${BIN_DIR}" "${ICON_DIR}" "${APPS_DIR}"
 
-for f in math_engine.py profiles.py input_worker.py widgets.py macro_tab.py gui.py main.py style.qss requirements.txt README.md run.sh; do
+for f in math_engine.py profiles.py input_worker.py widgets.py dialogs.py macro_tab.py gui.py main.py style.qss requirements.txt README.md run.sh; do
   if [ -f "${SOURCE_DIR}/${f}" ]; then
     install -m 0644 "${SOURCE_DIR}/${f}" "${INSTALL_DIR}/${f}"
   fi
