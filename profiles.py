@@ -224,6 +224,9 @@ class ProfileManager:
                     "hud_x": None,
                     "hud_y": None,
                     "hud_click_through": False,
+                    "hud_layout": "ps5",
+                    "hud_style": "obsidian",
+                    "hud_scale": 1.0,
                 }
             )
 

@@ -51,7 +51,7 @@ from dialogs import (
     ShortcutsDialog,
     SpeedflipReadinessDialog,
 )
-from hud_overlay import FreeplayHudWindow
+from hud_overlay import FreeplayHudWindow, HUD_LAYOUTS, HUD_STYLES
 from macros.config import sync_autostart_entry
 from macros.keymaps import display_label as macro_display_label
 from macros.window_detect import ActiveProfileDetector, match_window_pattern
@@ -84,7 +84,7 @@ from widgets import (
     set_accent_theme,
 )
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 APP_DIR = Path(__file__).resolve().parent
 ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
 CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
@@ -382,18 +382,22 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(6)
 
-        # Brand emblem + title.
+        # Brand emblem + title + version badge (strictly fixed size, tightly grouped).
         icon_lbl = QLabel(bar)
         icon_lbl.setPixmap(self._app_icon.pixmap(24, 24))
+        icon_lbl.setFixedSize(26, 26)
+        icon_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(icon_lbl)
 
-        title_lbl = QLabel("HYBRISTICK", bar)
-        title_lbl.setObjectName("BrandTitle")
-        layout.addWidget(title_lbl)
+        self._brand_title_lbl = QLabel("HYBRISTICK", bar)
+        self._brand_title_lbl.setObjectName("BrandTitle")
+        self._brand_title_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        layout.addWidget(self._brand_title_lbl)
 
-        badge_lbl = QLabel(f"v{APP_VERSION}", bar)
-        badge_lbl.setObjectName("BrandBadge")
-        layout.addWidget(badge_lbl)
+        self._brand_badge_lbl = QLabel(f"v{APP_VERSION}", bar)
+        self._brand_badge_lbl.setObjectName("BrandBadge")
+        self._brand_badge_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        layout.addWidget(self._brand_badge_lbl)
 
         layout.addSpacing(4)
 
@@ -403,10 +407,11 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.status_dot)
 
         self.device_combo = QComboBox(bar)
+        self.device_combo.setFixedHeight(32)
         self.device_combo.setMinimumWidth(95)
-        self.device_combo.setMaximumWidth(260)
+        self.device_combo.setMaximumWidth(255)
         self.device_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.device_combo.setMinimumContentsLength(8)
+        self.device_combo.setMinimumContentsLength(6)
         self.device_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.device_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.device_combo.setToolTip("Select physical gamepad (/dev/input/event*)")
@@ -415,27 +420,33 @@ class MainWindow(QMainWindow):
 
         self.refresh_btn = QPushButton("↻", bar)
         self.refresh_btn.setObjectName("IconBtn")
+        self.refresh_btn.setFixedSize(32, 32)
         self.refresh_btn.setToolTip("Rescan connected controllers")
         self.refresh_btn.clicked.connect(lambda: self._refresh_controllers(select_saved=False))
         layout.addWidget(self.refresh_btn)
 
         self.battery_pill = QLabel("", bar)
         self.battery_pill.setObjectName("StatusPill")
+        self.battery_pill.setFixedHeight(26)
+        self.battery_pill.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.battery_pill.setVisible(False)
         layout.addWidget(self.battery_pill)
 
-        layout.addSpacing(4)
+        # Flexible spacer keeps left & right groups cleanly separated at all window widths.
+        layout.addStretch(1)
 
         # Profile quick-selector pill.
         prof_lbl = QLabel("PROFILE", bar)
         prof_lbl.setObjectName("SectionHeader")
+        prof_lbl.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         layout.addWidget(prof_lbl)
 
         self.header_profile_combo = QComboBox(bar)
-        self.header_profile_combo.setMinimumWidth(100)
-        self.header_profile_combo.setMaximumWidth(260)
+        self.header_profile_combo.setFixedHeight(32)
+        self.header_profile_combo.setMinimumWidth(95)
+        self.header_profile_combo.setMaximumWidth(255)
         self.header_profile_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.header_profile_combo.setMinimumContentsLength(8)
+        self.header_profile_combo.setMinimumContentsLength(6)
         self.header_profile_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.header_profile_combo.setToolTip("Quick-switch active profile")
         self.header_profile_combo.currentIndexChanged.connect(self._on_header_profile_changed)
@@ -446,45 +457,57 @@ class MainWindow(QMainWindow):
         self.master_btn.setObjectName("MasterToggle")
         self.master_btn.setCheckable(True)
         self.master_btn.setChecked(True)
+        self.master_btn.setFixedHeight(32)
         self.master_btn.setMinimumWidth(128)
+        self.master_btn.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.master_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.master_btn.clicked.connect(self._on_master_toggled)
         layout.addWidget(self.master_btn)
 
-        # Freeplay HUD overlay toggle button.
+        # Uniform 32px action buttons: HUD, Mini, ?, Tray.
         self.hud_btn = QPushButton("HUD", bar)
         self.hud_btn.setObjectName("CompactBtn")
         self.hud_btn.setCheckable(True)
+        self.hud_btn.setFixedSize(48, 32)
         self.hud_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.hud_btn.setToolTip("Toggle translucent always-on-top Freeplay HUD overlay")
+        self.hud_btn.setToolTip("Toggle live vector Gamepad HUD overlay (right-click HUD to change controller/style)")
         self.hud_btn.toggled.connect(self._on_hud_toggled)
         layout.addWidget(self.hud_btn)
 
-        # Compact mini telemetry mode button.
         self.mini_btn = QPushButton("Mini", bar)
         self.mini_btn.setObjectName("CompactBtn")
         self.mini_btn.setCheckable(True)
+        self.mini_btn.setFixedSize(48, 32)
         self.mini_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.mini_btn.setToolTip("Toggle compact always-on-top telemetry monitor")
         self.mini_btn.toggled.connect(self._on_mini_mode_toggled)
         layout.addWidget(self.mini_btn)
 
-        # Shortcuts & tips button.
         self.help_btn = QPushButton("?", bar)
         self.help_btn.setObjectName("IconBtn")
+        self.help_btn.setFixedSize(32, 32)
         self.help_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.help_btn.setToolTip("Keyboard shortcuts & tips (Ctrl+K for Command Palette)")
         self.help_btn.clicked.connect(self._open_shortcuts_dialog)
         layout.addWidget(self.help_btn)
 
-        # Minimize to tray button.
         self.tray_btn = QPushButton("▾", bar)
         self.tray_btn.setObjectName("IconBtn")
+        self.tray_btn.setFixedSize(32, 32)
         self.tray_btn.setToolTip("Minimize to system tray")
         self.tray_btn.clicked.connect(self._hide_to_tray_or_minimize)
         layout.addWidget(self.tray_btn)
 
-        self._header_hide_in_mini = [prof_lbl, self.header_profile_combo, self.refresh_btn, self.device_combo, self.hud_btn, self.help_btn]
+        self._header_hide_in_mini = [
+            self._brand_title_lbl,
+            self._brand_badge_lbl,
+            prof_lbl,
+            self.header_profile_combo,
+            self.refresh_btn,
+            self.device_combo,
+            self.hud_btn,
+            self.help_btn,
+        ]
         return bar
 
     def _build_left_column(self) -> QVBoxLayout:
@@ -500,7 +523,9 @@ class MainWindow(QMainWindow):
         vis_layout.setSpacing(10)
 
         vis_head = QHBoxLayout()
-        vis_head.addWidget(_make_section_label("LIVE STICK VISUALIZER", vis_card))
+        vis_head.setSpacing(6)
+        self._vis_title_lbl = _make_section_label("LIVE STICK VISUALIZER", vis_card)
+        vis_head.addWidget(self._vis_title_lbl)
         vis_head.addStretch(1)
 
         self.ghost_btn = QPushButton("Ghost", vis_card)
@@ -1598,6 +1623,39 @@ class MainWindow(QMainWindow):
         theme_row.addWidget(self.accent_combo)
         pl.addLayout(theme_row)
 
+        hud_row = QHBoxLayout()
+        hud_row.setSpacing(6)
+        hud_lbl = QLabel("Gamepad HUD Overlay", pref_card)
+        hud_lbl.setObjectName("ControlLabel")
+        hud_row.addWidget(hud_lbl, 1)
+        self.hud_layout_combo = QComboBox(pref_card)
+        for key, label in HUD_LAYOUTS:
+            self.hud_layout_combo.addItem(label, key)
+        li = self.hud_layout_combo.findData(str(self._settings.get("hud_layout") or "ps5"))
+        if li >= 0:
+            self.hud_layout_combo.setCurrentIndex(li)
+        self.hud_layout_combo.currentIndexChanged.connect(self._on_hud_settings_combo_changed)
+        hud_row.addWidget(self.hud_layout_combo)
+
+        self.hud_style_combo = QComboBox(pref_card)
+        for key, label in HUD_STYLES:
+            self.hud_style_combo.addItem(label, key)
+        si = self.hud_style_combo.findData(str(self._settings.get("hud_style") or "obsidian"))
+        if si >= 0:
+            self.hud_style_combo.setCurrentIndex(si)
+        self.hud_style_combo.currentIndexChanged.connect(self._on_hud_settings_combo_changed)
+        hud_row.addWidget(self.hud_style_combo)
+
+        self.hud_scale_combo = QComboBox(pref_card)
+        for val, label in ((0.75, "75%"), (1.0, "100%"), (1.25, "125%")):
+            self.hud_scale_combo.addItem(label, val)
+        cur_sc = float(self._settings.get("hud_scale") or 1.0)
+        best_sc = min(range(self.hud_scale_combo.count()), key=lambda i: abs(float(self.hud_scale_combo.itemData(i)) - cur_sc))
+        self.hud_scale_combo.setCurrentIndex(best_sc)
+        self.hud_scale_combo.currentIndexChanged.connect(self._on_hud_settings_combo_changed)
+        hud_row.addWidget(self.hud_scale_combo)
+        pl.addLayout(hud_row)
+
         cyc_row = QHBoxLayout()
         cyc_row.setSpacing(6)
         cyc_lbl = QLabel("In-Game Profile Cycle Hotkey", pref_card)
@@ -2201,14 +2259,21 @@ class MainWindow(QMainWindow):
         self._right_panel.setVisible(not self._mini_mode)
         for w in self._header_hide_in_mini:
             w.setVisible(not self._mini_mode)
+        if hasattr(self, "_vis_title_lbl"):
+            self._vis_title_lbl.setVisible(not self._mini_mode)
+        self.status_message_lbl.setVisible(not self._mini_mode)
+        self.badge_mag.setVisible(not self._mini_mode)
+        self.badge_hz.setVisible(not self._mini_mode)
         if self._mini_mode:
             self._saved_normal_size = self.size()
-            self.setMinimumSize(420, 480)
-            self.resize(450, 540)
+            self.visualizer.setMinimumSize(280, 280)
+            self.setMinimumSize(460, 540)
+            self.resize(476, 580)
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
             self.show()
         else:
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, False)
+            self.visualizer.setMinimumSize(340, 340)
             self.setMinimumSize(1020, 680)
             if self._saved_normal_size is not None:
                 self.resize(self._saved_normal_size)
@@ -2694,16 +2759,60 @@ class MainWindow(QMainWindow):
             if self._hud is None:
                 self._hud = FreeplayHudWindow()
                 self._hud.set_accent_color(ACCENT_THEMES.get(self._accent_theme, ACCENT_THEMES["crimson"])[1])
+                self._hud.set_layout_key(str(self._settings.get("hud_layout") or "ps5"))
+                self._hud.set_style_key(str(self._settings.get("hud_style") or "obsidian"))
+                self._hud.set_scale(float(self._settings.get("hud_scale") or 1.0))
                 self._hud.set_click_through(bool(self._settings.get("hud_click_through", False)))
                 hx = self._settings.get("hud_x")
                 hy = self._settings.get("hud_y")
                 if isinstance(hx, int) and isinstance(hy, int):
                     self._hud.move(hx, hy)
                 self._hud.position_changed.connect(self._on_hud_moved)
+                self._hud.settings_changed.connect(self._on_hud_menu_settings_changed)
             self._hud.show()
-            self.show_toast("Freeplay HUD enabled (drag to position; Ctrl+K → Lock HUD for click-through).", "info")
+            self.show_toast("Gamepad HUD active (drag to move · right-click to switch PS5/PS4/Xbox & style).", "info")
         elif self._hud is not None:
             self._hud.hide()
+
+    def _on_hud_settings_combo_changed(self, _idx: int) -> None:
+        layout_k = str(self.hud_layout_combo.currentData() or "ps5")
+        style_k = str(self.hud_style_combo.currentData() or "obsidian")
+        scale_v = float(self.hud_scale_combo.currentData() or 1.0)
+        self._settings["hud_layout"] = layout_k
+        self._settings["hud_style"] = style_k
+        self._settings["hud_scale"] = scale_v
+        self._profiles.save_settings({"hud_layout": layout_k, "hud_style": style_k, "hud_scale": scale_v})
+        if self._hud is not None:
+            self._hud.set_layout_key(layout_k)
+            self._hud.set_style_key(style_k)
+            self._hud.set_scale(scale_v)
+
+    def _on_hud_menu_settings_changed(self, layout_k: str, style_k: str, scale_v: float, click_through: bool) -> None:
+        self._settings["hud_layout"] = layout_k
+        self._settings["hud_style"] = style_k
+        self._settings["hud_scale"] = scale_v
+        self._settings["hud_click_through"] = click_through
+        self._profiles.save_settings({
+            "hud_layout": layout_k,
+            "hud_style": style_k,
+            "hud_scale": scale_v,
+            "hud_click_through": click_through,
+        })
+        if hasattr(self, "hud_layout_combo"):
+            self.hud_layout_combo.blockSignals(True)
+            li = self.hud_layout_combo.findData(layout_k)
+            if li >= 0:
+                self.hud_layout_combo.setCurrentIndex(li)
+            self.hud_layout_combo.blockSignals(False)
+            self.hud_style_combo.blockSignals(True)
+            si = self.hud_style_combo.findData(style_k)
+            if si >= 0:
+                self.hud_style_combo.setCurrentIndex(si)
+            self.hud_style_combo.blockSignals(False)
+            self.hud_scale_combo.blockSignals(True)
+            best_sc = min(range(self.hud_scale_combo.count()), key=lambda i: abs(float(self.hud_scale_combo.itemData(i)) - scale_v))
+            self.hud_scale_combo.setCurrentIndex(best_sc)
+            self.hud_scale_combo.blockSignals(False)
 
     def _on_hud_moved(self, x: int, y: int) -> None:
         self._settings["hud_x"] = x
@@ -3375,11 +3484,20 @@ class MainWindow(QMainWindow):
             self.sparkline.push_sample(snap.polling_hz, snap.latency_us)
 
         if self._hud is not None and self._hud.isVisible():
-            self._hud.set_state(
-                rx,
-                ry,
-                ox,
-                oy,
+            hud_lx = ox if (self._sim_active and self._editing_stick == "left") else snap.out_lx
+            hud_ly = oy if (self._sim_active and self._editing_stick == "left") else -snap.out_ly
+            hud_rx = ox if (self._sim_active and self._editing_stick == "right") else snap.out_rx
+            hud_ry = oy if (self._sim_active and self._editing_stick == "right") else -snap.out_ry
+            self._hud.set_controller_state(
+                lx=hud_lx,
+                ly=hud_ly,
+                rx=hud_rx,
+                ry=hud_ry,
+                lt=snap.out_lt / 255.0,
+                rt=snap.out_rt / 255.0,
+                active_buttons=snap.active_buttons,
+                hat_x=snap.hat_x,
+                hat_y=snap.hat_y,
                 profile_name=self._current_profile_name,
                 macro_name=self._active_macro_label,
             )
