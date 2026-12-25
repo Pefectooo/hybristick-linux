@@ -10,7 +10,7 @@ from typing import Any
 
 from math_engine import StallSuppressorConfig, StickConfig, TriggerConfig
 
-DEFAULT_PROFILE_NAME = "Comp Hybrid (Circle Center + Square Diagonals)"
+DEFAULT_PROFILE_NAME = "Comp Hybrid (Circle + Square)"
 
 
 def _slugify(name: str) -> str:

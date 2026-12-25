@@ -7,6 +7,8 @@ Built primarily for **Rocket League** via Steam/Proton/Heroic, and compatible wi
 > [!IMPORTANT]
 > **Disclaimer:** Intended for Freeplay, private matches, training, and accessibility experimentation. Users are responsible for complying with individual game Terms of Service.
 
+![HybriStick Linux](assets/screenshots/tab_deadzone.png)
+
 ---
 
 ## Key Highlights
@@ -137,7 +139,7 @@ Shares the single `EVIOCGRAB` controller connection (bridging `EV_KEY` buttons a
 - Full CRUD: `Load`, `Save` (`Ctrl+S`, shows `Save *` when there are unsaved changes with confirmation feedback), **`Revert`** (one-click discard of unsaved edits), **`Undo` / `Redo` (`Ctrl+Z` / `Ctrl+Y`)**, `Save As...`, `Rename`, `Set Default`, `Delete`, plus **`Import Profile...`** and **`Export Profile...`** for sharing JSON presets.
 - Includes 3 starter profiles seeded automatically on first launch:
   1. `Raw Default`
-  2. `Comp Hybrid (Circle Center + Square Diagonals)` (default)
+  2. `Comp Hybrid (Circle + Square)` (default)
   3. `Freestyle Aggressive`
 - Application Settings: `Minimize to System Tray on Close`, **`Start Minimized on Login (Autostart)`**, **`Auto-Switch Profiles by Focused Game`** (per-profile `Linked Game Match` pattern for Hyprland/Sway/KDE/X11), **`In-Game Profile Cycle Hotkey`** (gamepad combo or keyboard key with audio/toast cue), and **`Updates & Changelog`** (per-version release notes viewer + safe one-click self-updater).
 

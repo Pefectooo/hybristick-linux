@@ -383,8 +383,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(prof_lbl)
 
         self.header_profile_combo = QComboBox(bar)
-        self.header_profile_combo.setMinimumWidth(185)
-        self.header_profile_combo.setMaximumWidth(240)
+        self.header_profile_combo.setMinimumWidth(225)
+        self.header_profile_combo.setMaximumWidth(300)
+        self.header_profile_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.header_profile_combo.setToolTip("Quick-switch active profile")
         self.header_profile_combo.currentIndexChanged.connect(self._on_header_profile_changed)
         layout.addWidget(self.header_profile_combo)
