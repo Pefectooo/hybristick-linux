@@ -250,9 +250,10 @@ class FreeplayHudWindow(QWidget):
     position_changed = pyqtSignal(int, int)
     settings_changed = pyqtSignal(str, str, float, bool)
     opacity_changed = pyqtSignal(float)
+    extras_changed = pyqtSignal(bool, bool, bool)  # (trails, ips, ripples)
 
     BASE_W = 340
-    BASE_H = 232
+    BASE_H = 262
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(None)
@@ -376,6 +377,16 @@ class FreeplayHudWindow(QWidget):
         if _LayerShellHelper.is_available() and not self._layer_shell_active:
             self._attach_layer_shell()
         super().showEvent(event)
+
+    def hideEvent(self, event) -> None:
+        if self._anim_timer.isActive():
+            self._anim_timer.stop()
+        super().hideEvent(event)
+
+    def closeEvent(self, event) -> None:
+        if self._anim_timer.isActive():
+            self._anim_timer.stop()
+        super().closeEvent(event)
 
     def _apply_scale(self) -> None:
         s = max(0.65, min(1.50, float(self._scale)))
@@ -684,6 +695,10 @@ class FreeplayHudWindow(QWidget):
         for key, label in HUD_STYLES:
             act = menu.addAction(f"{'● ' if self._style_key == key else '   '}{label}")
             act.triggered.connect(lambda _c=False, k=key: self._pick_option(style=k))
+        for skey in sorted(self._custom_skins.keys()):
+            slabel = f"★ {skey.replace('custom:', '')}"
+            act = menu.addAction(f"{'● ' if self._style_key == skey else '   '}{slabel}")
+            act.triggered.connect(lambda _c=False, k=skey: self._pick_option(style=k))
 
         menu.addSeparator()
         hdr3 = menu.addAction("── Overlay Size ──")
@@ -698,6 +713,16 @@ class FreeplayHudWindow(QWidget):
         for ov, label in ((1.0, "100% (Solid)"), (0.80, "80%"), (0.60, "60%"), (0.45, "45% (Ghost)")):
             act = menu.addAction(f"{'● ' if abs(self._opacity - ov) < 0.05 else '   '}{label}")
             act.triggered.connect(lambda _c=False, v=ov: self._pick_opacity(v))
+
+        menu.addSeparator()
+        hdr5 = menu.addAction("── Effects ──")
+        hdr5.setEnabled(False)
+        tr_act = menu.addAction(f"{'✓ ' if self._show_trails else '   '}Stick Trails")
+        tr_act.triggered.connect(lambda: self._toggle_extra("trails"))
+        ip_act = menu.addAction(f"{'✓ ' if self._show_ips else '   '}IPS Counter")
+        ip_act.triggered.connect(lambda: self._toggle_extra("ips"))
+        rp_act = menu.addAction(f"{'✓ ' if self._anim_ripples else '   '}Press Ripples")
+        rp_act.triggered.connect(lambda: self._toggle_extra("ripples"))
 
         menu.addSeparator()
         lock_act = menu.addAction("Lock Click-Through (Unlock in Profiles or Tray)")
@@ -726,6 +751,15 @@ class FreeplayHudWindow(QWidget):
     def _pick_opacity(self, value: float) -> None:
         self.set_opacity(value)
         self.opacity_changed.emit(self._opacity)
+
+    def _toggle_extra(self, which: str) -> None:
+        if which == "trails":
+            self.set_show_trails(not self._show_trails)
+        elif which == "ips":
+            self.set_show_ips(not self._show_ips)
+        elif which == "ripples":
+            self.set_anim_ripples(not self._anim_ripples)
+        self.extras_changed.emit(self._show_trails, self._show_ips, self._anim_ripples)
 
     # ------------------------------------------------------------------
     # Studio-Grade Vector Controller Rendering (340 x 232 logical canvas)
@@ -905,22 +939,23 @@ class FreeplayHudWindow(QWidget):
         """Build authentic sculpted controller silhouette in 340x232 logical coordinates."""
         path = QPainterPath()
         if self._layout_key == "xbox":
-            # Authentic compact Xbox One / Series X|S silhouette (matching GamepadViewer proportions):
-            # crisp shoulder peaks, wide flat central brow, straight angled outer flanks, compact grips & flat bottom bridge
+            # 1:1 Xbox One / Series silhouette replica (triggers & bumpers untouched at top shoulders):
+            # authentic ~0.64 H/W aspect ratio, taller sculpted grips with rounded teardrop tips,
+            # sleek lower bridge at y=174, widest flanks low on the grips
             path.moveTo(106, 44)
-            path.cubicTo(122, 46, 130, 52, 146, 52)
-            path.lineTo(194, 52)
-            path.cubicTo(210, 52, 218, 46, 234, 44)
-            path.cubicTo(260, 42, 282, 54, 294, 78)
-            path.cubicTo(306, 104, 316, 140, 318, 172)
-            path.cubicTo(320, 194, 304, 204, 286, 202)
-            path.cubicTo(268, 200, 252, 178, 238, 166)
-            path.cubicTo(226, 158, 206, 158, 170, 158)
-            path.cubicTo(134, 158, 114, 158, 102, 166)
-            path.cubicTo(88, 178, 72, 200, 54, 202)
-            path.cubicTo(36, 204, 20, 194, 22, 172)
-            path.cubicTo(24, 140, 34, 104, 46, 78)
-            path.cubicTo(58, 54, 80, 42, 106, 44)
+            path.cubicTo(118, 44, 124, 47, 136, 47)
+            path.lineTo(204, 47)
+            path.cubicTo(216, 47, 222, 44, 234, 44)
+            path.cubicTo(264, 44, 286, 62, 298, 94)
+            path.cubicTo(311, 128, 322, 168, 322, 198)
+            path.cubicTo(322, 222, 308, 237, 294, 237)
+            path.cubicTo(280, 237, 260, 206, 240, 184)
+            path.cubicTo(228, 174, 214, 174, 170, 174)
+            path.cubicTo(126, 174, 112, 174, 100, 184)
+            path.cubicTo(80, 206, 60, 237, 46, 237)
+            path.cubicTo(32, 237, 18, 222, 18, 198)
+            path.cubicTo(18, 168, 29, 128, 42, 94)
+            path.cubicTo(54, 62, 76, 44, 106, 44)
             path.closeSubpath()
         elif self._layout_key == "xbox360":
             # Classic Xbox 360 rounded top dome, plump curved grips, recessed battery arch
@@ -947,27 +982,42 @@ class FreeplayHudWindow(QWidget):
             path.cubicTo(38, 76, 62, 44, 96, 42)
             path.closeSubpath()
         elif self._layout_key == "ps4":
-            path.moveTo(84, 46)
-            path.cubicTo(126, 42, 214, 42, 256, 46)
-            path.cubicTo(290, 52, 308, 96, 308, 152)
-            path.cubicTo(308, 194, 288, 214, 266, 210)
-            path.cubicTo(244, 206, 230, 170, 214, 160)
-            path.cubicTo(194, 154, 146, 154, 126, 160)
-            path.cubicTo(110, 170, 96, 206, 74, 210)
-            path.cubicTo(52, 214, 32, 194, 32, 152)
-            path.cubicTo(32, 96, 50, 52, 84, 46)
+            # 1:1 DualShock 4 silhouette: flat top bar, prominent circular cheek pods,
+            # twin lower thumbstick domes, broad outward-splayed rounded tubular grips
+            path.moveTo(82, 46)
+            path.cubicTo(98, 44, 110, 44, 120, 44)
+            path.lineTo(220, 44)
+            path.cubicTo(230, 44, 242, 44, 258, 46)
+            path.cubicTo(286, 49, 306, 72, 312, 102)
+            path.cubicTo(318, 134, 322, 174, 318, 204)
+            path.cubicTo(314, 226, 298, 236, 280, 234)
+            path.cubicTo(262, 232, 248, 204, 238, 174)
+            path.cubicTo(234, 166, 228, 169, 220, 169)
+            path.cubicTo(206, 169, 198, 158, 184, 157)
+            path.lineTo(156, 157)
+            path.cubicTo(142, 158, 134, 169, 120, 169)
+            path.cubicTo(112, 169, 106, 166, 102, 174)
+            path.cubicTo(92, 204, 78, 232, 60, 234)
+            path.cubicTo(42, 236, 26, 226, 22, 204)
+            path.cubicTo(18, 174, 22, 134, 28, 102)
+            path.cubicTo(34, 72, 54, 49, 82, 46)
             path.closeSubpath()
         else:
-            # PS5 DualSense sleek tapered horns
-            path.moveTo(84, 44)
-            path.cubicTo(126, 40, 214, 40, 256, 44)
-            path.cubicTo(290, 50, 308, 94, 316, 154)
-            path.cubicTo(320, 194, 302, 218, 280, 214)
-            path.cubicTo(258, 210, 236, 172, 218, 162)
-            path.cubicTo(194, 154, 146, 154, 122, 162)
-            path.cubicTo(104, 172, 82, 210, 60, 214)
-            path.cubicTo(38, 218, 20, 194, 24, 154)
-            path.cubicTo(32, 94, 50, 50, 84, 44)
+            # 1:1 PS5 DualSense silhouette: gently arched wide top brow, sleek angled flanks,
+            # crisp flat-angled tapered grip tips, steep inner grip edges, flat lower bridge
+            path.moveTo(82, 44)
+            path.cubicTo(106, 40, 138, 39, 170, 39)
+            path.cubicTo(202, 39, 234, 40, 258, 44)
+            path.cubicTo(286, 49, 304, 76, 314, 118)
+            path.cubicTo(322, 152, 326, 188, 322, 218)
+            path.cubicTo(320, 231, 308, 237, 292, 237)
+            path.cubicTo(280, 237, 264, 204, 248, 176)
+            path.cubicTo(240, 164, 228, 164, 170, 164)
+            path.cubicTo(112, 164, 100, 164, 92, 176)
+            path.cubicTo(76, 204, 60, 237, 48, 237)
+            path.cubicTo(32, 237, 20, 231, 18, 218)
+            path.cubicTo(14, 188, 18, 152, 26, 118)
+            path.cubicTo(36, 76, 54, 49, 82, 44)
             path.closeSubpath()
         return path
 
@@ -1094,6 +1144,12 @@ class FreeplayHudWindow(QWidget):
         acc = pal["accent"]
         mag = min(1.0, math.hypot(x, y))
 
+        if self._layout_key == "ps4":
+            # Authentic DS4 circular outer stick base ring
+            p.setPen(QPen(QColor(255, 255, 255, 24), 1.1))
+            p.setBrush(QColor(0, 0, 0, 72))
+            p.drawEllipse(QPointF(cx, cy), radius + 3.2, radius + 3.2)
+
         well_grad = QRadialGradient(QPointF(cx, cy), radius)
         well_grad.setColorAt(0.0, QColor(8, 10, 14, 250))
         well_grad.setColorAt(0.82, pal["well"])
@@ -1146,9 +1202,22 @@ class FreeplayHudWindow(QWidget):
         p.setBrush(cap_grad)
         p.drawEllipse(QPointF(kx, ky), cap_r, cap_r)
 
-        p.setPen(QPen(QColor(0, 0, 0, 38) if not clicked else QColor(255, 255, 255, 70), 1.0))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawEllipse(QPointF(kx, ky), cap_r * 0.66, cap_r * 0.66)
+        if self._layout_key in ("xbox", "ps5", "ps4") and not clicked:
+            # Subtle knurled outer ring + concave satin inner dish like real modern sticks
+            p.setPen(QPen(QColor(0, 0, 0, 52), 1.4))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(kx, ky), cap_r * 0.78, cap_r * 0.78)
+            dish = QRadialGradient(QPointF(kx - cap_r * 0.16, ky - cap_r * 0.18), cap_r * 0.76)
+            dish.setColorAt(0.0, QColor(255, 255, 255, 42))
+            dish.setColorAt(0.55, QColor(0, 0, 0, 18))
+            dish.setColorAt(1.0, QColor(0, 0, 0, 56))
+            p.setPen(QPen(QColor(255, 255, 255, 26), 0.9))
+            p.setBrush(dish)
+            p.drawEllipse(QPointF(kx, ky), cap_r * 0.62, cap_r * 0.62)
+        else:
+            p.setPen(QPen(QColor(0, 0, 0, 38) if not clicked else QColor(255, 255, 255, 70), 1.0))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(kx, ky), cap_r * 0.66, cap_r * 0.66)
 
     def _draw_dpad(self, p: QPainter, cx: float, cy: float, pal: dict[str, QColor]) -> None:
         acc = pal["accent"]
@@ -1158,14 +1227,149 @@ class FreeplayHudWindow(QWidget):
         right = self._hat_x > 0 or _BTN_DPAD_RIGHT in self._buttons
 
         if self._layout_key == "xbox":
-            # Subtle recessed Xbox One / Series circular-octagonal dish shadow behind crisp cross D-pad
-            p.setPen(QPen(QColor(255, 255, 255, 16), 1.0))
-            p.setBrush(QColor(0, 0, 0, 72))
-            p.drawEllipse(QPointF(cx, cy), 20.5, 20.5)
-        else:
-            p.setPen(QPen(QColor(255, 255, 255, 18), 1.0))
-            p.setBrush(QColor(0, 0, 0, 55))
-            p.drawEllipse(QPointF(cx, cy), 22.0, 22.0)
+            # Authentic unified sculpted Xbox One glossy cross D-pad with recessed cross well
+            arm_w = 13.4
+            arm_ext = 21.4
+            hw = arm_w * 0.5
+            r_arm = 2.8
+
+            def _cross_path(pad: float = 0.0) -> QPainterPath:
+                vp = QPainterPath()
+                vp.addRoundedRect(QRectF(cx - hw - pad, cy - arm_ext - pad, arm_w + 2 * pad, 2 * (arm_ext + pad)), r_arm, r_arm)
+                hp = QPainterPath()
+                hp.addRoundedRect(QRectF(cx - arm_ext - pad, cy - hw - pad, 2 * (arm_ext + pad), arm_w + 2 * pad), r_arm, r_arm)
+                return vp.united(hp)
+
+            # Recessed cross housing shadow (no flat grey circular plate)
+            well_p = _cross_path(2.4)
+            p.setPen(QPen(QColor(255, 255, 255, 18), 0.9))
+            p.setBrush(QColor(0, 0, 0, 125))
+            p.drawPath(well_p)
+
+            # Unified glossy cross body
+            cross_p = _cross_path(0.0)
+            cg = QLinearGradient(QPointF(cx, cy - arm_ext), QPointF(cx, cy + arm_ext))
+            cg.setColorAt(0.0, pal["btn_top"].lighter(118))
+            cg.setColorAt(0.48, pal["btn_top"])
+            cg.setColorAt(1.0, pal["btn_bot"])
+            p.setPen(QPen(pal["btn_border"], 1.15))
+            p.setBrush(cg)
+            p.drawPath(cross_p)
+
+            # Highlight active pressed arm(s) cleanly clipped inside the unified cross
+            arm_rects = (
+                (QRectF(cx - hw, cy - arm_ext, arm_w, arm_ext - hw + 2.5), up),
+                (QRectF(cx - hw, cy + hw - 2.5, arm_w, arm_ext - hw + 2.5), down),
+                (QRectF(cx - arm_ext, cy - hw, arm_ext - hw + 2.5, arm_w), left),
+                (QRectF(cx + hw - 2.5, cy - hw, arm_ext - hw + 2.5, arm_w), right),
+            )
+            p.save()
+            p.setClipPath(cross_p)
+            for rect, pressed in arm_rects:
+                if pressed:
+                    ag = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+                    ag.setColorAt(0.0, acc.lighter(120))
+                    ag.setColorAt(1.0, acc)
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(ag)
+                    p.drawRoundedRect(rect, 2.2, 2.2)
+            # Subtle center concave dimple
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, 42))
+            p.drawEllipse(QPointF(cx, cy), 3.6, 3.6)
+            p.restore()
+            return
+
+        if self._layout_key in ("ps5", "ps4"):
+            # Authentic PlayStation 4-button split chevron/pentagon D-pad pointing inward
+            is_ps4 = self._layout_key == "ps4"
+            if is_ps4:
+                # Iconic DualShock 4 circular raised island bezel behind D-pad
+                island = QRadialGradient(QPointF(cx, cy - 8.0), 34.0)
+                island.setColorAt(0.0, QColor(255, 255, 255, 16))
+                island.setColorAt(0.82, QColor(0, 0, 0, 42))
+                island.setColorAt(1.0, QColor(0, 0, 0, 88))
+                p.setPen(QPen(QColor(255, 255, 255, 20), 1.0))
+                p.setBrush(island)
+                p.drawEllipse(QPointF(cx, cy), 31.5, 31.5)
+
+            gap = 2.4
+            outer = 22.8 if not is_ps4 else 21.8
+            tip_len = 6.4
+            hw = 6.6 if not is_ps4 else 6.4
+            # Build pointed chevron path for each direction (rotatable via QTransform)
+            dirs = (
+                (0.0, up),       # Up
+                (180.0, down),   # Down
+                (270.0, left),   # Left
+                (90.0, right),   # Right
+            )
+            is_white_ps5 = (self._layout_key == "ps5" and self._style_key == "white")
+            for angle_deg, pressed in dirs:
+                p.save()
+                p.translate(cx, cy)
+                p.rotate(angle_deg)
+                # Pointed cap pointing DOWN toward center (0, 0) from top (-outer)
+                bp = QPainterPath()
+                y_tip = -gap
+                y_shoulder = -(gap + tip_len)
+                y_top = -outer
+                bp.moveTo(0.0, y_tip)
+                bp.lineTo(-hw, y_shoulder)
+                bp.lineTo(-hw, y_top + 3.2)
+                bp.quadTo(-hw, y_top, -hw + 3.2, y_top)
+                bp.lineTo(hw - 3.2, y_top)
+                bp.quadTo(hw, y_top, hw, y_top + 3.2)
+                bp.lineTo(hw, y_shoulder)
+                bp.closeSubpath()
+
+                g = QLinearGradient(QPointF(0.0, y_top), QPointF(0.0, y_tip))
+                if pressed:
+                    g.setColorAt(0.0, acc.lighter(120))
+                    g.setColorAt(1.0, acc)
+                    pen_c = acc.lighter(135)
+                elif is_white_ps5:
+                    g.setColorAt(0.0, QColor(252, 253, 255, 250))
+                    g.setColorAt(1.0, QColor(220, 226, 236, 250))
+                    pen_c = QColor(148, 158, 178, 220)
+                else:
+                    g.setColorAt(0.0, pal["btn_top"].lighter(112))
+                    g.setColorAt(1.0, pal["btn_bot"])
+                    pen_c = pal["btn_border"]
+
+                p.setPen(QPen(pen_c, 1.15))
+                p.setBrush(g)
+                p.drawPath(bp)
+
+                # Subtle directional triangle pip
+                pip_col = QColor("#FFFFFF") if pressed else (
+                    QColor(135, 145, 165, 200) if is_white_ps5 else QColor(255, 255, 255, 78)
+                )
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(pip_col)
+                if is_ps4:
+                    # Outer triangle indicator on DS4 circular island
+                    py_m = y_top - 4.2
+                    tri = QPolygonF([
+                        QPointF(0.0, py_m - 2.2),
+                        QPointF(-2.6, py_m + 1.4),
+                        QPointF(2.6, py_m + 1.4),
+                    ])
+                else:
+                    # Subtle inward pip on DualSense cap
+                    py_m = y_top + 5.6
+                    tri = QPolygonF([
+                        QPointF(0.0, py_m - 1.7),
+                        QPointF(-2.1, py_m + 1.3),
+                        QPointF(2.1, py_m + 1.3),
+                    ])
+                p.drawPolygon(tri)
+                p.restore()
+            return
+
+        p.setPen(QPen(QColor(255, 255, 255, 18), 1.0))
+        p.setBrush(QColor(0, 0, 0, 55))
+        p.drawEllipse(QPointF(cx, cy), 22.0, 22.0)
 
         arm_w, arm_l = 10.5, 12.5
         arms = (
@@ -1190,13 +1394,12 @@ class FreeplayHudWindow(QWidget):
             p.setBrush(g)
             p.drawRoundedRect(rect, 3.0, 3.0)
 
-    def _draw_ps_symbol(self, p: QPainter, bx: float, by: float, sym: str, color: QColor) -> None:
-        p.setPen(QPen(color, 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    def _draw_ps_symbol(self, p: QPainter, bx: float, by: float, sym: str, color: QColor, r: float = 4.6) -> None:
+        p.setPen(QPen(color, 1.55, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        r = 3.8
         if sym == "tri":
             poly = QPolygonF([
-                QPointF(bx, by - r),
+                QPointF(bx, by - r * 0.96),
                 QPointF(bx - r * 0.92, by + r * 0.72),
                 QPointF(bx + r * 0.92, by + r * 0.72),
             ])
@@ -1210,19 +1413,66 @@ class FreeplayHudWindow(QWidget):
             p.drawLine(QPointF(bx - d, by - d), QPointF(bx + d, by + d))
             p.drawLine(QPointF(bx + d, by - d), QPointF(bx - d, by + d))
 
+    def _draw_ps_logo_emblem(self, p: QPainter, cx: float, cy: float, color: QColor, scale: float = 1.0) -> None:
+        """Draw a crisp minimal stylized PlayStation (PS) vector monogram."""
+        p.save()
+        p.translate(cx, cy)
+        p.scale(scale, scale)
+        p.setPen(QPen(color, 1.55, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        # Vertical P stem + upper loop
+        p.drawLine(QPointF(-0.5, -5.2), QPointF(-0.5, 4.4))
+        p_loop = QPainterPath()
+        p_loop.moveTo(-0.5, -5.0)
+        p_loop.cubicTo(3.4, -4.6, 3.6, -0.6, -0.5, -0.4)
+        p.drawPath(p_loop)
+        # Sweeping S base wings left and right
+        s_left = QPainterPath()
+        s_left.moveTo(-1.8, 1.6)
+        s_left.cubicTo(-6.2, 2.2, -6.2, 4.6, -2.0, 4.6)
+        p.drawPath(s_left)
+        s_right = QPainterPath()
+        s_right.moveTo(1.2, 1.6)
+        s_right.cubicTo(5.8, 1.2, 6.2, 4.0, 1.6, 4.5)
+        p.drawPath(s_right)
+        p.restore()
+
     def _draw_face_buttons(self, p: QPainter, cx: float, cy: float, pal: dict[str, QColor]) -> None:
         acc = pal["accent"]
         is_ps = self._layout_key in ("ps5", "ps4")
-        spread = 19.5
-        btn_r = 8.6
+        if self._layout_key == "ps5":
+            spread, btn_r, sym_r = 22.8, 10.0, 5.0
+        elif self._layout_key == "ps4":
+            spread, btn_r, sym_r = 21.8, 9.8, 4.9
+        elif self._layout_key == "xbox":
+            spread, btn_r, sym_r = 22.0, 10.0, 4.2
+        else:
+            spread, btn_r, sym_r = 19.5, 8.6, 3.8
 
-        # Authentic subtle Xbox letter colors when unpressed
+        if self._layout_key == "ps4":
+            # Iconic DualShock 4 circular raised island bezel behind face buttons
+            island = QRadialGradient(QPointF(cx, cy - 8.0), 34.0)
+            island.setColorAt(0.0, QColor(255, 255, 255, 16))
+            island.setColorAt(0.82, QColor(0, 0, 0, 42))
+            island.setColorAt(1.0, QColor(0, 0, 0, 88))
+            p.setPen(QPen(QColor(255, 255, 255, 20), 1.0))
+            p.setBrush(island)
+            p.drawEllipse(QPointF(cx, cy), 31.5, 31.5)
+
+        # Authentic subtle Xbox letter colors & classic PS4 colored symbols
         xbox_letter_cols = {
             "A": QColor("#36E080"),
             "B": QColor("#FF5C6C"),
             "X": QColor("#3CCBFF"),
             "Y": QColor("#FFD147"),
         }
+        ps4_sym_cols = {
+            "tri": QColor("#36D6A8"),
+            "cir": QColor("#FF6478"),
+            "cross": QColor("#74A6FF"),
+            "sqr": QColor("#E888C8"),
+        }
+        is_white_ps5 = (self._layout_key == "ps5" and self._style_key == "white")
         specs = (
             (0.0, spread, _BTN_SOUTH, "cross", "A"),
             (spread, 0.0, _BTN_EAST, "cir", "B"),
@@ -1253,16 +1503,39 @@ class FreeplayHudWindow(QWidget):
             if pressed:
                 bg.setColorAt(0.0, acc.lighter(118))
                 bg.setColorAt(1.0, acc)
+                b_pen = acc.lighter(130)
+            elif is_white_ps5:
+                bg.setColorAt(0.0, QColor(252, 253, 255, 250))
+                bg.setColorAt(1.0, QColor(218, 224, 236, 250))
+                b_pen = QColor(148, 158, 178, 225)
             else:
                 bg.setColorAt(0.0, pal["btn_top"])
                 bg.setColorAt(1.0, pal["btn_bot"])
+                b_pen = pal["btn_border"]
 
-            p.setPen(QPen(acc.lighter(130) if pressed else pal["btn_border"], 1.3))
+            p.setPen(QPen(b_pen, 1.3))
             p.setBrush(bg)
             p.drawEllipse(QPointF(bx, by), btn_r, btn_r)
 
+            if self._layout_key in ("xbox", "ps5", "ps4") and not pressed and self._style_key != "outline":
+                # Subtle glossy dome specular sheen
+                p.setPen(Qt.PenStyle.NoPen)
+                sheen = QLinearGradient(QPointF(bx, by - btn_r), QPointF(bx, by))
+                sheen.setColorAt(0.0, QColor(255, 255, 255, 50))
+                sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+                p.setBrush(sheen)
+                p.drawEllipse(QPointF(bx, by - btn_r * 0.24), btn_r * 0.72, btn_r * 0.44)
+
             if is_ps:
-                self._draw_ps_symbol(p, bx, by, ps_sym, QColor("#FFFFFF") if pressed else pal["btn_fg"])
+                if pressed:
+                    sym_col = QColor("#FFFFFF")
+                elif self._layout_key == "ps4":
+                    sym_col = ps4_sym_cols[ps_sym]
+                elif is_white_ps5:
+                    sym_col = QColor(118, 128, 146)
+                else:
+                    sym_col = pal["btn_fg"]
+                self._draw_ps_symbol(p, bx, by, ps_sym, sym_col, r=sym_r)
             else:
                 fg = QColor("#FFFFFF") if pressed else xbox_letter_cols[xb_lbl]
                 p.setPen(fg)
@@ -1317,89 +1590,274 @@ class FreeplayHudWindow(QWidget):
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.drawArc(QRectF(44, 38, 252, 38), 20 * 16, 140 * 16)
 
-        if self._layout_key in ("ps5", "ps4"):
+        if self._layout_key == "ps5":
+            # Iconic DualSense two-tone lower trim wrapping around sticks & down inner grip edges
             trim = QPainterPath()
-            trim.moveTo(120, 42)
-            trim.lineTo(220, 42)
-            trim.lineTo(210, 156)
-            trim.lineTo(130, 156)
+            trim.moveTo(106, 40)
+            trim.lineTo(234, 40)
+            trim.cubicTo(226, 70, 224, 92, 232, 108)
+            trim.cubicTo(246, 126, 268, 152, 294, 240)
+            trim.lineTo(256, 240)
+            trim.lineTo(226, 166)
+            trim.lineTo(114, 166)
+            trim.lineTo(84, 240)
+            trim.lineTo(46, 240)
+            trim.cubicTo(72, 152, 94, 126, 108, 108)
+            trim.cubicTo(116, 92, 114, 70, 106, 40)
             trim.closeSubpath()
-            tg = QLinearGradient(QPointF(170, 42), QPointF(170, 156))
-            tg.setColorAt(0.0, pal["trim_top"])
-            tg.setColorAt(1.0, pal["trim_bot"])
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(tg)
+
+            if self._style_key == "outline":
+                p.setPen(QPen(QColor(pal["border"].red(), pal["border"].green(), pal["border"].blue(), 110), 1.0))
+                p.setBrush(QColor(0, 0, 0, 42))
+            else:
+                tg = QLinearGradient(QPointF(170, 88), QPointF(170, 236))
+                tg.setColorAt(0.0, pal["trim_top"])
+                tg.setColorAt(1.0, pal["trim_bot"])
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(tg)
             p.drawPath(trim)
 
-            tp = QRectF(128, 48, 84, 46)
-            p.setPen(QPen(QColor(acc.red(), acc.green(), acc.blue(), 140), 1.4))
-            p.setBrush(pal["btn_bot"])
-            p.drawRoundedRect(tp, 7.0, 7.0)
+            # Iconic DualSense trapezoid touchpad (matches shell surface + glowing side lightbars)
+            tp_path = QPainterPath()
+            tp_path.moveTo(109, 39)
+            tp_path.lineTo(231, 39)
+            tp_path.lineTo(221, 94)
+            tp_path.quadTo(219, 103, 210, 103)
+            tp_path.lineTo(130, 103)
+            tp_path.quadTo(121, 103, 119, 94)
+            tp_path.closeSubpath()
 
+            if self._style_key == "outline":
+                p.setPen(QPen(pal["border"], 1.3))
+                p.setBrush(pal["btn_bot"])
+            else:
+                tpg = QLinearGradient(QPointF(170, 40), QPointF(170, 104))
+                tpg.setColorAt(0.0, pal["body_top"].lighter(104))
+                tpg.setColorAt(1.0, pal["body_top"].darker(106))
+                p.setPen(QPen(QColor(0, 0, 0, 110), 1.1))
+                p.setBrush(tpg)
+            p.drawPath(tp_path)
+
+            # DualSense glowing lightbar slits flanking the touchpad sides
+            lb_col = QColor(64, 148, 255) if self._style_key in ("white", "obsidian", "stealth") else acc
+            for sx0, sx1 in ((107.5, 117.5), (232.5, 222.5)):
+                p.setPen(QPen(QColor(lb_col.red(), lb_col.green(), lb_col.blue(), 95), 4.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QPointF(sx0, 44.0), QPointF(sx1, 96.0))
+                p.setPen(QPen(lb_col.lighter(120), 1.7, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                p.drawLine(QPointF(sx0, 44.0), QPointF(sx1, 96.0))
+
+            # Subtle centered white player indicator glow dot under touchpad
+            ind_g = QRadialGradient(QPointF(170.0, 106.5), 6.5)
+            ind_g.setColorAt(0.0, QColor(240, 248, 255, 220))
+            ind_g.setColorAt(1.0, QColor(240, 248, 255, 0))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(ind_g)
+            p.drawEllipse(QPointF(170.0, 106.5), 6.5, 2.2)
+
+            # DualSense speaker pinhole matrix (5 top, 4 bottom)
+            p.setBrush(QColor(0, 0, 0, 185) if self._style_key != "outline" else QColor(pal["border"].red(), pal["border"].green(), pal["border"].blue(), 130))
+            for i_d in range(5):
+                p.drawEllipse(QPointF(160.0 + i_d * 5.0, 113.0), 1.2, 1.2)
+            for i_d in range(4):
+                p.drawEllipse(QPointF(162.5 + i_d * 5.0, 117.5), 1.2, 1.2)
+
+            # PS Button with clean stylized PS monogram
             ps_p = _BTN_MODE in self._buttons
-            p.setPen(QPen(acc if ps_p else pal["btn_border"], 1.2))
-            p.setBrush(acc if ps_p else pal["btn_top"])
-            p.drawEllipse(QPointF(170, 138), 6.5, 6.5)
+            if ps_p:
+                ps_halo = QRadialGradient(QPointF(170.0, 134.0), 13.0)
+                ps_halo.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), 160))
+                ps_halo.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 0))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(ps_halo)
+                p.drawEllipse(QPointF(170.0, 134.0), 13.0, 13.0)
+            ps_col = acc.lighter(135) if ps_p else (QColor(175, 184, 202, 230) if self._style_key != "outline" else pal["btn_fg"])
+            self._draw_ps_logo_emblem(p, 170.0, 134.0, ps_col, scale=1.18)
+
+            # Mic Mute horizontal pill below PS button
+            p.setPen(QPen(QColor(255, 255, 255, 28), 0.9))
+            p.setBrush(QColor(24, 28, 38, 235))
+            p.drawRoundedRect(QRectF(163.5, 149.0, 13.0, 4.2), 2.1, 2.1)
+
+        elif self._layout_key == "ps4":
+            # DualShock 4 subtle matte lower grip base caps
+            if self._style_key != "outline":
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(0, 0, 0, 44))
+                p.drawEllipse(QPointF(48.0, 224.0), 34.0, 26.0)
+                p.drawEllipse(QPointF(292.0, 224.0), 34.0, 26.0)
+
+            # DualShock 4 rectangular touchpad with micro-dot grid + top lightbar slit
+            tp_r = QRectF(116.0, 43.0, 108.0, 58.0)
+            tp_path = QPainterPath()
+            tp_path.moveTo(tp_r.left(), tp_r.top())
+            tp_path.lineTo(tp_r.right(), tp_r.top())
+            tp_path.lineTo(tp_r.right(), tp_r.bottom() - 8.0)
+            tp_path.quadTo(tp_r.right(), tp_r.bottom(), tp_r.right() - 8.0, tp_r.bottom())
+            tp_path.lineTo(tp_r.left() + 8.0, tp_r.bottom())
+            tp_path.quadTo(tp_r.left(), tp_r.bottom(), tp_r.left(), tp_r.bottom() - 8.0)
+            tp_path.closeSubpath()
+
+            tpg = QLinearGradient(tp_r.topLeft(), tp_r.bottomLeft())
+            tpg.setColorAt(0.0, pal["trim_top"])
+            tpg.setColorAt(1.0, pal["trim_bot"])
+            p.setPen(QPen(QColor(255, 255, 255, 42) if self._style_key != "outline" else pal["border"], 1.3))
+            p.setBrush(tpg)
+            p.drawPath(tp_path)
+
+            # Subtle DS4 touchpad micro-dot matrix
+            p.save()
+            p.setClipPath(tp_path)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 24))
+            for gy in range(52, 98, 5):
+                for gx in range(122, 220, 5):
+                    p.drawRect(QRectF(gx, gy, 1.3, 1.3))
+
+            # Iconic DS4 thin horizontal glowing top lightbar slit
+            lb_col = QColor(64, 152, 255) if self._style_key in ("obsidian", "white", "stealth") else acc
+            p.setBrush(QColor(lb_col.red(), lb_col.green(), lb_col.blue(), 110))
+            p.drawRect(QRectF(122.0, 45.0, 96.0, 4.5))
+            p.setBrush(lb_col.lighter(128))
+            p.drawRect(QRectF(124.0, 46.0, 92.0, 1.8))
+            p.restore()
+
+            # DS4 classic 3-row speaker pinhole cluster (6 / 4 / 2)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, 185) if self._style_key != "outline" else QColor(pal["border"].red(), pal["border"].green(), pal["border"].blue(), 140))
+            for row_i, count in enumerate((6, 4, 2)):
+                ry = 113.0 + row_i * 4.2
+                x0 = 170.0 - (count - 1) * 2.4
+                for ci in range(count):
+                    p.drawEllipse(QPointF(x0 + ci * 4.8, ry), 1.15, 1.15)
+
+            # Round glossy DS4 PS Button with crisp white PS monogram
+            ps_p = _BTN_MODE in self._buttons
+            ps_r = 9.0
+            ps_cy = 143.0
+            pg = QLinearGradient(QPointF(170.0, ps_cy - ps_r), QPointF(170.0, ps_cy + ps_r))
+            if ps_p:
+                pg.setColorAt(0.0, acc.lighter(120))
+                pg.setColorAt(1.0, acc)
+            else:
+                pg.setColorAt(0.0, pal["btn_top"].lighter(115))
+                pg.setColorAt(1.0, pal["btn_bot"])
+            p.setPen(QPen(acc.lighter(130) if ps_p else pal["btn_border"], 1.25))
+            p.setBrush(pg)
+            p.drawEllipse(QPointF(170.0, ps_cy), ps_r, ps_r)
+            self._draw_ps_logo_emblem(p, 170.0, ps_cy, QColor("#FFFFFF") if ps_p else pal["btn_fg"], scale=0.95)
         else:
-            # Authentic Xbox One / Series X|S sculpted glossy V-brow collar around Guide sphere
+            # Sleek modern Xbox One sculpted top visor (subtle angled trapezoid, no harsh dark semicircle)
             brow = QPainterPath()
-            brow.moveTo(116, 40)
-            brow.lineTo(224, 40)
-            brow.cubicTo(214, 58, 200, 76, 170, 78)
-            brow.cubicTo(140, 76, 126, 58, 116, 40)
+            brow.moveTo(116, 44)
+            brow.lineTo(224, 44)
+            brow.cubicTo(216, 58, 208, 80, 194, 86)
+            brow.lineTo(146, 86)
+            brow.cubicTo(132, 80, 124, 58, 116, 44)
             brow.closeSubpath()
-            bg = QLinearGradient(QPointF(170, 40), QPointF(170, 78))
-            bg.setColorAt(0.0, pal["trim_top"])
-            bg.setColorAt(1.0, pal["trim_bot"])
-            p.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
-            p.setBrush(bg)
+            if self._style_key == "outline":
+                p.setPen(QPen(QColor(pal["border"].red(), pal["border"].green(), pal["border"].blue(), 110), 1.0))
+                p.setBrush(QColor(0, 0, 0, 38))
+            else:
+                bg = QLinearGradient(QPointF(170, 44), QPointF(170, 87))
+                bg.setColorAt(0.0, QColor(0, 0, 0, 92))
+                bg.setColorAt(0.55, QColor(0, 0, 0, 52))
+                bg.setColorAt(1.0, QColor(0, 0, 0, 12))
+                p.setPen(QPen(QColor(255, 255, 255, 16), 0.9))
+                p.setBrush(bg)
             p.drawPath(brow)
 
-            # Glowing Xbox Guide / Nexus sphere
+            # Authentic modern Xbox Guide / Nexus sphere with crisp tapered curved X logo
             g_pressed = _BTN_MODE in self._buttons
-            g_rad = 12.0
-            g_cy = 63.0
+            g_rad = 13.8
+            g_cy = 67.0
             if self._style_key != "outline":
-                g_grad = QRadialGradient(QPointF(168, g_cy - 2), g_rad)
+                # Subtle recessed bezel ring around the glowing Xbox sphere
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(QColor(0, 0, 0, 130))
+                p.drawEllipse(QPointF(170.0, g_cy), g_rad + 1.5, g_rad + 1.5)
+
+                g_grad = QRadialGradient(QPointF(167.2, g_cy - 3.5), g_rad * 1.15)
                 if g_pressed:
-                    g_grad.setColorAt(0.0, acc.lighter(135))
-                    g_grad.setColorAt(1.0, acc)
+                    g_grad.setColorAt(0.0, acc.lighter(142))
+                    g_grad.setColorAt(0.7, acc)
+                    g_grad.setColorAt(1.0, acc.darker(125))
                 else:
-                    g_grad.setColorAt(0.0, QColor(255, 255, 255, 252))
-                    g_grad.setColorAt(0.75, QColor(225, 232, 244, 248))
-                    g_grad.setColorAt(1.0, QColor(170, 180, 200, 240))
-                p.setPen(QPen(acc if g_pressed else QColor(16, 18, 24, 220), 1.4))
+                    g_grad.setColorAt(0.0, QColor(255, 255, 255, 255))
+                    g_grad.setColorAt(0.72, QColor(242, 246, 252, 255))
+                    g_grad.setColorAt(1.0, QColor(198, 206, 218, 252))
+                p.setPen(QPen(acc if g_pressed else QColor(20, 24, 32, 210), 1.1))
                 p.setBrush(g_grad)
-                p.drawEllipse(QPointF(170, g_cy), g_rad, g_rad)
-                slit_col = QColor("#FFFFFF") if g_pressed else QColor(18, 20, 26, 240)
+                p.drawEllipse(QPointF(170.0, g_cy), g_rad, g_rad)
+                slit_col = QColor("#FFFFFF") if g_pressed else QColor(18, 20, 26, 245)
             else:
                 p.setPen(QPen(acc if g_pressed else pal["border"], 1.5))
                 p.setBrush(acc if g_pressed else pal["btn_bot"])
-                p.drawEllipse(QPointF(170, g_cy), g_rad, g_rad)
+                p.drawEllipse(QPointF(170.0, g_cy), g_rad, g_rad)
                 slit_col = QColor("#FFFFFF") if g_pressed else pal["btn_fg"]
 
-            # Authentic curved Xbox Nexus X arcs
-            p.setPen(QPen(slit_col, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            x1 = QPainterPath()
-            x1.moveTo(162.5, g_cy - 6.0)
-            x1.quadTo(170.0, g_cy - 1.0, 177.5, g_cy + 6.5)
-            x2 = QPainterPath()
-            x2.moveTo(177.5, g_cy - 6.0)
-            x2.quadTo(170.0, g_cy - 1.0, 162.5, g_cy + 6.5)
-            p.drawPath(x1)
-            p.drawPath(x2)
+            # Authentic tapered curved Xbox X arcs clipped cleanly inside the Guide sphere
+            sphere_clip = QPainterPath()
+            sphere_clip.addEllipse(QPointF(170.0, g_cy), g_rad - 0.5, g_rad - 0.5)
+            p.save()
+            p.setClipPath(sphere_clip)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(slit_col)
 
-            # Compact Share pill centered below View / Menu
-            p.setPen(QPen(pal["btn_border"], 1.0))
-            p.setBrush(pal["btn_bot"])
-            p.drawRoundedRect(QRectF(164, 102, 12, 6), 2.8, 2.8)
+            # Left-to-right sweeping curved tapered band (upper-left to lower-right)
+            band1 = QPainterPath()
+            band1.moveTo(160.4, g_cy - 11.6)
+            band1.cubicTo(167.6, g_cy - 7.2, 176.0, g_cy - 0.4, 180.8, g_cy + 11.2)
+            band1.lineTo(177.2, g_cy + 12.6)
+            band1.cubicTo(173.4, g_cy + 2.0, 166.0, g_cy - 4.4, 158.8, g_cy - 9.8)
+            band1.closeSubpath()
+
+            # Right-to-left sweeping curved tapered band (upper-right to lower-left)
+            band2 = QPainterPath()
+            band2.moveTo(179.6, g_cy - 11.6)
+            band2.cubicTo(172.4, g_cy - 7.2, 164.0, g_cy - 0.4, 159.2, g_cy + 11.2)
+            band2.lineTo(162.8, g_cy + 12.6)
+            band2.cubicTo(166.6, g_cy + 2.0, 174.0, g_cy - 4.4, 181.2, g_cy - 9.8)
+            band2.closeSubpath()
+
+            p.drawPath(band1.united(band2))
+            p.restore()
         p.restore()
 
-        # Select / Start (View / Menu) buttons
+        # Select / Start (Create/Share & Options / View & Menu) buttons
         sel_p = _BTN_SELECT in self._buttons
         st_p = _BTN_START in self._buttons
-        if self._layout_key != "xbox":
+        if self._layout_key == "ps5":
+            # Tilted sleek DualSense Create (-10°) & Options (+10°) pills with subtle icon pips
+            is_white_ps5 = (self._style_key == "white")
+            for cx_p, ang, pressed, is_left in ((99.0, -10.0, sel_p, True), (241.0, 10.0, st_p, False)):
+                cy_p = 63.0
+                p.save()
+                p.translate(cx_p, cy_p)
+                p.rotate(ang)
+                pill_fill = acc if pressed else (QColor(242, 246, 252) if is_white_ps5 else pal["btn_top"])
+                pill_border = acc.lighter(130) if pressed else (QColor(148, 158, 178, 220) if is_white_ps5 else pal["btn_border"])
+                p.setPen(QPen(pill_border, 1.15))
+                p.setBrush(pill_fill)
+                p.drawRoundedRect(QRectF(-3.6, -7.2, 7.2, 14.4), 3.6, 3.6)
+                # Subtle Create 3-ray / Options 3-bar icon above pill
+                ic_col = QColor(126, 136, 156, 200) if is_white_ps5 else QColor(255, 255, 255, 115)
+                p.setPen(QPen(ic_col, 0.95, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+                if is_left:
+                    p.drawLine(QPointF(0.0, -10.0), QPointF(0.0, -12.6))
+                    p.drawLine(QPointF(-2.2, -9.6), QPointF(-3.8, -11.6))
+                    p.drawLine(QPointF(2.2, -9.6), QPointF(3.8, -11.6))
+                else:
+                    for dy_o in (-12.4, -10.8, -9.2):
+                        p.drawLine(QPointF(-2.4, dy_o), QPointF(2.4, dy_o))
+                p.restore()
+        elif self._layout_key == "ps4":
+            # Vertical DualShock 4 Share & Options pills
+            for cx_p, pressed in ((102.0, sel_p), (238.0, st_p)):
+                r_p = QRectF(cx_p - 4.0, 53.5, 8.0, 17.0)
+                p.setPen(QPen(acc.lighter(130) if pressed else pal["btn_border"], 1.15))
+                p.setBrush(acc if pressed else pal["btn_top"])
+                p.drawRoundedRect(r_p, 4.0, 4.0)
+        elif self._layout_key != "xbox":
             r_sel = QRectF(114, 54, 7.5, 14.5)
             r_st = QRectF(218.5, 54, 7.5, 14.5)
             p.setPen(QPen(acc if sel_p else pal["btn_border"], 1.1))
@@ -1409,27 +1867,58 @@ class FreeplayHudWindow(QWidget):
             p.setBrush(acc if st_p else pal["btn_top"])
             p.drawRoundedRect(r_st, 3.5, 3.5)
         else:
-            for cx_b, pressed in ((148.0, sel_p), (192.0, st_p)):
-                p.setPen(QPen(acc if pressed else pal["btn_border"], 1.1))
-                p.setBrush(acc if pressed else pal["btn_top"])
-                p.drawEllipse(QPointF(cx_b, 92.0), 5.6, 5.6)
+            for cx_b, pressed, kind in ((144.5, sel_p, "view"), (195.5, st_p, "menu")):
+                cy_b = 101.0
+                r_b = 7.0
+                bg_vm = QLinearGradient(QPointF(cx_b, cy_b - r_b), QPointF(cx_b, cy_b + r_b))
+                if pressed:
+                    bg_vm.setColorAt(0.0, acc.lighter(118))
+                    bg_vm.setColorAt(1.0, acc)
+                else:
+                    bg_vm.setColorAt(0.0, pal["btn_top"])
+                    bg_vm.setColorAt(1.0, pal["btn_bot"])
+                p.setPen(QPen(acc.lighter(130) if pressed else pal["btn_border"], 1.15))
+                p.setBrush(bg_vm)
+                p.drawEllipse(QPointF(cx_b, cy_b), r_b, r_b)
+
+                icon_col = QColor("#FFFFFF") if pressed else QColor(pal["btn_fg"].red(), pal["btn_fg"].green(), pal["btn_fg"].blue(), 220)
+                p.setPen(QPen(icon_col, 1.05, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                if kind == "view":
+                    # Iconic Xbox View overlapping windows glyph
+                    p.drawRect(QRectF(cx_b - 2.9, cy_b - 2.6, 3.6, 3.3))
+                    p.drawRect(QRectF(cx_b - 0.7, cy_b - 0.6, 3.6, 3.3))
+                else:
+                    # Iconic Xbox Menu three horizontal bars
+                    for dy_m in (-2.2, 0.0, 2.2):
+                        p.drawLine(QPointF(cx_b - 3.1, cy_b + dy_m), QPointF(cx_b + 3.1, cy_b + dy_m))
 
         # 3. Layout-Specific Sticks, D-Pad & Face Buttons
-        is_asym = self._layout_key in ("xbox", "xbox360", "switch_pro")
-        if is_asym:
+        if self._layout_key == "xbox":
+            self._draw_stick(p, 84, 101, 24.5, self._lx, self._ly, _BTN_THUMBL in self._buttons, pal)
+            self._draw_dpad(p, 125, 149, pal)
+            self._draw_face_buttons(p, 254, 101, pal)
+            self._draw_stick(p, 214, 149, 24.5, self._rx, self._ry, _BTN_THUMBR in self._buttons, pal)
+        elif self._layout_key in ("xbox360", "switch_pro"):
             self._draw_stick(p, 88, 95, 22.0, self._lx, self._ly, _BTN_THUMBL in self._buttons, pal)
             self._draw_dpad(p, 128, 134, pal)
             self._draw_face_buttons(p, 252, 95, pal)
             self._draw_stick(p, 212, 134, 22.0, self._rx, self._ry, _BTN_THUMBR in self._buttons, pal)
+        elif self._layout_key == "ps5":
+            self._draw_dpad(p, 74, 96, pal)
+            self._draw_face_buttons(p, 266, 96, pal)
+            self._draw_stick(p, 122, 139, 23.5, self._lx, self._ly, _BTN_THUMBL in self._buttons, pal)
+            self._draw_stick(p, 218, 139, 23.5, self._rx, self._ry, _BTN_THUMBR in self._buttons, pal)
         else:
-            self._draw_dpad(p, 82, 92, pal)
-            self._draw_face_buttons(p, 258, 92, pal)
-            self._draw_stick(p, 128, 134, 21.5, self._lx, self._ly, _BTN_THUMBL in self._buttons, pal)
-            self._draw_stick(p, 212, 134, 21.5, self._rx, self._ry, _BTN_THUMBR in self._buttons, pal)
+            # PS4 DualShock 4
+            self._draw_dpad(p, 74, 94, pal)
+            self._draw_face_buttons(p, 266, 94, pal)
+            self._draw_stick(p, 120, 143, 24.0, self._lx, self._ly, _BTN_THUMBL in self._buttons, pal)
+            self._draw_stick(p, 220, 143, 24.0, self._rx, self._ry, _BTN_THUMBR in self._buttons, pal)
 
         # I4: Optional Custom Center Logo / Esports Emblem
         if self._center_logo_pix is not None:
-            lrect = QRectF(152, 56, 36, 30) if self._layout_key in ("ps5", "ps4") else QRectF(157, 50, 26, 26)
+            lrect = QRectF(146, 54, 48, 38) if self._layout_key in ("ps5", "ps4") else QRectF(157, 50, 26, 26)
             scaled = self._center_logo_pix.scaled(
                 int(lrect.width() * 2),
                 int(lrect.height() * 2),
@@ -1457,7 +1946,8 @@ class FreeplayHudWindow(QWidget):
             while self._press_times and (now_s - self._press_times[0]) > 1.0:
                 self._press_times.popleft()
             ips = len(self._press_times)
-            badge = QRectF(112, 206, 116, 20)
+            badge_y = 240 if self._layout_key in ("xbox", "ps5", "ps4") else 206
+            badge = QRectF(112, badge_y, 116, 20)
             p.setPen(QPen(QColor(acc.red(), acc.green(), acc.blue(), 160), 1.1))
             p.setBrush(QColor(11, 14, 22, 224))
             p.drawRoundedRect(badge, 7.0, 7.0)
@@ -1468,13 +1958,19 @@ class FreeplayHudWindow(QWidget):
         p.end()
 
     def _button_ripple_pos(self, bcode: int) -> tuple[float, float]:
-        is_asym = self._layout_key in ("xbox", "xbox360", "switch_pro")
-        fcx, fcy = (252.0, 95.0) if is_asym else (258.0, 92.0)
+        if self._layout_key == "xbox":
+            fcx, fcy, sp = 254.0, 101.0, 22.0
+        elif self._layout_key in ("xbox360", "switch_pro"):
+            fcx, fcy, sp = 252.0, 95.0, 19.5
+        elif self._layout_key == "ps5":
+            fcx, fcy, sp = 266.0, 96.0, 22.8
+        else:
+            fcx, fcy, sp = 266.0, 94.0, 21.8
         mapping = {
-            _BTN_SOUTH: (fcx, fcy + 19.5),
-            _BTN_EAST: (fcx + 19.5, fcy),
-            _BTN_WEST: (fcx - 19.5, fcy),
-            _BTN_NORTH: (fcx, fcy - 19.5),
+            _BTN_SOUTH: (fcx, fcy + sp),
+            _BTN_EAST: (fcx + sp, fcy),
+            _BTN_WEST: (fcx - sp, fcy),
+            _BTN_NORTH: (fcx, fcy - sp),
             _BTN_TL: (92.0, 44.0),
             _BTN_TR: (248.0, 44.0),
         }

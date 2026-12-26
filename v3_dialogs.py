@@ -178,6 +178,14 @@ class CalibrationWizardDialog(QDialog):
             self._on_apply(self._result)
             self.accept()
 
+    def done(self, result: int) -> None:
+        self._timer.stop()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._timer.stop()
+        super().closeEvent(event)
+
 
 # ---------------------------------------------------------------------------
 # C4: Custom HUD Skin / 3-Stop Gradient Builder
@@ -367,6 +375,14 @@ class FlipCancelTrainerDialog(QDialog):
                 self.history.insertItem(0, line)
                 self._armed_t = None
 
+    def done(self, result: int) -> None:
+        self._timer.stop()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._timer.stop()
+        super().closeEvent(event)
+
 
 # ---------------------------------------------------------------------------
 # D4: Analog Stick Replay Recorder & Slow-Mo Scrubber
@@ -506,6 +522,14 @@ class InputReplayDialog(QDialog):
         except Exception as exc:
             QMessageBox.warning(self, "Load Error", str(exc))
 
+    def done(self, result: int) -> None:
+        self._timer.stop()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._timer.stop()
+        super().closeEvent(event)
+
 
 # ---------------------------------------------------------------------------
 # D5: Controller Wear & Health Report Card
@@ -610,6 +634,10 @@ class ProfileDiffDialog(QDialog):
 
         self.table = QTableWidget(0, 3, self)
         self.table.setHorizontalHeaderLabels(["Parameter", "Profile A", "Profile B"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setColumnWidth(0, 195)
+        self.table.setColumnWidth(1, 190)
         self.table.horizontalHeader().setStretchLastSection(True)
         root.addWidget(self.table, 1)
 

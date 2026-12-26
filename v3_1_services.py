@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import shutil
@@ -184,3 +186,73 @@ def build_pro_preset_catalog() -> list[Profile]:
             right_stick_enabled=True,
         ),
     ]
+
+
+# ---------------------------------------------------------------------------
+# v3.2.0 Rotating Diagnostic File Logger & Screen Geometry Clamp
+# ---------------------------------------------------------------------------
+
+def default_log_path() -> Path:
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg) if xdg else (Path.home() / ".cache")
+    return base / "hybristick-linux" / "hybristick.log"
+
+
+_APP_LOGGER: logging.Logger | None = None
+
+
+def get_app_logger(log_path: Path | None = None) -> logging.Logger:
+    """Return a singleton rotating file logger (512 KB, 2 backups) for runtime diagnostics."""
+    global _APP_LOGGER
+    if _APP_LOGGER is not None and log_path is None:
+        return _APP_LOGGER
+    target = log_path or default_log_path()
+    logger = logging.getLogger("hybristick" if log_path is None else f"hybristick.{target.stem}")
+    logger.setLevel(logging.INFO)
+    if not logger.handlers:
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            handler = RotatingFileHandler(target, maxBytes=512 * 1024, backupCount=2, encoding="utf-8")
+            handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S"))
+            logger.addHandler(handler)
+        except OSError:
+            logger.addHandler(logging.NullHandler())
+    if log_path is None:
+        _APP_LOGGER = logger
+    return logger
+
+
+def read_diagnostic_log(log_path: Path | None = None, max_chars: int = 12000) -> str:
+    """Read the tail of the HybriStick rotating diagnostic log."""
+    target = log_path or default_log_path()
+    if not target.is_file():
+        return f"No diagnostic log recorded yet ({target})."
+    try:
+        text = target.read_text(encoding="utf-8", errors="ignore")
+        return text[-max_chars:] if len(text) > max_chars else text
+    except OSError as exc:
+        return f"Unable to read log: {exc}"
+
+
+def clamp_rect_to_screens(
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    screen_rects: list[tuple[int, int, int, int]],
+) -> tuple[int, int]:
+    """Ensure a restored window top-left (x, y) is visible on at least one connected screen."""
+    if not screen_rects:
+        return (max(0, int(x)), max(0, int(y)))
+    cx = x + w // 2
+    cy = y + h // 2
+    for sx, sy, sw, sh in screen_rects:
+        if sx <= cx <= sx + sw and sy <= cy <= sy + sh:
+            nx = max(sx, min(sx + max(0, sw - w), x))
+            ny = max(sy, min(sy + max(0, sh - h), y))
+            return (nx, ny)
+    # Fallback to primary screen (first rect)
+    sx, sy, sw, sh = screen_rects[0]
+    nx = max(sx, min(sx + max(0, sw - w), x))
+    ny = max(sy, min(sy + max(0, sh - h), y))
+    return (nx, ny)

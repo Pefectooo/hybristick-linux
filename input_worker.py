@@ -435,6 +435,7 @@ class InputWorker:
         self._on_button_event: Callable[[str, bool], None] | None = on_button_event
 
         self._lock = threading.Lock()
+        self._uinput_write_lock = threading.Lock()
         self._wake_r, self._wake_w = os.pipe()
         os.set_blocking(self._wake_r, False)
         os.set_blocking(self._wake_w, False)
@@ -685,42 +686,57 @@ class InputWorker:
                         lx = max(-1.0, min(1.0, float(step.get("x", 0.0))))
                         ly = max(-1.0, min(1.0, float(step.get("y", 0.0))))
                         self._gamepad_macro_stick = (lx, ly)
-                        ui = self._uinput
-                        if ui is not None:
-                            ui.write(EV_ABS, ABS_X, denormalize_stick_axis(lx))
-                            ui.write(EV_ABS, ABS_Y, denormalize_stick_axis(ly))
-                            ui.syn()
+                        with self._uinput_write_lock:
+                            ui = self._uinput
+                            if ui is not None:
+                                try:
+                                    ui.write(EV_ABS, ABS_X, denormalize_stick_axis(lx))
+                                    ui.write(EV_ABS, ABS_Y, denormalize_stick_axis(ly))
+                                    ui.syn()
+                                except OSError:
+                                    pass
                     elif stype == "stick_release":
                         self._gamepad_macro_stick = None
+                        self._wake()
                     elif stype == "btn_press":
                         code = int(step.get("code", 0))
                         if code > 0:
                             pressed_codes.add(code)
-                            ui = self._uinput
-                            if ui is not None:
-                                ui.write(EV_KEY, code, 1)
-                                ui.syn()
+                            with self._uinput_write_lock:
+                                ui = self._uinput
+                                if ui is not None:
+                                    try:
+                                        ui.write(EV_KEY, code, 1)
+                                        ui.syn()
+                                    except OSError:
+                                        pass
                     elif stype == "btn_release":
                         code = int(step.get("code", 0))
                         if code > 0:
                             pressed_codes.discard(code)
-                            ui = self._uinput
-                            if ui is not None:
-                                ui.write(EV_KEY, code, 0)
-                                ui.syn()
+                            with self._uinput_write_lock:
+                                ui = self._uinput
+                                if ui is not None:
+                                    try:
+                                        ui.write(EV_KEY, code, 0)
+                                        ui.syn()
+                                    except OSError:
+                                        pass
             finally:
                 self._gamepad_macro_stick = None
-                ui = self._uinput
-                if ui is not None:
-                    for code in list(pressed_codes):
+                with self._uinput_write_lock:
+                    ui = self._uinput
+                    if ui is not None:
+                        for code in list(pressed_codes):
+                            try:
+                                ui.write(EV_KEY, code, 0)
+                            except Exception:
+                                pass
                         try:
-                            ui.write(EV_KEY, code, 0)
+                            ui.syn()
                         except Exception:
                             pass
-                    try:
-                        ui.syn()
-                    except Exception:
-                        pass
+                self._wake()
 
         threading.Thread(target=_runner, name="HybriStickGamepadMacro", daemon=True).start()
 
@@ -807,13 +823,14 @@ class InputWorker:
             self._uinput_error = f"Virtual controller unavailable: {exc}"
 
     def _close_uinput_locked(self) -> None:
-        ui = self._uinput
-        self._uinput = None
-        if ui is not None:
-            try:
-                ui.close()
-            except Exception:
-                pass
+        with self._uinput_write_lock:
+            ui = self._uinput
+            self._uinput = None
+            if ui is not None:
+                try:
+                    ui.close()
+                except Exception:
+                    pass
 
     def _grab_locked(self) -> None:
         if self._device is None or self._grabbed:

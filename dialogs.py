@@ -127,6 +127,12 @@ class HealthDoctorDialog(QDialog):
         self.fix_btn.clicked.connect(self._handle_fix_all)
         btn_row.addWidget(self.fix_btn)
 
+        self.logs_btn = QPushButton("View Logs", self)
+        self.logs_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.logs_btn.setToolTip("Inspect ~/.cache/hybristick-linux/hybristick.log")
+        self.logs_btn.clicked.connect(self._open_log_viewer)
+        btn_row.addWidget(self.logs_btn)
+
         close_btn = QPushButton("Close", self)
         close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         close_btn.clicked.connect(self.accept)
@@ -190,6 +196,26 @@ class HealthDoctorDialog(QDialog):
         self._on_fix_all()
         self.refresh_checks()
 
+    def _open_log_viewer(self) -> None:
+        from v3_1_services import default_log_path, read_diagnostic_log
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"HybriStick Diagnostic Log — {default_log_path()}")
+        dlg.resize(640, 380)
+        lay = QVBoxLayout(dlg)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(8)
+        view = QTextBrowser(dlg)
+        view.setPlainText(read_diagnostic_log())
+        lay.addWidget(view, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        cls = QPushButton("Close", dlg)
+        cls.clicked.connect(dlg.accept)
+        row.addWidget(cls)
+        lay.addLayout(row)
+        dlg.exec()
+
 
 SpeedflipReadinessDialog = HealthDoctorDialog
 
@@ -199,6 +225,8 @@ class ShortcutsDialog(QDialog):
 
     _ITEMS: tuple[tuple[str, str], ...] = (
         ("Ctrl + K", "Open Quick Command Palette (fuzzy search actions, profiles & macros)"),
+        ("Ctrl + Shift + H", "Toggle Gamepad Overlay HUD"),
+        ("Ctrl + M", "Toggle Compact Mini Mode"),
         ("Ctrl + Z", "Undo last stick / trigger / curve edit"),
         ("Ctrl + Y  /  Ctrl + Shift + Z", "Redo undone edit"),
         ("Ctrl + S", "Save active tuning profile"),

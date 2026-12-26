@@ -85,7 +85,9 @@ from v3_1_dialogs import (
 )
 from v3_1_services import (
     SessionHistoryStore,
+    clamp_rect_to_screens,
     export_profile_to_gist,
+    get_app_logger,
     import_profile_from_gist,
 )
 from macros.config import sync_autostart_entry
@@ -130,7 +132,7 @@ from widgets import (
     set_accent_theme,
 )
 
-APP_VERSION = "3.1.1"
+APP_VERSION = "3.2.0"
 APP_DIR = Path(__file__).resolve().parent
 ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
 CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
@@ -162,13 +164,17 @@ def load_stylesheet(accent_key: str = "crimson", surface_key: str = "obsidian") 
     if surface_key in SURFACE_THEMES and surface_key != "obsidian":
         _lbl, win_bg, card_bg, bdr = SURFACE_THEMES[surface_key]
         css = (
-            css.replace("#0B0D12", win_bg)
-            .replace("#0b0d12", win_bg)
+            css.replace("#0B0C10", win_bg)
+            .replace("#0b0c10", win_bg)
+            .replace("#0B0D12", win_bg)
+            .replace("#0D0F15", win_bg)
             .replace("#0F1117", win_bg)
+            .replace("#101219", card_bg)
             .replace("#12151E", card_bg)
             .replace("#13151C", card_bg)
             .replace("#151822", card_bg)
             .replace("#232734", bdr)
+            .replace("#252A38", bdr)
         )
     return css
 
@@ -304,6 +310,9 @@ class MainWindow(QMainWindow):
         self._surface_theme: str = str(self._settings.get("surface_theme") or "obsidian")
         self._status_pill: StatusPillHudWindow | None = None
         self._session_store = SessionHistoryStore()
+        self._logger = get_app_logger()
+        self._shutting_down = False
+        self._saved_diag_visible = False
         self._profile_cycle_hotkey: list[str] = list(self._settings.get("profile_cycle_hotkey") or [])
         self._auto_switched_from_default = False
         self._ab_active = False
@@ -1933,57 +1942,17 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(card, 1)
 
-        # Preferences card.
+        # Preferences card (grouped into 3 crisp sub-sections for v3.2.0).
         pref_card = QFrame(page)
         pref_card.setObjectName("Card")
         pl = QVBoxLayout(pref_card)
         pl.setContentsMargins(16, 13, 16, 13)
         pl.setSpacing(8)
-        pl.addWidget(_make_section_label("APPLICATION SETTINGS", pref_card))
-
-        tray_row = QHBoxLayout()
-        t_lbl = QLabel("Minimize to System Tray on Close", pref_card)
-        t_lbl.setObjectName("ControlLabel")
-        tray_row.addWidget(t_lbl, 1)
-        self.tray_close_toggle = ToggleSwitch(pref_card)
-        self.tray_close_toggle.setChecked(self._minimize_to_tray)
-        self.tray_close_toggle.toggled.connect(self._on_minimize_to_tray_toggled)
-        tray_row.addWidget(self.tray_close_toggle)
-        pl.addLayout(tray_row)
-
-        auto_row = QHBoxLayout()
-        a_lbl = QLabel("Start Minimized on Login (Autostart)", pref_card)
-        a_lbl.setObjectName("ControlLabel")
-        auto_row.addWidget(a_lbl, 1)
-        self.autostart_toggle = ToggleSwitch(pref_card)
-        self.autostart_toggle.setChecked(self._autostart_enabled)
-        self.autostart_toggle.toggled.connect(self._on_autostart_toggled)
-        auto_row.addWidget(self.autostart_toggle)
-        pl.addLayout(auto_row)
-
-        asw_row = QHBoxLayout()
-        asw_lbl = QLabel("Auto-Switch Profiles by Focused Game", pref_card)
-        asw_lbl.setObjectName("ControlLabel")
-        asw_row.addWidget(asw_lbl, 1)
-        self.auto_switch_toggle = ToggleSwitch(pref_card)
-        self.auto_switch_toggle.setChecked(self._auto_switch_enabled)
-        self.auto_switch_toggle.toggled.connect(self._on_auto_switch_toggled)
-        asw_row.addWidget(self.auto_switch_toggle)
-        pl.addLayout(asw_row)
-
-        devp_row = QHBoxLayout()
-        devp_lbl = QLabel("Remember Profile Per Controller (VID:PID)", pref_card)
-        devp_lbl.setObjectName("ControlLabel")
-        devp_row.addWidget(devp_lbl, 1)
-        self.dev_profile_toggle = ToggleSwitch(pref_card)
-        self.dev_profile_toggle.setChecked(self._remember_profile_per_device)
-        self.dev_profile_toggle.toggled.connect(self._on_remember_device_profile_toggled)
-        devp_row.addWidget(self.dev_profile_toggle)
-        pl.addLayout(devp_row)
+        pl.addWidget(_make_section_label("APPEARANCE & STARTUP", pref_card))
 
         theme_row = QHBoxLayout()
         theme_row.setSpacing(8)
-        th_lbl = QLabel("Accent Theme", pref_card)
+        th_lbl = QLabel("Accent & Surface Theme", pref_card)
         th_lbl.setObjectName("ControlLabel")
         theme_row.addWidget(th_lbl, 1)
         self.accent_combo = QComboBox(pref_card)
@@ -2003,6 +1972,19 @@ class MainWindow(QMainWindow):
         self.surface_combo.currentIndexChanged.connect(self._on_surface_theme_changed)
         theme_row.addWidget(self.surface_combo)
         pl.addLayout(theme_row)
+
+        tray_row = QHBoxLayout()
+        t_lbl = QLabel("Minimize to System Tray on Close", pref_card)
+        t_lbl.setObjectName("ControlLabel")
+        tray_row.addWidget(t_lbl, 1)
+        self.tray_close_toggle = ToggleSwitch(pref_card)
+        self.tray_close_toggle.setChecked(self._minimize_to_tray)
+        self.tray_close_toggle.toggled.connect(self._on_minimize_to_tray_toggled)
+        tray_row.addWidget(self.tray_close_toggle)
+        pl.addLayout(tray_row)
+
+        pl.addWidget(_make_divider(pref_card))
+        pl.addWidget(_make_section_label("GAMEPAD HUD & STREAMING", pref_card))
 
         hud_row = QHBoxLayout()
         hud_row.setSpacing(6)
@@ -2130,6 +2112,29 @@ class MainWindow(QMainWindow):
         self.hud_logo_btn.clicked.connect(self._on_pick_hud_logo)
         hud_v31_row.addWidget(self.hud_logo_btn)
         pl.addLayout(hud_v31_row)
+
+        pl.addWidget(_make_divider(pref_card))
+        pl.addWidget(_make_section_label("HARDWARE, PROFILES & CONTROLS", pref_card))
+
+        asw_row = QHBoxLayout()
+        asw_lbl = QLabel("Auto-Switch Profiles by Focused Game", pref_card)
+        asw_lbl.setObjectName("ControlLabel")
+        asw_row.addWidget(asw_lbl, 1)
+        self.auto_switch_toggle = ToggleSwitch(pref_card)
+        self.auto_switch_toggle.setChecked(self._auto_switch_enabled)
+        self.auto_switch_toggle.toggled.connect(self._on_auto_switch_toggled)
+        asw_row.addWidget(self.auto_switch_toggle)
+        pl.addLayout(asw_row)
+
+        devp_row = QHBoxLayout()
+        devp_lbl = QLabel("Remember Profile Per Controller (VID:PID)", pref_card)
+        devp_lbl.setObjectName("ControlLabel")
+        devp_row.addWidget(devp_lbl, 1)
+        self.dev_profile_toggle = ToggleSwitch(pref_card)
+        self.dev_profile_toggle.setChecked(self._remember_profile_per_device)
+        self.dev_profile_toggle.toggled.connect(self._on_remember_device_profile_toggled)
+        devp_row.addWidget(self.dev_profile_toggle)
+        pl.addLayout(devp_row)
 
         # B6: Virtual Controller Identity + C5: LED Lightbar Sync
         id_row = QHBoxLayout()
@@ -2280,12 +2285,9 @@ class MainWindow(QMainWindow):
         self._tray_hud_lock_action.triggered.connect(self.toggle_hud_click_through)
         menu.addAction(self._tray_hud_lock_action)
 
-        hud_style_menu = QMenu("HUD Style", menu)
-        for skey, slabel in HUD_STYLES:
-            sa = QAction(slabel, hud_style_menu)
-            sa.triggered.connect(lambda _c=False, k=skey: self._tray_pick_hud_style(k))
-            hud_style_menu.addAction(sa)
-        menu.addMenu(hud_style_menu)
+        self._tray_hud_style_menu = QMenu("HUD Style", menu)
+        self._rebuild_tray_hud_styles()
+        menu.addMenu(self._tray_hud_style_menu)
 
         prof_menu = QMenu("Switch Profile", menu)
         menu.addMenu(prof_menu)
@@ -2339,6 +2341,22 @@ class MainWindow(QMainWindow):
     def _on_tray_active_toggled(self, checked: bool) -> None:
         self.master_btn.setChecked(checked)
         self._on_master_toggled(checked)
+
+    def _rebuild_tray_hud_styles(self) -> None:
+        if not hasattr(self, "_tray_hud_style_menu"):
+            return
+        self._tray_hud_style_menu.clear()
+        for skey, slabel in HUD_STYLES:
+            sa = QAction(slabel, self._tray_hud_style_menu)
+            sa.triggered.connect(lambda _c=False, k=skey: self._tray_pick_hud_style(k))
+            self._tray_hud_style_menu.addAction(sa)
+        custom_skins = dict(self._settings.get("hud_custom_skins") or {})
+        if custom_skins:
+            self._tray_hud_style_menu.addSeparator()
+            for skey in sorted(custom_skins.keys()):
+                sa = QAction(f"★ {skey.replace('custom:', '')}", self._tray_hud_style_menu)
+                sa.triggered.connect(lambda _c=False, k=skey: self._tray_pick_hud_style(k))
+                self._tray_hud_style_menu.addAction(sa)
 
     def _tray_pick_hud_style(self, style_k: str) -> None:
         idx = self.hud_style_combo.findData(style_k)
@@ -2570,7 +2588,7 @@ class MainWindow(QMainWindow):
     def _mark_profile_dirty(self, dirty: bool) -> None:
         self._profile_dirty = bool(dirty)
         if hasattr(self, "btn_prof_save"):
-            self.btn_prof_save.setText("Save *" if self._profile_dirty else "Save")
+            self.btn_prof_save.setText("● Save" if self._profile_dirty else "Save")
         if hasattr(self, "btn_prof_revert"):
             self.btn_prof_revert.setEnabled(self._profile_dirty)
         if self._profile_dirty and not self._in_undo_redo and not self._syncing_controls:
@@ -2588,6 +2606,12 @@ class MainWindow(QMainWindow):
         sc_cmd = QShortcut(QKeySequence("Ctrl+K"), self)
         sc_cmd.setContext(Qt.ShortcutContext.ApplicationShortcut)
         sc_cmd.activated.connect(self.open_command_palette)
+        sc_hud = QShortcut(QKeySequence("Ctrl+Shift+H"), self)
+        sc_hud.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        sc_hud.activated.connect(lambda: self.hud_btn.toggle())
+        sc_mini = QShortcut(QKeySequence("Ctrl+M"), self)
+        sc_mini.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        sc_mini.activated.connect(lambda: self.mini_btn.toggle())
 
     def _capture_ui_state(self) -> Profile:
         return self._build_profile_from_ui(self._current_profile_name or "Untitled")
@@ -2668,8 +2692,12 @@ class MainWindow(QMainWindow):
         wy = self._settings.get("window_y")
         if isinstance(wx, int) and isinstance(wy, int):
             screens = QApplication.screens()
-            if any(s.availableGeometry().contains(wx + 40, wy + 40) for s in screens):
-                self.move(wx, wy)
+            rects = [
+                (s.availableGeometry().x(), s.availableGeometry().y(), s.availableGeometry().width(), s.availableGeometry().height())
+                for s in screens
+            ]
+            cx, cy = clamp_rect_to_screens(wx, wy, self.width(), self.height(), rects)
+            self.move(cx, cy)
         last_tab = str(self._settings.get("last_tab") or "deadzone")
         if last_tab in ("deadzone", "curve", "smoothing", "macros", "profiles"):
             self.tab_bar.set_current_key(last_tab, emit=True)
@@ -2897,6 +2925,10 @@ class MainWindow(QMainWindow):
         self.badge_mag.setVisible(not self._mini_mode)
         self.badge_hz.setVisible(not self._mini_mode)
         if self._mini_mode:
+            self._saved_diag_visible = self.diag_btn.isChecked()
+            self.diag_bar.setVisible(False)
+            self.lab_bar.setVisible(False)
+            self.sparkline.setVisible(False)
             self._saved_normal_size = self.size()
             self.visualizer.setMinimumSize(280, 280)
             self.setMinimumSize(460, 540)
@@ -2909,6 +2941,10 @@ class MainWindow(QMainWindow):
             self.setMinimumSize(1020, 680)
             if self._saved_normal_size is not None:
                 self.resize(self._saved_normal_size)
+            if self._saved_diag_visible:
+                self.diag_bar.setVisible(True)
+                self.lab_bar.setVisible(True)
+                self.sparkline.setVisible(True)
             self.show()
 
     def _on_ghost_toggled(self, checked: bool) -> None:
@@ -3425,6 +3461,7 @@ class MainWindow(QMainWindow):
                 self._hud.position_changed.connect(self._on_hud_moved)
                 self._hud.settings_changed.connect(self._on_hud_menu_settings_changed)
                 self._hud.opacity_changed.connect(self._on_hud_menu_opacity_changed)
+                self._hud.extras_changed.connect(self._on_hud_menu_extras_changed)
             self._hud.set_target_screen(self.screen())
             self._hud.show()
             self._hud.raise_()
@@ -3451,6 +3488,22 @@ class MainWindow(QMainWindow):
         self._profiles.save_settings({"hud_opacity": round(val, 2)})
         if hasattr(self, "hud_opacity_slider"):
             self.hud_opacity_slider.set_value(val, emit=False)
+
+    def _on_hud_menu_extras_changed(self, trails: bool, ips: bool, ripples: bool) -> None:
+        self._settings["hud_show_trails"] = bool(trails)
+        self._settings["hud_show_ips"] = bool(ips)
+        self._settings["hud_anim_ripples"] = bool(ripples)
+        self._profiles.save_settings({
+            "hud_show_trails": bool(trails),
+            "hud_show_ips": bool(ips),
+            "hud_anim_ripples": bool(ripples),
+        })
+        for attr, val in (("hud_trails_toggle", trails), ("hud_ips_toggle", ips), ("hud_ripples_toggle", ripples)):
+            if hasattr(self, attr):
+                w = getattr(self, attr)
+                w.blockSignals(True)
+                w.setChecked(bool(val))
+                w.blockSignals(False)
 
     def _on_reset_hud_pos(self) -> None:
         self._settings["hud_x"] = None
@@ -4141,6 +4194,7 @@ class MainWindow(QMainWindow):
             if self._hud is not None:
                 self._hud.set_custom_skins(skins)
                 self._hud.set_style_key(key)
+            self._rebuild_tray_hud_styles()
             self.show_toast(f"Saved custom HUD skin '{name}'!", "ok")
 
     def _open_flip_cancel_trainer(self) -> None:
@@ -4764,64 +4818,11 @@ class MainWindow(QMainWindow):
                 self._hotplug_timer.start()
         super().showEvent(event)
 
-    def quit_application(self) -> None:
-        self._force_quit = True
-        self._ui_timer.stop()
-        self._hotplug_timer.stop()
-        self._auto_switch_timer.stop()
-        self._battery_timer.stop()
-        app = QApplication.instance()
-        if app is not None:
-            app.removeEventFilter(self)
-        if self._tray is not None:
-            self._tray.hide()
-        if self._hud is not None:
-            self._hud.close()
-        if self._status_pill is not None:
-            self._status_pill.close()
-        if self._hz_count > 0 or self.visualizer.get_heatmap_samples() > 0:
-            err_pct, _cov = self.visualizer.get_circularity_stats()
-            avg_hz = (self._hz_sum / float(self._hz_count)) if self._hz_count > 0 else 0.0
-            try:
-                self._session_store.append_session({
-                    "profile": self._current_profile_name or "Default",
-                    "avg_hz": round(avg_hz, 1),
-                    "circ_err": round(err_pct, 2),
-                    "heat_samples": self.visualizer.get_heatmap_samples(),
-                })
-            except Exception:
-                pass
-        self._obs_server.stop()
-        if self._ctl_server is not None:
-            self._ctl_server.stop()
-        if self._worker2 is not None:
-            self._worker2.stop()
-            self._worker2.close_fds()
-            self._worker2 = None
-        self._worker.stop()
-        self.close()
-        if app is not None:
-            app.quit()
-
-    def closeEvent(self, event: QCloseEvent) -> None:
-        if (
-            not self._force_quit
-            and self._minimize_to_tray
-            and self._tray is not None
-            and self._tray.isVisible()
-        ):
-            event.ignore()
-            self.hide()
-            if not self._tray_notified:
-                self._tray_notified = True
-                self._tray.showMessage(
-                    "HybriStick Linux",
-                    "Still running in the system tray. Right-click the tray icon to switch profiles or quit.",
-                    QSystemTrayIcon.MessageIcon.Information,
-                    2500,
-                )
+    def _shutdown_services(self) -> None:
+        """Idempotent teardown shared by quit_application() and closeEvent()."""
+        if self._shutting_down:
             return
-
+        self._shutting_down = True
         self._save_window_state()
         self._ui_timer.stop()
         self._hotplug_timer.stop()
@@ -4846,8 +4847,8 @@ class MainWindow(QMainWindow):
                     "circ_err": round(err_pct, 2),
                     "heat_samples": self.visualizer.get_heatmap_samples(),
                 })
-            except Exception:
-                pass
+            except Exception as exc:
+                self._logger.warning("Failed to append session history: %s", exc)
         self._obs_server.stop()
         if self._ctl_server is not None:
             self._ctl_server.stop()
@@ -4856,4 +4857,33 @@ class MainWindow(QMainWindow):
             self._worker2.close_fds()
             self._worker2 = None
         self._worker.stop()
+
+    def quit_application(self) -> None:
+        self._force_quit = True
+        self._shutdown_services()
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        if (
+            not self._force_quit
+            and self._minimize_to_tray
+            and self._tray is not None
+            and self._tray.isVisible()
+        ):
+            event.ignore()
+            self.hide()
+            if not self._tray_notified:
+                self._tray_notified = True
+                self._tray.showMessage(
+                    "HybriStick Linux",
+                    "Still running in the system tray. Right-click the tray icon to switch profiles or quit.",
+                    QSystemTrayIcon.MessageIcon.Information,
+                    2500,
+                )
+            return
+
+        self._shutdown_services()
         super().closeEvent(event)

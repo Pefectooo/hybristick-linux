@@ -1298,40 +1298,73 @@ class ResponseCurveWidget(QWidget):
             p.setFont(QFont("JetBrains Mono", 7, QFont.Weight.Bold))
             p.setPen(QColor("#00E5FF"))
             p.drawText(
-                QRectF(rect.left() + 8, rect.top() + 6, 90, 14),
+                QRectF(rect.left() + 8, rect.top() + 22, 90, 14),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                 "--- COMP B",
             )
 
-        # Sample curve path.
-        curve_path = QPainterPath()
-        fill_path = QPainterPath()
-        steps = len(self._lut) - 1
-        fill_path.moveTo(self._to_px(0.0, 0.0, rect))
-        for i, yv in enumerate(self._lut):
-            pt = self._to_px(i / float(steps), yv, rect)
-            if i == 0:
-                curve_path.moveTo(pt)
-            else:
-                curve_path.lineTo(pt)
-            fill_path.lineTo(pt)
-        fill_path.lineTo(self._to_px(1.0, 0.0, rect))
-        fill_path.closeSubpath()
+        # Sample curve path (dual X/Y curves when Separate X/Y mode is enabled).
+        if self._config.use_separate_xy_curves:
+            ex = max(0.25, min(3.0, self._config.curve_exponent_x))
+            ey = max(0.25, min(3.0, self._config.curve_exponent_y))
+            path_x = QPainterPath()
+            path_y = QPainterPath()
+            n_s = 128
+            for i in range(n_s + 1):
+                u = i / float(n_s)
+                ptx = self._to_px(u, u ** ex if u > 0.0 else 0.0, rect)
+                pty = self._to_px(u, u ** ey if u > 0.0 else 0.0, rect)
+                if i == 0:
+                    path_x.moveTo(ptx)
+                    path_y.moveTo(pty)
+                else:
+                    path_x.lineTo(ptx)
+                    path_y.lineTo(pty)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(0, 229, 255, 58), 5.0))
+            p.drawPath(path_x)
+            p.setPen(QPen(QColor("#00E5FF"), 2.2))
+            p.drawPath(path_x)
 
-        # Subtle shaded fill under curve.
-        fill_grad = QLinearGradient(QPointF(rect.left(), rect.top()), QPointF(rect.left(), rect.bottom()))
-        fill_grad.setColorAt(0.0, QColor(255, 46, 76, 48))
-        fill_grad.setColorAt(1.0, QColor(255, 46, 76, 2))
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(fill_grad)
-        p.drawPath(fill_path)
+            p.setPen(QPen(QColor(255, 46, 76, 58), 5.0))
+            p.drawPath(path_y)
+            p.setPen(QPen(COLOR_CRIMSON, 2.2))
+            p.drawPath(path_y)
 
-        # Glowing curve stroke.
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(QColor(255, 46, 76, 58), 5.5))
-        p.drawPath(curve_path)
-        p.setPen(QPen(COLOR_CRIMSON, 2.2))
-        p.drawPath(curve_path)
+            p.setFont(QFont("JetBrains Mono", 8, QFont.Weight.Bold))
+            p.setPen(QColor("#00E5FF"))
+            p.drawText(QRectF(rect.left() + 8, rect.top() + 6, 110, 16), Qt.AlignmentFlag.AlignLeft, f"● X ({ex:.2f})")
+            p.setPen(COLOR_CRIMSON)
+            p.drawText(QRectF(rect.left() + 114, rect.top() + 6, 110, 16), Qt.AlignmentFlag.AlignLeft, f"● Y ({ey:.2f})")
+        else:
+            curve_path = QPainterPath()
+            fill_path = QPainterPath()
+            steps = len(self._lut) - 1
+            fill_path.moveTo(self._to_px(0.0, 0.0, rect))
+            for i, yv in enumerate(self._lut):
+                pt = self._to_px(i / float(steps), yv, rect)
+                if i == 0:
+                    curve_path.moveTo(pt)
+                else:
+                    curve_path.lineTo(pt)
+                fill_path.lineTo(pt)
+            fill_path.lineTo(self._to_px(1.0, 0.0, rect))
+            fill_path.closeSubpath()
+
+            # Subtle shaded fill under curve.
+            fill_grad = QLinearGradient(QPointF(rect.left(), rect.top()), QPointF(rect.left(), rect.bottom()))
+            fill_grad.setColorAt(0.0, QColor(255, 46, 76, 48))
+            fill_grad.setColorAt(1.0, QColor(255, 46, 76, 2))
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fill_grad)
+            p.drawPath(fill_path)
+
+            # Glowing curve stroke.
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(255, 46, 76, 58), 5.5))
+            p.drawPath(curve_path)
+            p.setPen(QPen(COLOR_CRIMSON, 2.2))
+            p.drawPath(curve_path)
 
         # Live operating point crosshair & dot.
         if self._live_in > 0.002 or self._live_out > 0.002:
@@ -1345,44 +1378,45 @@ class ResponseCurveWidget(QWidget):
             p.setBrush(COLOR_CYAN)
             p.drawEllipse(op, 4.0, 4.0)
 
-        # Draggable control nodes.
-        nodes = self._active_nodes()
+        # Draggable control nodes (hidden in Separate X/Y mode where X and Y have independent exponents).
         is_custom = self._config.curve_mode == "custom"
-        active_idx = self._drag_idx if self._drag_idx is not None else self._hover_idx
-        for idx, (nx, ny) in enumerate(nodes):
-            pt = self._to_px(nx, ny, rect)
-            highlighted = idx == active_idx
-            if highlighted:
-                p.setPen(Qt.PenStyle.NoPen)
-                p.setBrush(QColor(0, 229, 255, 75) if not is_custom else QColor(255, 46, 76, 85))
-                p.drawEllipse(pt, 12.0, 12.0)
+        if not self._config.use_separate_xy_curves:
+            nodes = self._active_nodes()
+            active_idx = self._drag_idx if self._drag_idx is not None else self._hover_idx
+            for idx, (nx, ny) in enumerate(nodes):
+                pt = self._to_px(nx, ny, rect)
+                highlighted = idx == active_idx
+                if highlighted:
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.setBrush(QColor(0, 229, 255, 75) if not is_custom else QColor(255, 46, 76, 85))
+                    p.drawEllipse(pt, 12.0, 12.0)
 
-            rad = 6.5 if highlighted else (5.5 if is_custom else 4.5)
-            p.setPen(QPen(COLOR_CYAN if highlighted else (COLOR_CRIMSON if is_custom else QColor("#6E7791")), 2.0))
-            p.setBrush(QColor("#0F1117") if not highlighted else QColor("#FFFFFF"))
-            p.drawEllipse(pt, rad, rad)
+                rad = 6.5 if highlighted else (5.5 if is_custom else 4.5)
+                p.setPen(QPen(COLOR_CYAN if highlighted else (COLOR_CRIMSON if is_custom else QColor("#6E7791")), 2.0))
+                p.setBrush(QColor("#0F1117") if not highlighted else QColor("#FFFFFF"))
+                p.drawEllipse(pt, rad, rad)
 
-        # Coordinate readout pill when hovering/dragging a node.
-        if active_idx is not None and 0 <= active_idx < len(nodes):
-            nx, ny = nodes[active_idx]
-            pt = self._to_px(nx, ny, rect)
-            pill = QRectF(pt.x() + 10, pt.y() - 26, 98, 20)
-            if pill.right() > rect.right() - 2:
-                pill.moveLeft(pt.x() - 108)
-            if pill.top() < rect.top() + 2:
-                pill.moveTop(pt.y() + 10)
-            p.setPen(QPen(QColor("#2F374D"), 1.0))
-            p.setBrush(QColor(15, 17, 23, 235))
-            p.drawRoundedRect(pill, 5, 5)
+            # Coordinate readout pill when hovering/dragging a node.
+            if active_idx is not None and 0 <= active_idx < len(nodes):
+                nx, ny = nodes[active_idx]
+                pt = self._to_px(nx, ny, rect)
+                pill = QRectF(pt.x() + 10, pt.y() - 26, 98, 20)
+                if pill.right() > rect.right() - 2:
+                    pill.moveLeft(pt.x() - 108)
+                if pill.top() < rect.top() + 2:
+                    pill.moveTop(pt.y() + 10)
+                p.setPen(QPen(QColor("#2F374D"), 1.0))
+                p.setBrush(QColor(15, 17, 23, 235))
+                p.drawRoundedRect(pill, 5, 5)
+                p.setFont(QFont("JetBrains Mono", 8, QFont.Weight.Bold))
+                p.setPen(COLOR_CYAN)
+                p.drawText(pill, Qt.AlignmentFlag.AlignCenter, f"({nx:.2f}, {ny:.2f})")
+
+            # Mode badge inside top-left of graph.
+            mode_text = "CUSTOM BEZIER" if is_custom else f"POWER  γ = {self._config.curve_exponent:.2f}"
             p.setFont(QFont("JetBrains Mono", 8, QFont.Weight.Bold))
-            p.setPen(COLOR_CYAN)
-            p.drawText(pill, Qt.AlignmentFlag.AlignCenter, f"({nx:.2f}, {ny:.2f})")
-
-        # Mode badge inside top-left of graph.
-        mode_text = "CUSTOM BEZIER" if is_custom else f"POWER  γ = {self._config.curve_exponent:.2f}"
-        p.setFont(QFont("JetBrains Mono", 8, QFont.Weight.Bold))
-        p.setPen(QColor("#7A8299"))
-        p.drawText(QRectF(rect.left() + 8, rect.top() + 6, 150, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, mode_text)
+            p.setPen(QColor("#7A8299"))
+            p.drawText(QRectF(rect.left() + 8, rect.top() + 6, 150, 14), Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, mode_text)
         p.end()
 
 

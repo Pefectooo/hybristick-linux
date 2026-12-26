@@ -278,7 +278,10 @@ class ObsOverlayServer:
                 self.end_headers()
                 self.wfile.write(body)
 
-        self._server = ThreadingHTTPServer(("127.0.0.1", self._port), _Handler)
+        class _ReusableHTTPServer(ThreadingHTTPServer):
+            allow_reuse_address = True
+
+        self._server = _ReusableHTTPServer(("127.0.0.1", self._port), _Handler)
         self._server.daemon_threads = True
         self._running = True
         self._thread = threading.Thread(target=self._server.serve_forever, name="HybriStickOBS", daemon=True)

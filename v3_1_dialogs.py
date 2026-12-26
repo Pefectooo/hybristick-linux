@@ -136,6 +136,14 @@ class SpeedflipAnalyzerDialog(QDialog):
         self.live_lbl.setText(line)
         self.log.insertItem(0, line)
 
+    def done(self, result: int) -> None:
+        self._timer.stop()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._timer.stop()
+        super().closeEvent(event)
+
 
 # ---------------------------------------------------------------------------
 # J4: Wavedash / Jump Cadence Rhythm Trainer
@@ -211,6 +219,14 @@ class CadenceTrainerDialog(QDialog):
                     self.log.insertItem(0, f"Interval #{len(self._intervals)}:  {dt_ms:6.1f} ms")
             self._last_t = now
         self._prev_down = down
+
+    def done(self, result: int) -> None:
+        self._timer.stop()
+        super().done(result)
+
+    def closeEvent(self, event) -> None:
+        self._timer.stop()
+        super().closeEvent(event)
 
 
 # ---------------------------------------------------------------------------

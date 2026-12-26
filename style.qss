@@ -699,3 +699,131 @@ QMenu::separator {
     background-color: #232734;
     margin: 4px 8px;
 }
+
+/* Generic Dark Styling for v3.0+ Dialogs & Controls */
+QSpinBox, QDoubleSpinBox {
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    font-size: 11px;
+    font-weight: 600;
+    background-color: #0F1117;
+    border: 1px solid #262C3D;
+    border-radius: 6px;
+    color: #E8ECF5;
+    padding: 3px 6px;
+}
+
+QSpinBox:focus, QDoubleSpinBox:focus {
+    border-color: #FF2E4C;
+}
+
+QSpinBox:disabled, QDoubleSpinBox:disabled {
+    color: #4E556B;
+    border-color: #1D212D;
+}
+
+QListWidget {
+    background-color: #0D0F15;
+    border: 1px solid #232734;
+    border-radius: 8px;
+    padding: 4px;
+    color: #DCE2F2;
+    outline: none;
+}
+
+QListWidget::item {
+    padding: 5px 8px;
+    border-radius: 5px;
+}
+
+QListWidget::item:hover {
+    background-color: #171A24;
+}
+
+QListWidget::item:selected {
+    background-color: rgba(255, 46, 76, 0.18);
+    border: 1px solid rgba(255, 46, 76, 0.50);
+    color: #FFFFFF;
+}
+
+QTextEdit, QPlainTextEdit {
+    background-color: #0D0F15;
+    border: 1px solid #232734;
+    border-radius: 8px;
+    color: #DCE2F2;
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    font-size: 11px;
+    padding: 6px 8px;
+    selection-background-color: #FF2E4C;
+    selection-color: #FFFFFF;
+}
+
+QTableWidget {
+    background-color: #0D0F15;
+    alternate-background-color: #12151E;
+    border: 1px solid #232734;
+    border-radius: 8px;
+    gridline-color: #1E2230;
+    color: #E8ECF5;
+    selection-background-color: rgba(255, 46, 76, 0.20);
+    selection-color: #FFFFFF;
+}
+
+QHeaderView::section {
+    background-color: #151822;
+    color: #9BA4BC;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    text-transform: uppercase;
+    padding: 6px 8px;
+    border: none;
+    border-bottom: 1px solid #252A38;
+    border-right: 1px solid #1E2230;
+}
+
+QTableCornerButton::section {
+    background-color: #151822;
+    border: none;
+    border-bottom: 1px solid #252A38;
+}
+
+QProgressBar {
+    background-color: #0F1117;
+    border: 1px solid #252A38;
+    border-radius: 7px;
+    text-align: center;
+    color: #FFFFFF;
+    font-family: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", monospace;
+    font-size: 10px;
+    font-weight: 700;
+    min-height: 16px;
+}
+
+QProgressBar::chunk {
+    background-color: #FF2E4C;
+    border-radius: 6px;
+}
+
+QCheckBox {
+    spacing: 8px;
+    color: #D9DFEE;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1px solid #30374A;
+    background-color: #0F1117;
+}
+
+QCheckBox::indicator:hover {
+    border-color: #FF2E4C;
+}
+
+QCheckBox::indicator:checked {
+    background-color: #FF2E4C;
+    border-color: #FF4D67;
+}
