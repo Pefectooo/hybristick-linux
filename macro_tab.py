@@ -223,8 +223,7 @@ class _StepsEditorWidget(QWidget):
         self._scroll = QScrollArea(self)
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._scroll.setMinimumHeight(110)
-        self._scroll.setMaximumHeight(200)
+        self._scroll.setMinimumHeight(140)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll.setStyleSheet(
             "QScrollArea { background: #0D0F15; border: 1px solid #232734; border-radius: 8px; }"
@@ -233,10 +232,10 @@ class _StepsEditorWidget(QWidget):
         inner = QWidget()
         inner.setObjectName("ScrollContent")
         self._rows_container = QVBoxLayout(inner)
-        self._rows_container.setContentsMargins(6, 6, 6, 6)
-        self._rows_container.setSpacing(4)
+        self._rows_container.setContentsMargins(8, 8, 8, 8)
+        self._rows_container.setSpacing(5)
         self._scroll.setWidget(inner)
-        root.addWidget(self._scroll)
+        root.addWidget(self._scroll, 1)
 
         self._rebuild_rows()
 
@@ -330,23 +329,35 @@ class _StepsEditorWidget(QWidget):
             self.stepsChanged.emit()
             return
 
+        accent_map = {
+            "press": "#36E080",
+            "release": "#FF4D67",
+            "delay": "#00D4FF",
+            "delay_var": "#B894FF",
+        }
         for idx, step in enumerate(self._steps):
-            row_w = QWidget()
+            cur_type = str(step.get("type", "delay"))
+            stripe = accent_map.get(cur_type, "#5A637A")
+            row_w = QFrame()
+            row_w.setStyleSheet(
+                f"QFrame {{ background: {'#131722' if idx % 2 == 0 else '#171B28'}; "
+                f"border: 1px solid #232838; border-left: 3px solid {stripe}; border-radius: 6px; }}"
+            )
             row = QHBoxLayout(row_w)
-            row.setContentsMargins(2, 1, 2, 1)
-            row.setSpacing(5)
+            row.setContentsMargins(8, 5, 8, 5)
+            row.setSpacing(8)
 
             num = QLabel(f"{idx + 1:02d}", row_w)
             num.setObjectName("MutedText")
-            num.setStyleSheet("font-family: 'JetBrains Mono', monospace; font-size: 10px; min-width: 18px;")
+            num.setFixedWidth(22)
+            num.setStyleSheet("font-family: 'JetBrains Mono', monospace; font-size: 11px; border: none; background: transparent;")
             row.addWidget(num)
 
             type_cb = QComboBox(row_w)
             type_cb.addItems(["press", "release", "delay", "delay_var"])
-            cur_type = str(step.get("type", "delay"))
             if type_cb.findText(cur_type) >= 0:
                 type_cb.setCurrentText(cur_type)
-            type_cb.setMaximumWidth(92)
+            type_cb.setFixedWidth(114)
             type_cb.currentTextChanged.connect(lambda nt, i=idx: self._on_type_changed(i, nt))
             row.addWidget(type_cb)
 
@@ -364,10 +375,12 @@ class _StepsEditorWidget(QWidget):
                 ms_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
                 ms_spin.setRange(0, 5000)
                 ms_spin.setSuffix(" ms")
+                ms_spin.setFixedWidth(110)
                 ms_spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 ms_spin.setValue(int(round(float(step.get("ms", 10) or 0))))
                 ms_spin.valueChanged.connect(lambda v, i=idx: self._steps[i].__setitem__("ms", int(v)))
-                row.addWidget(ms_spin, 1)
+                row.addWidget(ms_spin)
+                row.addStretch(1)
             elif cur_type == "delay_var":
                 var_cb = QComboBox(row_w)
                 var_cb.setEditable(True)
@@ -382,6 +395,7 @@ class _StepsEditorWidget(QWidget):
                 def_spin.setRange(0, 5000)
                 def_spin.setPrefix("def ")
                 def_spin.setSuffix(" ms")
+                def_spin.setFixedWidth(116)
                 def_spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
                 def_spin.setValue(int(round(float(step.get("default_ms", 10) or 0))))
                 def_spin.valueChanged.connect(lambda v, i=idx: self._steps[i].__setitem__("default_ms", int(v)))
@@ -389,20 +403,21 @@ class _StepsEditorWidget(QWidget):
 
             up_btn = QPushButton("↑", row_w)
             up_btn.setObjectName("IconBtn")
-            up_btn.setMaximumWidth(24)
+            up_btn.setFixedSize(28, 28)
             up_btn.setEnabled(idx > 0)
             up_btn.clicked.connect(lambda _c=False, i=idx: self._move_step(i, -1))
             row.addWidget(up_btn)
 
             dn_btn = QPushButton("↓", row_w)
             dn_btn.setObjectName("IconBtn")
-            dn_btn.setMaximumWidth(24)
+            dn_btn.setFixedSize(28, 28)
             dn_btn.setEnabled(idx < len(self._steps) - 1)
             dn_btn.clicked.connect(lambda _c=False, i=idx: self._move_step(i, 1))
             row.addWidget(dn_btn)
 
             del_btn = QPushButton("×", row_w)
             del_btn.setObjectName("IconBtn")
+            del_btn.setFixedSize(28, 28)
             del_btn.setMaximumWidth(24)
             del_btn.clicked.connect(lambda _c=False, i=idx: self._remove_step(i))
             row.addWidget(del_btn)
@@ -560,8 +575,11 @@ class MacroEditorDialog(QDialog):
         fl.addLayout(opts_row)
 
         ov_row = QHBoxLayout()
-        ov_row.setSpacing(8)
-        ov_row.addWidget(QLabel("Stick Neutralize", form_card))
+        ov_row.setSpacing(10)
+        sn_lbl = QLabel("Stick Neutralize", form_card)
+        sn_lbl.setMinimumWidth(88)
+        sn_lbl.setObjectName("ControlLabel")
+        ov_row.addWidget(sn_lbl)
         self.suppress_ov_combo = QComboBox(form_card)
         for lbl, val in (("Inherit Global", "inherit"), ("Always On", "on"), ("Always Off", "off")):
             self.suppress_ov_combo.addItem(lbl, val)
@@ -570,7 +588,9 @@ class MacroEditorDialog(QDialog):
             self.suppress_ov_combo.setCurrentIndex(si)
         ov_row.addWidget(self.suppress_ov_combo, 1)
 
-        ov_row.addWidget(QLabel("Swallow Hotkey", form_card))
+        sw_lbl = QLabel("Swallow Hotkey", form_card)
+        sw_lbl.setObjectName("ControlLabel")
+        ov_row.addWidget(sw_lbl)
         self.swallow_ov_combo = QComboBox(form_card)
         for lbl, val in (("Inherit Global", "inherit"), ("Always On", "on"), ("Always Off", "off")):
             self.swallow_ov_combo.addItem(lbl, val)
@@ -578,6 +598,20 @@ class MacroEditorDialog(QDialog):
         if wi >= 0:
             self.swallow_ov_combo.setCurrentIndex(wi)
         ov_row.addWidget(self.swallow_ov_combo, 1)
+
+        self.cooldown_lbl = QLabel("Cooldown", form_card)
+        self.cooldown_lbl.setObjectName("ControlLabel")
+        self.cooldown_lbl.setToolTip("Ignore accidental double-taps within this window after triggering (0 = off)")
+        ov_row.addWidget(self.cooldown_lbl)
+        self.cooldown_spin = _SafeSpinBox(form_card)
+        self.cooldown_spin.setObjectName("ValueBadge")
+        self.cooldown_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.cooldown_spin.setRange(0, 2000)
+        self.cooldown_spin.setSingleStep(10)
+        self.cooldown_spin.setSuffix(" ms")
+        self.cooldown_spin.setFixedWidth(92)
+        self.cooldown_spin.setValue(max(0, min(2000, int((existing or {}).get("cooldown_ms", 0) or 0))))
+        ov_row.addWidget(self.cooldown_spin)
         fl.addLayout(ov_row)
 
         self.speed_scale_slider = ValueSliderRow(
@@ -599,23 +633,6 @@ class MacroEditorDialog(QDialog):
         self.speed_scale_slider.valueChanged.connect(self._refresh_timeline)
         fl.addWidget(self.speed_scale_slider)
 
-        cd_row = QHBoxLayout()
-        cd_row.setSpacing(8)
-        self.cooldown_lbl = QLabel("Cooldown / Debounce", form_card)
-        self.cooldown_lbl.setObjectName("ControlLabel")
-        self.cooldown_lbl.setToolTip("Ignore accidental double-taps within this window after triggering (0 = off)")
-        cd_row.addWidget(self.cooldown_lbl)
-        self.cooldown_spin = _SafeSpinBox(form_card)
-        self.cooldown_spin.setObjectName("ValueBadge")
-        self.cooldown_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
-        self.cooldown_spin.setRange(0, 2000)
-        self.cooldown_spin.setSingleStep(10)
-        self.cooldown_spin.setSuffix(" ms")
-        self.cooldown_spin.setValue(max(0, min(2000, int((existing or {}).get("cooldown_ms", 0) or 0))))
-        cd_row.addWidget(self.cooldown_spin)
-        cd_row.addStretch(1)
-        fl.addLayout(cd_row)
-
         root.addWidget(form_card)
 
         # Stage 1 & Stage 2 editor container
@@ -636,7 +653,7 @@ class MacroEditorDialog(QDialog):
 
         s1_init = initial_steps if initial_steps is not None else list((existing or {}).get("stage1") or [])
         self.stage1_editor = _StepsEditorWidget("STAGE 1 STEPS", s1_init, delay_vars, action_keys, self.stages_card)
-        sl.addWidget(self.stage1_editor)
+        sl.addWidget(self.stage1_editor, 1)
 
         self.timeline = MacroTimelineWidget(self.stages_card)
         self.timeline.delayAdjusted.connect(self._on_timeline_delay_adjusted)
@@ -646,7 +663,7 @@ class MacroEditorDialog(QDialog):
 
         s2_init = list((existing or {}).get("stage2") or [])
         self.stage2_editor = _StepsEditorWidget("STAGE 2 STEPS (2-STAGE)", s2_init, delay_vars, action_keys, self.stages_card)
-        sl.addWidget(self.stage2_editor)
+        sl.addWidget(self.stage2_editor, 1)
         root.addWidget(self.stages_card, 1)
 
         # Conditional container

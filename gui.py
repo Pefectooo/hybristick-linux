@@ -130,7 +130,7 @@ from widgets import (
     set_accent_theme,
 )
 
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.1.1"
 APP_DIR = Path(__file__).resolve().parent
 ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
 CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
@@ -4527,6 +4527,16 @@ class MainWindow(QMainWindow):
             self._last_master_label = text
             self.master_btn.setText(text)
 
+    @staticmethod
+    def _overlay_circle_stick(raw_x: float, raw_y: float, dz: float = 0.05) -> tuple[float, float]:
+        """Smooth normal 5% circular deadzone & unit-circle clamp for clean HUD stick visuals."""
+        r = math.hypot(raw_x, raw_y)
+        if r <= dz:
+            return (0.0, 0.0)
+        scaled = min(1.0, (r - dz) / (1.0 - dz))
+        k = scaled / r
+        return (raw_x * k, raw_y * k)
+
     def _on_ui_tick(self) -> None:
         if self._binding_stall_btn:
             captured = self._worker.poll_captured_button()
@@ -4635,10 +4645,12 @@ class MainWindow(QMainWindow):
             self.sparkline.push_sample(snap.polling_hz, snap.latency_us)
 
         if self._hud is not None and self._hud.isVisible():
-            hud_lx = ox if (self._sim_active and self._editing_stick == "left") else snap.out_lx
-            hud_ly = oy if (self._sim_active and self._editing_stick == "left") else -snap.out_ly
-            hud_rx = ox if (self._sim_active and self._editing_stick == "right") else snap.out_rx
-            hud_ry = oy if (self._sim_active and self._editing_stick == "right") else -snap.out_ry
+            raw_hud_lx = rx if (self._sim_active and self._editing_stick == "left") else snap.raw_lx
+            raw_hud_ly = ry if (self._sim_active and self._editing_stick == "left") else -snap.raw_ly
+            raw_hud_rx = rx if (self._sim_active and self._editing_stick == "right") else snap.raw_rx
+            raw_hud_ry = ry if (self._sim_active and self._editing_stick == "right") else -snap.raw_ry
+            hud_lx, hud_ly = self._overlay_circle_stick(raw_hud_lx, raw_hud_ly)
+            hud_rx, hud_ry = self._overlay_circle_stick(raw_hud_rx, raw_hud_ry)
             self._hud.set_controller_state(
                 lx=hud_lx,
                 ly=hud_ly,
@@ -4654,11 +4666,13 @@ class MainWindow(QMainWindow):
             )
 
         if self._obs_server.is_running():
+            obs_lx, obs_ly = self._overlay_circle_stick(snap.raw_lx, -snap.raw_ly)
+            obs_rx, obs_ry = self._overlay_circle_stick(snap.raw_rx, -snap.raw_ry)
             self._obs_server.update_state({
-                "lx": snap.out_lx,
-                "ly": -snap.out_ly,
-                "rx": snap.out_rx,
-                "ry": -snap.out_ry,
+                "lx": obs_lx,
+                "ly": obs_ly,
+                "rx": obs_rx,
+                "ry": obs_ry,
                 "lt": snap.out_lt / 255.0,
                 "rt": snap.out_rt / 255.0,
                 "buttons": list(snap.active_buttons),

@@ -1406,8 +1406,8 @@ class MacroTimelineWidget(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMinimumHeight(82)
-        self.setMaximumHeight(124)
+        self.setMinimumHeight(112)
+        self.setMaximumHeight(136)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setToolTip("Scroll wheel to zoom timeline · Drag any delay region horizontally to resize ms")
         self._lanes: list[tuple[str, list[tuple[float, float]]]] = []
@@ -1527,10 +1527,10 @@ class MacroTimelineWidget(QWidget):
             p.end()
             return
 
-        label_w = 96.0
-        pad_r = 12.0
-        pad_t = 8.0
-        pad_b = 18.0
+        label_w = 124.0
+        pad_r = 16.0
+        pad_t = 10.0
+        pad_b = 20.0
         plot_w = max(40.0, w - label_w - pad_r)
         plot_h = max(20.0, h - pad_t - pad_b)
         row_h = plot_h / float(len(self._lanes))
@@ -1552,8 +1552,8 @@ class MacroTimelineWidget(QWidget):
             y0 = pad_t + idx * row_h
             col = self._LANE_COLORS[idx % len(self._LANE_COLORS)]
             p.setPen(QColor("#B6BFD6"))
-            short = kname if len(kname) <= 13 else kname[:12] + "…"
-            p.drawText(QRectF(6, y0, label_w - 10, row_h), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, short)
+            short = kname if len(kname) <= 16 else kname[:15] + "…"
+            p.drawText(QRectF(8, y0, label_w - 14, row_h), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, short)
             bar_h = max(4.0, min(11.0, row_h - 4.0))
             by = y0 + (row_h - bar_h) * 0.5
             for s_ms, e_ms in spans:
