@@ -590,6 +590,11 @@ class StickVisualizerWidget(QWidget):
         self._pinned = False
         self._sim_x = 0.0
         self._sim_y = 0.0
+        self._heatmap_mode = False
+        self._heatmap_bins = 28
+        self._heatmap_grid: list[int] = [0] * (28 * 28)
+        self._heatmap_max = 0
+        self._heatmap_total = 0
 
         # Cached QPainterPath / QPolygonF geometry rebuilt only on config or resize.
         self._cached_rect: QRectF | None = None
@@ -679,6 +684,21 @@ class StickVisualizerWidget(QWidget):
         self._circ_sectors = [0.0] * 72
         self.update()
 
+    def set_heatmap_mode(self, enabled: bool) -> None:
+        want = bool(enabled)
+        if want != self._heatmap_mode:
+            self._heatmap_mode = want
+            self.update()
+
+    def reset_heatmap(self) -> None:
+        self._heatmap_grid = [0] * (self._heatmap_bins * self._heatmap_bins)
+        self._heatmap_max = 0
+        self._heatmap_total = 0
+        self.update()
+
+    def get_heatmap_samples(self) -> int:
+        return self._heatmap_total
+
     def get_circularity_stats(self) -> tuple[float, int]:
         """Return (avg_error_pct, covered_sectors) across the 72 5-degree perimeter sectors."""
         covered = [r for r in self._circ_sectors if r > 0.0]
@@ -707,6 +727,18 @@ class StickVisualizerWidget(QWidget):
                 if raw_r > self._circ_sectors[idx]:
                     self._circ_sectors[idx] = min(1.42, raw_r)
                     moved = True
+
+        if self._heatmap_mode and (moved or math.hypot(raw_x, raw_y) > 0.02):
+            bins = self._heatmap_bins
+            gx = min(bins - 1, max(0, int((out_x + 1.0) * 0.5 * bins)))
+            gy = min(bins - 1, max(0, int((1.0 - out_y) * 0.5 * bins)))
+            cell = gy * bins + gx
+            nv = self._heatmap_grid[cell] + 1
+            self._heatmap_grid[cell] = nv
+            self._heatmap_total += 1
+            if nv > self._heatmap_max:
+                self._heatmap_max = nv
+            moved = True
 
         trail_changed = False
         # Update trail smoothly so it fades when returning to rest.
@@ -834,6 +866,38 @@ class StickVisualizerWidget(QWidget):
             p.drawEllipse(center, odz_r, odz_r)
 
         # Circularity test polar trace (72 perimeter sectors, green near 1.00, amber if error > 6%).
+        if self._heatmap_mode and self._heatmap_max > 0:
+            bins = self._heatmap_bins
+            cell_w = rect.width() / float(bins)
+            cell_h = rect.height() / float(bins)
+            inv_log = 1.0 / math.log1p(float(self._heatmap_max))
+            p.setPen(Qt.PenStyle.NoPen)
+            for gy in range(bins):
+                row_off = gy * bins
+                py = rect.top() + gy * cell_h
+                for gx in range(bins):
+                    val = self._heatmap_grid[row_off + gx]
+                    if val <= 0:
+                        continue
+                    t = min(1.0, math.log1p(float(val)) * inv_log)
+                    if t < 0.5:
+                        u = t * 2.0
+                        r_c = int(0 + 255 * u)
+                        g_c = int(229 - 47 * u)
+                        b_c = int(255 - 184 * u)
+                    else:
+                        u = (t - 0.5) * 2.0
+                        r_c = 255
+                        g_c = int(182 - 136 * u)
+                        b_c = int(71 + 5 * u)
+                    alpha = int(38 + 150 * t)
+                    p.setBrush(QColor(r_c, g_c, b_c, alpha))
+                    p.drawRoundedRect(
+                        QRectF(rect.left() + gx * cell_w + 0.5, py + 0.5, cell_w - 1.0, cell_h - 1.0),
+                        2.0,
+                        2.0,
+                    )
+
         if self._circ_mode:
             for idx, r_val in enumerate(self._circ_sectors):
                 if r_val <= 0.0:

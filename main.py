@@ -142,13 +142,14 @@ def main(argv: list[str] | None = None) -> int:
     sig_timer.start(250)
     sig_timer.timeout.connect(lambda: None)
 
+    start_min = bool(args.minimized or settings.get("start_minimized", False))
     window = MainWindow(
         worker=worker,
         profile_manager=profile_manager,
         macro_config=macro_config,
         macro_engine=macro_engine,
         enable_tray=True,
-        start_minimized=args.minimized,
+        start_minimized=start_min,
     )
     if window.macro_tab is not None:
         macro_event_sink.append(window.macro_tab.handle_engine_event)
@@ -157,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
     profile_detector.start()
     worker.start()
 
-    if not args.minimized:
+    if not start_min:
         window.show()
 
     exit_code = app.exec()

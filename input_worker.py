@@ -139,8 +139,13 @@ _FALLBACK_BTN_NAMES: dict[int, str] = {
 }
 
 
+BTN_DISABLED = 0
+
+
 def button_code_name(code: int) -> str:
     """Return a clean human-readable evdev key name for a gamepad button code."""
+    if code == BTN_DISABLED:
+        return "Disabled (Swallow)"
     if code < 0:
         return ""
     if ecodes is not None:
@@ -585,6 +590,48 @@ class InputWorker:
             self._device_dirty = True
             self._state_dirty = True
         self._wake()
+
+    def pulse_rumble(self, duration_ms: int = 55, strength: int = 0x5500) -> bool:
+        """Send a brief, non-blocking force-feedback haptic pulse to the physical controller."""
+        dev = self._device
+        if dev is None or ecodes is None:
+            return False
+        try:
+            from evdev import ff
+        except Exception:
+            return False
+        caps = dev.capabilities() if hasattr(dev, "capabilities") else {}
+        if ecodes.EV_FF not in caps:
+            return False
+        dur = max(20, min(250, int(duration_ms)))
+        mag = max(0x1000, min(0xFFFF, int(strength)))
+
+        def _do_pulse() -> None:
+            eff_id = -1
+            try:
+                rumble = ff.Rumble(strong_magnitude=mag, weak_magnitude=mag)
+                effect = ff.Effect(
+                    ecodes.FF_RUMBLE,
+                    -1,
+                    0,
+                    ff.Trigger(0, 0),
+                    ff.Replay(dur, 0),
+                    ff.EffectType(ff_rumble_effect=rumble),
+                )
+                eff_id = dev.upload_effect(effect)
+                dev.write(ecodes.EV_FF, eff_id, 1)
+                time.sleep((dur + 30) * 0.001)
+            except Exception:
+                pass
+            finally:
+                if eff_id >= 0:
+                    try:
+                        dev.erase_effect(eff_id)
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_do_pulse, name="HybriStickRumblePulse", daemon=True).start()
+        return True
 
     def set_active(self, active: bool) -> None:
         """Enable or pause virtual processing (ungrabbing physical device when paused)."""
@@ -1181,6 +1228,8 @@ class InputWorker:
 
                 if ev_code in PASSTHROUGH_BUTTON_SET:
                     out_code = cfg._remap_dict.get(ev_code, ev_code) if cfg._remap_dict else ev_code
+                    if out_code <= 0:
+                        continue
                     if ui is not None:
                         ui.write(EV_KEY, out_code, 1 if ev_val else 0)
                     other_dirty = True

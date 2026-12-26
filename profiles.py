@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 from typing import Any
 import zipfile
+import zlib
 
 from math_engine import StallSuppressorConfig, StickConfig, TriggerConfig
 
@@ -227,6 +230,10 @@ class ProfileManager:
                     "hud_layout": "ps5",
                     "hud_style": "obsidian",
                     "hud_scale": 1.0,
+                    "hud_opacity": 1.0,
+                    "hud_custom_accent": "",
+                    "haptic_profile_pulse": True,
+                    "start_minimized": False,
                 }
             )
 
@@ -503,3 +510,81 @@ class ProfileManager:
                 tmp.replace(target)
                 restored += 1
         return restored
+
+
+SHARE_CODE_PREFIX = "HYBRI1:"
+
+
+def encode_profile_share_code(profile: Profile) -> str:
+    """Encode a Profile into a compact, single-line clipboard share string (`HYBRI1:...`)."""
+    payload = profile.to_dict()
+    payload["builtin"] = False
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    compressed = zlib.compress(raw, level=9)
+    b64 = base64.urlsafe_b64encode(compressed).decode("ascii").rstrip("=")
+    return f"{SHARE_CODE_PREFIX}{b64}"
+
+
+def decode_profile_share_code(code: str) -> Profile:
+    """Decode a `HYBRI1:...` share code back into a validated Profile."""
+    txt = str(code or "").strip()
+    if not txt.startswith(SHARE_CODE_PREFIX):
+        raise ValueError("Invalid share code (must start with 'HYBRI1:').")
+    b64 = txt[len(SHARE_CODE_PREFIX):].strip()
+    pad = "=" * ((4 - len(b64) % 4) % 4)
+    try:
+        compressed = base64.urlsafe_b64decode(b64 + pad)
+        raw = zlib.decompress(compressed)
+        data = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError(f"Corrupted share code: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Share code did not contain a valid profile object.")
+    data["builtin"] = False
+    return Profile.from_dict(data, fallback_name="Shared Profile")
+
+
+def _default_autostart_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "autostart"
+
+
+def is_autostart_enabled(autostart_dir: Path | None = None) -> bool:
+    """Return True if the HybriStick XDG autostart .desktop entry exists."""
+    target = (autostart_dir or _default_autostart_dir()) / "hybristick-linux.desktop"
+    return target.is_file()
+
+
+def set_autostart_enabled(
+    enabled: bool,
+    *,
+    minimized: bool = False,
+    autostart_dir: Path | None = None,
+) -> Path:
+    """Create or remove `~/.config/autostart/hybristick-linux.desktop`."""
+    ad = autostart_dir or _default_autostart_dir()
+    target = ad / "hybristick-linux.desktop"
+    if not enabled:
+        if target.exists():
+            target.unlink()
+        return target
+    ad.mkdir(parents=True, exist_ok=True)
+    launcher = shutil.which("hybristick-linux") or str(Path.home() / ".local" / "bin" / "hybristick-linux")
+    exec_cmd = f"{launcher} --minimized" if minimized else launcher
+    content = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Version=1.0\n"
+        "Name=HybriStick Linux\n"
+        "Comment=Gamepad Deadzone Shaper, Macros & Overlay HUD\n"
+        f"Exec={exec_cmd}\n"
+        "Icon=hybristick-linux\n"
+        "Terminal=false\n"
+        "Categories=Utility;Game;\n"
+        "X-GNOME-Autostart-enabled=true\n"
+    )
+    tmp = target.with_suffix(".desktop.tmp")
+    tmp.write_text(content, encoding="utf-8")
+    tmp.replace(target)
+    return target

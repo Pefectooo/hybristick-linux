@@ -168,6 +168,29 @@ class TestProfiles(unittest.TestCase):
             self.assertEqual(imported.button_remaps, ((317, 305),))
             self.assertAlmostEqual(imported.left_stick.anti_deadzone, 0.06, places=4)
 
+            # v2.2.0 Share Code roundtrip & XDG Autostart toggle
+            from profiles import (
+                decode_profile_share_code,
+                encode_profile_share_code,
+                is_autostart_enabled,
+                set_autostart_enabled,
+            )
+
+            code = encode_profile_share_code(rich_prof)
+            self.assertTrue(code.startswith("HYBRI1:"))
+            decoded = decode_profile_share_code(code)
+            self.assertEqual(decoded.name, "Trigger Remap Test")
+            self.assertEqual(decoded.button_remaps, ((317, 305),))
+            self.assertTrue(decoded.lt_trigger.hair_trigger)
+
+            auto_dir = Path(tmp) / "autostart"
+            self.assertFalse(is_autostart_enabled(auto_dir))
+            desktop_file = set_autostart_enabled(True, minimized=True, autostart_dir=auto_dir)
+            self.assertTrue(is_autostart_enabled(auto_dir))
+            self.assertIn("--minimized", desktop_file.read_text(encoding="utf-8"))
+            set_autostart_enabled(False, autostart_dir=auto_dir)
+            self.assertFalse(is_autostart_enabled(auto_dir))
+
 
 if __name__ == "__main__":
     unittest.main()

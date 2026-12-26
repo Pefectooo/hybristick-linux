@@ -244,6 +244,7 @@ class FreeplayHudWindow(QWidget):
 
     position_changed = pyqtSignal(int, int)
     settings_changed = pyqtSignal(str, str, float, bool)
+    opacity_changed = pyqtSignal(float)
 
     BASE_W = 340
     BASE_H = 232
@@ -259,8 +260,9 @@ class FreeplayHudWindow(QWidget):
         self._hud_y = 120
         self._has_custom_pos = False
         self._layout_key = "ps5"      # ps5 | ps4 | xbox
-        self._style_key = "obsidian"  # obsidian | white | outline
+        self._style_key = "obsidian"  # obsidian | white | outline | pastel | midnight | crimson | sunset | stealth
         self._scale = 1.0
+        self._opacity = 1.0
         self._accent = QColor("#FF2E4C")
 
         # Live controller state (Cartesian Y-up for sticks)
@@ -414,6 +416,28 @@ class FreeplayHudWindow(QWidget):
 
     def is_click_through(self) -> bool:
         return self._click_through
+
+    def set_opacity(self, opacity: float) -> None:
+        clamped = max(0.35, min(1.00, float(opacity)))
+        if abs(clamped - self._opacity) > 0.005:
+            self._opacity = clamped
+            self.update()
+
+    def opacity(self) -> float:
+        return self._opacity
+
+    def reset_position(self) -> None:
+        """Reset HUD to default bottom-right corner of the active target screen."""
+        self._has_custom_pos = False
+        screen = self._target_screen or self.screen() or QGuiApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            nx = max(24, geo.width() - self.width() - 48)
+            ny = max(24, geo.height() - self.height() - 48)
+        else:
+            nx, ny = 120, 120
+        self.move(nx, ny)
+        self.position_changed.emit(int(self._hud_x), int(self._hud_y))
 
     def set_accent_color(self, hex_color: str) -> None:
         col = QColor(hex_color)
@@ -580,6 +604,13 @@ class FreeplayHudWindow(QWidget):
             act.triggered.connect(lambda _c=False, v=val: self._pick_option(scale=v))
 
         menu.addSeparator()
+        hdr4 = menu.addAction("── Opacity ──")
+        hdr4.setEnabled(False)
+        for ov, label in ((1.0, "100% (Solid)"), (0.80, "80%"), (0.60, "60%"), (0.45, "45% (Ghost)")):
+            act = menu.addAction(f"{'● ' if abs(self._opacity - ov) < 0.05 else '   '}{label}")
+            act.triggered.connect(lambda _c=False, v=ov: self._pick_opacity(v))
+
+        menu.addSeparator()
         lock_act = menu.addAction("Lock Click-Through (Unlock in Profiles or Tray)")
         lock_act.triggered.connect(lambda: self._pick_option(click_through=True))
 
@@ -602,6 +633,10 @@ class FreeplayHudWindow(QWidget):
         if click_through is not None:
             self.set_click_through(click_through)
         self.settings_changed.emit(self._layout_key, self._style_key, self._scale, self._click_through)
+
+    def _pick_opacity(self, value: float) -> None:
+        self.set_opacity(value)
+        self.opacity_changed.emit(self._opacity)
 
     # ------------------------------------------------------------------
     # Studio-Grade Vector Controller Rendering (340 x 232 logical canvas)
@@ -1079,6 +1114,8 @@ class FreeplayHudWindow(QWidget):
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self._opacity < 0.995:
+            p.setOpacity(self._opacity)
         p.scale(self._scale, self._scale)
 
         pal = self._palette()

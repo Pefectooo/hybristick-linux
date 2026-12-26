@@ -42,6 +42,7 @@ from input_worker import (
     VIRTUAL_BUTTON_CODES,
     button_code_name,
     list_gamepads,
+    BTN_DISABLED,
     read_controller_battery,
 )
 from dialogs import (
@@ -66,7 +67,14 @@ from math_engine import (
     compute_post_deadzone_magnitude,
     eval_curve_lut,
 )
-from profiles import Profile, ProfileManager
+from profiles import (
+    Profile,
+    ProfileManager,
+    decode_profile_share_code,
+    encode_profile_share_code,
+    is_autostart_enabled,
+    set_autostart_enabled,
+)
 from widgets import (
     ACCENT_THEMES,
     ResponseCurveWidget,
@@ -84,7 +92,7 @@ from widgets import (
     set_accent_theme,
 )
 
-APP_VERSION = "2.1.1"
+APP_VERSION = "2.2.0"
 APP_DIR = Path(__file__).resolve().parent
 ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
 CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
@@ -578,6 +586,12 @@ class MainWindow(QMainWindow):
         self.diag_drift_lbl.setObjectName("MonoValue")
         self.diag_hz_lbl = QLabel("HZ: -- / -- / --", self.diag_bar)
         self.diag_hz_lbl.setObjectName("MonoValue")
+        self.heatmap_btn = QPushButton("Heat", self.diag_bar)
+        self.heatmap_btn.setObjectName("CompactBtn")
+        self.heatmap_btn.setCheckable(True)
+        self.heatmap_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.heatmap_btn.setToolTip("Toggle live stick input heatmap overlay")
+        self.heatmap_btn.toggled.connect(self._on_heatmap_toggled)
         diag_reset_btn = QPushButton("Reset", self.diag_bar)
         diag_reset_btn.setObjectName("CompactBtn")
         diag_reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -586,6 +600,7 @@ class MainWindow(QMainWindow):
         diag_l.addWidget(self.diag_ang_lbl)
         diag_l.addWidget(self.diag_drift_lbl)
         diag_l.addWidget(self.diag_hz_lbl, 1)
+        diag_l.addWidget(self.heatmap_btn)
         diag_l.addWidget(diag_reset_btn)
         self.diag_bar.setVisible(False)
         vis_layout.addWidget(self.diag_bar)
@@ -1451,6 +1466,7 @@ class MainWindow(QMainWindow):
             bname = button_code_name(code)
             self.remap_src_combo.addItem(bname, code)
             self.remap_dst_combo.addItem(bname, code)
+        self.remap_dst_combo.addItem("Disabled (Swallow)", BTN_DISABLED)
         add_rm_row.addWidget(self.remap_src_combo, 1)
         arrow_lbl = QLabel("→", remap_card)
         arrow_lbl.setObjectName("MutedText")
@@ -1565,6 +1581,20 @@ class MainWindow(QMainWindow):
         row3.addWidget(self.btn_restore_zip)
         cl.addLayout(row3)
 
+        row4 = QHBoxLayout()
+        row4.setSpacing(8)
+        self.btn_prof_share_code = QPushButton("Copy Share Code", card)
+        self.btn_prof_share_code.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_prof_share_code.setToolTip("Copy a compact HYBRI1:... code for this profile to share in Discord")
+        self.btn_prof_share_code.clicked.connect(self._copy_profile_share_code)
+        row4.addWidget(self.btn_prof_share_code)
+        self.btn_prof_import_code = QPushButton("Import Share Code...", card)
+        self.btn_prof_import_code.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_prof_import_code.setToolTip("Paste a HYBRI1:... profile share code")
+        self.btn_prof_import_code.clicked.connect(self._import_profile_share_code)
+        row4.addWidget(self.btn_prof_import_code)
+        cl.addLayout(row4)
+
         self.profile_feedback_lbl = QLabel("", card)
         self.profile_feedback_lbl.setObjectName("MutedText")
         self.profile_feedback_lbl.setStyleSheet("color: #36E080; font-weight: 600;")
@@ -1673,11 +1703,83 @@ class MainWindow(QMainWindow):
         hl_lbl = QLabel("Lock HUD Click-Through (Uncheck here to unlock & drag)", pref_card)
         hl_lbl.setObjectName("ControlLabel")
         hud_lock_row.addWidget(hl_lbl, 1)
+        self.hud_reset_pos_btn = QPushButton("Reset Pos", pref_card)
+        self.hud_reset_pos_btn.setObjectName("CompactBtn")
+        self.hud_reset_pos_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hud_reset_pos_btn.setToolTip("Reset Gamepad HUD back to default bottom-right position")
+        self.hud_reset_pos_btn.clicked.connect(self._on_reset_hud_pos)
+        hud_lock_row.addWidget(self.hud_reset_pos_btn)
         self.hud_lock_toggle = ToggleSwitch(pref_card)
         self.hud_lock_toggle.setChecked(bool(self._settings.get("hud_click_through", False)))
         self.hud_lock_toggle.toggled.connect(self._on_hud_lock_toggled)
         hud_lock_row.addWidget(self.hud_lock_toggle)
         pl.addLayout(hud_lock_row)
+
+        hud_vis_row = QHBoxLayout()
+        hud_vis_row.setSpacing(6)
+        ho_lbl = QLabel("HUD Highlight & Opacity", pref_card)
+        ho_lbl.setObjectName("ControlLabel")
+        hud_vis_row.addWidget(ho_lbl, 1)
+        self.hud_accent_combo = QComboBox(pref_card)
+        for label, hex_val in (
+            ("Match App Theme", ""),
+            ("Pure White", "#FFFFFF"),
+            ("Electric Cyan", "#00D4FF"),
+            ("Neon Rose", "#FF2E4C"),
+            ("Emerald", "#10B981"),
+            ("Solar Amber", "#F59E0B"),
+        ):
+            self.hud_accent_combo.addItem(label, hex_val)
+        cur_ha = str(self._settings.get("hud_custom_accent") or "")
+        hai = self.hud_accent_combo.findData(cur_ha)
+        if hai >= 0:
+            self.hud_accent_combo.setCurrentIndex(hai)
+        self.hud_accent_combo.currentIndexChanged.connect(self._on_hud_accent_changed)
+        hud_vis_row.addWidget(self.hud_accent_combo)
+        pl.addLayout(hud_vis_row)
+
+        self.hud_opacity_slider = ValueSliderRow(
+            "HUD Opacity",
+            0.35,
+            1.00,
+            step=0.05,
+            decimals=2,
+            subtitle="Lower opacity keeps distant cars & boost pads visible",
+            default_value=1.00,
+            parent=pref_card,
+        )
+        self.hud_opacity_slider.set_value(float(self._settings.get("hud_opacity", 1.0)), emit=False)
+        self.hud_opacity_slider.valueChanged.connect(self._on_hud_opacity_changed)
+        pl.addWidget(self.hud_opacity_slider)
+
+        haptic_row = QHBoxLayout()
+        hap_lbl = QLabel("Haptic Rumble Pulse on Profile Switch", pref_card)
+        hap_lbl.setObjectName("ControlLabel")
+        haptic_row.addWidget(hap_lbl, 1)
+        self.haptic_pulse_toggle = ToggleSwitch(pref_card)
+        self.haptic_pulse_toggle.setChecked(bool(self._settings.get("haptic_profile_pulse", True)))
+        self.haptic_pulse_toggle.toggled.connect(self._on_haptic_pulse_toggled)
+        haptic_row.addWidget(self.haptic_pulse_toggle)
+        pl.addLayout(haptic_row)
+
+        auto_row = QHBoxLayout()
+        auto_lbl = QLabel("Launch on Login (Autostart) & Start Minimized", pref_card)
+        auto_lbl.setObjectName("ControlLabel")
+        auto_row.addWidget(auto_lbl, 1)
+        self.autostart_toggle = ToggleSwitch(pref_card)
+        self.autostart_toggle.setChecked(is_autostart_enabled())
+        self.autostart_toggle.setToolTip("Automatically start HybriStick Linux when you log in")
+        self.autostart_toggle.toggled.connect(self._on_autostart_toggled)
+        auto_row.addWidget(self.autostart_toggle)
+        sm_lbl = QLabel("Min", pref_card)
+        sm_lbl.setObjectName("MutedText")
+        auto_row.addWidget(sm_lbl)
+        self.start_min_toggle = ToggleSwitch(pref_card)
+        self.start_min_toggle.setChecked(bool(self._settings.get("start_minimized", False)))
+        self.start_min_toggle.setToolTip("Start silently minimized to the system tray")
+        self.start_min_toggle.toggled.connect(self._on_start_minimized_toggled)
+        auto_row.addWidget(self.start_min_toggle)
+        pl.addLayout(auto_row)
 
         cyc_row = QHBoxLayout()
         cyc_row.setSpacing(6)
@@ -2503,8 +2605,12 @@ class MainWindow(QMainWindow):
         if checked:
             self._on_reset_diag()
 
+    def _on_heatmap_toggled(self, checked: bool) -> None:
+        self.visualizer.set_heatmap_mode(checked)
+
     def _on_reset_diag(self) -> None:
         self.visualizer.reset_circularity()
+        self.visualizer.reset_heatmap()
         self.sparkline.clear()
         self._hz_min = 0.0
         self._hz_max = 0.0
@@ -2600,6 +2706,8 @@ class MainWindow(QMainWindow):
         if self._macro_engine is not None and self._macro_engine.sound is not None:
             if self._macro_config is None or self._macro_config.get_settings().get("sound_cues", True):
                 self._macro_engine.sound.play(True)
+        if bool(self._settings.get("haptic_profile_pulse", True)):
+            self._worker.pulse_rumble(duration_ms=55)
         self.show_toast(f"Switched profile → {nxt}", "info")
         return nxt
 
@@ -2724,7 +2832,7 @@ class MainWindow(QMainWindow):
             app.setStyleSheet(css)
         primary_hex = ACCENT_THEMES[key][1]
         if self._hud is not None:
-            self._hud.set_accent_color(primary_hex)
+            self._hud.set_accent_color(self._resolve_hud_accent())
         if hasattr(self, "visualizer"):
             self.visualizer.update()
         if hasattr(self, "curve_widget"):
@@ -2786,15 +2894,22 @@ class MainWindow(QMainWindow):
                 self._ab_saved_slot_a = None
             self.show_toast("A/B Compare → Restored Slot A", "info")
 
+    def _resolve_hud_accent(self) -> str:
+        custom = str(self._settings.get("hud_custom_accent") or "").strip()
+        if custom:
+            return custom
+        return ACCENT_THEMES.get(self._accent_theme, ACCENT_THEMES["crimson"])[1]
+
     def _on_hud_toggled(self, checked: bool) -> None:
         if checked:
             ensure_kde_hud_always_on_top_rule()
             if self._hud is None:
                 self._hud = FreeplayHudWindow()
-                self._hud.set_accent_color(ACCENT_THEMES.get(self._accent_theme, ACCENT_THEMES["crimson"])[1])
+                self._hud.set_accent_color(self._resolve_hud_accent())
                 self._hud.set_layout_key(str(self._settings.get("hud_layout") or "ps5"))
                 self._hud.set_style_key(str(self._settings.get("hud_style") or "obsidian"))
                 self._hud.set_scale(float(self._settings.get("hud_scale") or 1.0))
+                self._hud.set_opacity(float(self._settings.get("hud_opacity", 1.0)))
                 self._hud.set_click_through(bool(self._settings.get("hud_click_through", False)))
                 hx = self._settings.get("hud_x")
                 hy = self._settings.get("hud_y")
@@ -2802,12 +2917,90 @@ class MainWindow(QMainWindow):
                     self._hud.move(hx, hy)
                 self._hud.position_changed.connect(self._on_hud_moved)
                 self._hud.settings_changed.connect(self._on_hud_menu_settings_changed)
+                self._hud.opacity_changed.connect(self._on_hud_menu_opacity_changed)
             self._hud.set_target_screen(self.screen())
             self._hud.show()
             self._hud.raise_()
             self.show_toast("Gamepad HUD active (drag to move · right-click for layouts/styles · unlock in Profiles or Tray).", "info")
         elif self._hud is not None:
             self._hud.hide()
+
+    def _on_hud_accent_changed(self, _idx: int) -> None:
+        val = str(self.hud_accent_combo.currentData() or "")
+        self._settings["hud_custom_accent"] = val
+        self._profiles.save_settings({"hud_custom_accent": val})
+        if self._hud is not None:
+            self._hud.set_accent_color(self._resolve_hud_accent())
+
+    def _on_hud_opacity_changed(self, val: float) -> None:
+        clamped = max(0.35, min(1.00, float(val)))
+        self._settings["hud_opacity"] = round(clamped, 2)
+        self._profiles.save_settings({"hud_opacity": round(clamped, 2)})
+        if self._hud is not None:
+            self._hud.set_opacity(clamped)
+
+    def _on_hud_menu_opacity_changed(self, val: float) -> None:
+        self._settings["hud_opacity"] = round(val, 2)
+        self._profiles.save_settings({"hud_opacity": round(val, 2)})
+        if hasattr(self, "hud_opacity_slider"):
+            self.hud_opacity_slider.set_value(val, emit=False)
+
+    def _on_reset_hud_pos(self) -> None:
+        self._settings["hud_x"] = None
+        self._settings["hud_y"] = None
+        self._profiles.save_settings({"hud_x": None, "hud_y": None})
+        if self._hud is not None:
+            self._hud.reset_position()
+        self.show_toast("Gamepad HUD position reset to default corner.", "ok")
+
+    def _on_haptic_pulse_toggled(self, checked: bool) -> None:
+        self._settings["haptic_profile_pulse"] = bool(checked)
+        self._profiles.save_settings({"haptic_profile_pulse": bool(checked)})
+        if checked:
+            self._worker.pulse_rumble(duration_ms=55)
+
+    def _on_autostart_toggled(self, checked: bool) -> None:
+        try:
+            set_autostart_enabled(bool(checked), minimized=bool(self._settings.get("start_minimized", False)))
+            self.show_toast(
+                "Autostart on login enabled." if checked else "Autostart on login disabled.",
+                "ok" if checked else "info",
+            )
+        except Exception as exc:
+            self.show_toast(f"Autostart update failed: {exc}", "warn")
+
+    def _on_start_minimized_toggled(self, checked: bool) -> None:
+        self._settings["start_minimized"] = bool(checked)
+        self._profiles.save_settings({"start_minimized": bool(checked)})
+        if is_autostart_enabled():
+            try:
+                set_autostart_enabled(True, minimized=bool(checked))
+            except Exception:
+                pass
+
+    def _copy_profile_share_code(self) -> None:
+        name = self._current_profile_name or "Shared Profile"
+        prof = self._build_profile_from_ui(name)
+        code = encode_profile_share_code(prof)
+        QApplication.clipboard().setText(code)
+        self.show_toast(f"Copied share code for '{prof.name}' to clipboard!", "ok")
+
+    def _import_profile_share_code(self) -> None:
+        text, ok = QInputDialog.getText(
+            self,
+            "Import Profile Share Code",
+            "Paste a HYBRI1:... share code:",
+        )
+        if not ok or not text.strip():
+            return
+        try:
+            prof = decode_profile_share_code(text)
+            self._profiles.save_profile(prof)
+            self._refresh_profile_views(select_name=prof.name)
+            self.load_profile_by_name(prof.name)
+            self.show_toast(f"Imported shared profile '{prof.name}'!", "ok")
+        except Exception as exc:
+            QMessageBox.warning(self, "Invalid Share Code", str(exc))
 
     def _sync_hud_lock_ui(self, locked: bool) -> None:
         if hasattr(self, "hud_lock_toggle"):

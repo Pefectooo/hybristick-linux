@@ -355,6 +355,14 @@ class TestGuiHeadless(unittest.TestCase):
             self.assertFalse(win._hud.is_click_through())
             if hasattr(win, "_tray_hud_lock_action"):
                 self.assertEqual(win._tray_hud_lock_action.text(), "Lock HUD Click-Through")
+            win.hud_opacity_slider.set_value(0.65, emit=True)
+            self.assertAlmostEqual(win._hud.opacity(), 0.65, places=2)
+            win.heatmap_btn.setChecked(True)
+            win.visualizer.set_state(0.5, 0.5, 0.5, 0.5)
+            self.assertGreaterEqual(win.visualizer.get_heatmap_samples(), 1)
+            win._on_reset_diag()
+            self.assertEqual(win.visualizer.get_heatmap_samples(), 0)
+            win.heatmap_btn.setChecked(False)
             win.hud_btn.setChecked(False)
 
             from hud_overlay import ensure_kde_hud_always_on_top_rule, HUD_WINDOW_TITLE
