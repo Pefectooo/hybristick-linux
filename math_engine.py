@@ -110,12 +110,23 @@ class StickConfig:
     outer_smoothing: float = 0.0
     curve_mode: str = "power"
     curve_exponent: float = 1.0
+    use_separate_xy_curves: bool = False
+    curve_exponent_x: float = 1.0
+    curve_exponent_y: float = 1.0
     curve_points: tuple[tuple[float, float], ...] = DEFAULT_CURVE_POINTS
     anti_deadzone: float = 0.0
     center_offset_x: float = 0.0
     center_offset_y: float = 0.0
     outer_reach_x: float = 1.0
     outer_reach_y: float = 1.0
+    reach_neg_x: float = 1.0
+    reach_neg_y: float = 1.0
+    sens_pos_x: float = 1.0
+    sens_neg_x: float = 1.0
+    sens_pos_y: float = 1.0
+    sens_neg_y: float = 1.0
+    rotation_deg: float = 0.0
+    live_drift_guard: bool = False
     invert_x: bool = False
     invert_y: bool = False
 
@@ -137,10 +148,18 @@ class StickConfig:
     _r_start: float = field(init=False, repr=False, compare=False)
     _inv_sq_w: float = field(init=False, repr=False, compare=False)
     _is_linear_power: bool = field(init=False, repr=False, compare=False)
+    _exp_x: float = field(init=False, repr=False, compare=False)
+    _exp_y: float = field(init=False, repr=False, compare=False)
     _has_smoothing: bool = field(init=False, repr=False, compare=False)
     _has_calibration: bool = field(init=False, repr=False, compare=False)
     _inv_reach_x: float = field(init=False, repr=False, compare=False)
     _inv_reach_y: float = field(init=False, repr=False, compare=False)
+    _inv_reach_neg_x: float = field(init=False, repr=False, compare=False)
+    _inv_reach_neg_y: float = field(init=False, repr=False, compare=False)
+    _has_asym_sens: bool = field(init=False, repr=False, compare=False)
+    _has_rotation: bool = field(init=False, repr=False, compare=False)
+    _rot_cos: float = field(init=False, repr=False, compare=False)
+    _rot_sin: float = field(init=False, repr=False, compare=False)
     _anti_dz: float = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -198,16 +217,33 @@ class StickConfig:
         inv_sq_w = 1.0 / sq_w
         sq_blend = _clamp(self.square_blend, 0.0, 1.0)
         is_linear_power = (
-            self.curve_mode == "power" and abs(self.curve_exponent - 1.0) < 1e-6
+            not self.use_separate_xy_curves
+            and self.curve_mode == "power"
+            and abs(self.curve_exponent - 1.0) < 1e-6
         )
+        exp_x = _clamp(self.curve_exponent_x, 0.25, 3.00)
+        exp_y = _clamp(self.curve_exponent_y, 0.25, 3.00)
         has_smoothing = self.center_smoothing > 1e-6 or self.outer_smoothing > 1e-6
         rx_cal = _clamp(self.outer_reach_x, 0.70, 1.10)
         ry_cal = _clamp(self.outer_reach_y, 0.70, 1.10)
+        rnx_cal = _clamp(self.reach_neg_x, 0.70, 1.10)
+        rny_cal = _clamp(self.reach_neg_y, 0.70, 1.10)
         has_cal = (
             abs(self.center_offset_x) > 1e-5
             or abs(self.center_offset_y) > 1e-5
             or abs(rx_cal - 1.0) > 1e-5
             or abs(ry_cal - 1.0) > 1e-5
+            or abs(rnx_cal - 1.0) > 1e-5
+            or abs(rny_cal - 1.0) > 1e-5
+        )
+        rot = _clamp(self.rotation_deg, -15.0, 15.0)
+        has_rot = abs(rot) > 1e-5
+        rot_rad = math.radians(rot)
+        has_asym_sens = (
+            abs(self.sens_pos_x - 1.0) > 1e-5
+            or abs(self.sens_neg_x - 1.0) > 1e-5
+            or abs(self.sens_pos_y - 1.0) > 1e-5
+            or abs(self.sens_neg_y - 1.0) > 1e-5
         )
         anti_dz = _clamp(self.anti_deadzone, 0.0, 0.25)
         outer_dz = _clamp(self.outer_deadzone, 0.0, 0.50)
@@ -231,10 +267,18 @@ class StickConfig:
         object.__setattr__(self, "_r_start", r_start)
         object.__setattr__(self, "_inv_sq_w", inv_sq_w)
         object.__setattr__(self, "_is_linear_power", is_linear_power)
+        object.__setattr__(self, "_exp_x", exp_x)
+        object.__setattr__(self, "_exp_y", exp_y)
         object.__setattr__(self, "_has_smoothing", has_smoothing)
         object.__setattr__(self, "_has_calibration", has_cal)
         object.__setattr__(self, "_inv_reach_x", 1.0 / rx_cal)
         object.__setattr__(self, "_inv_reach_y", 1.0 / ry_cal)
+        object.__setattr__(self, "_inv_reach_neg_x", 1.0 / rnx_cal)
+        object.__setattr__(self, "_inv_reach_neg_y", 1.0 / rny_cal)
+        object.__setattr__(self, "_has_asym_sens", has_asym_sens)
+        object.__setattr__(self, "_has_rotation", has_rot)
+        object.__setattr__(self, "_rot_cos", math.cos(rot_rad))
+        object.__setattr__(self, "_rot_sin", math.sin(rot_rad))
         object.__setattr__(self, "_anti_dz", anti_dz)
 
     def effective_inner_blend(self) -> float:
@@ -262,12 +306,23 @@ class StickConfig:
             "outer_smoothing": round(self.outer_smoothing, 4),
             "curve_mode": self.curve_mode,
             "curve_exponent": round(self.curve_exponent, 4),
+            "use_separate_xy_curves": bool(self.use_separate_xy_curves),
+            "curve_exponent_x": round(self.curve_exponent_x, 4),
+            "curve_exponent_y": round(self.curve_exponent_y, 4),
             "curve_points": [[round(x, 4), round(y, 4)] for x, y in self.curve_points],
             "anti_deadzone": round(self.anti_deadzone, 4),
             "center_offset_x": round(self.center_offset_x, 4),
             "center_offset_y": round(self.center_offset_y, 4),
             "outer_reach_x": round(self.outer_reach_x, 4),
             "outer_reach_y": round(self.outer_reach_y, 4),
+            "reach_neg_x": round(self.reach_neg_x, 4),
+            "reach_neg_y": round(self.reach_neg_y, 4),
+            "sens_pos_x": round(self.sens_pos_x, 4),
+            "sens_neg_x": round(self.sens_neg_x, 4),
+            "sens_pos_y": round(self.sens_pos_y, 4),
+            "sens_neg_y": round(self.sens_neg_y, 4),
+            "rotation_deg": round(self.rotation_deg, 3),
+            "live_drift_guard": bool(self.live_drift_guard),
             "invert_x": self.invert_x,
             "invert_y": self.invert_y,
         }
@@ -319,12 +374,23 @@ class StickConfig:
             outer_smoothing=_f("outer_smoothing", 0.0, 0.0, 1.0),
             curve_mode=curve_mode,
             curve_exponent=_f("curve_exponent", 1.0, 0.25, 3.00),
+            use_separate_xy_curves=bool(data.get("use_separate_xy_curves", False)),
+            curve_exponent_x=_f("curve_exponent_x", 1.0, 0.25, 3.00),
+            curve_exponent_y=_f("curve_exponent_y", 1.0, 0.25, 3.00),
             curve_points=sanitize_curve_points(data.get("curve_points")),
             anti_deadzone=_f("anti_deadzone", 0.0, 0.0, 0.25),
             center_offset_x=_f("center_offset_x", 0.0, -0.25, 0.25),
             center_offset_y=_f("center_offset_y", 0.0, -0.25, 0.25),
             outer_reach_x=_f("outer_reach_x", 1.0, 0.70, 1.10),
             outer_reach_y=_f("outer_reach_y", 1.0, 0.70, 1.10),
+            reach_neg_x=_f("reach_neg_x", 1.0, 0.70, 1.10),
+            reach_neg_y=_f("reach_neg_y", 1.0, 0.70, 1.10),
+            sens_pos_x=_f("sens_pos_x", 1.0, 0.50, 1.50),
+            sens_neg_x=_f("sens_neg_x", 1.0, 0.50, 1.50),
+            sens_pos_y=_f("sens_pos_y", 1.0, 0.50, 1.50),
+            sens_neg_y=_f("sens_neg_y", 1.0, 0.50, 1.50),
+            rotation_deg=_f("rotation_deg", 0.0, -15.0, 15.0),
+            live_drift_guard=bool(data.get("live_drift_guard", False)),
             invert_x=bool(data.get("invert_x", False)),
             invert_y=bool(data.get("invert_y", False)),
         )
@@ -611,6 +677,69 @@ def process_trigger_value(raw_0_255: int, cfg: TriggerConfig) -> int:
 
 
 @dataclass(frozen=True)
+class ModeShiftConfig:
+    """Dual-Layer Action Set (A1): hold a button to swap to a secondary Left Stick layer."""
+
+    enabled: bool = False
+    trigger_code: int = -1
+    left_stick: StickConfig = StickConfig()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "trigger_code": int(self.trigger_code),
+            "left_stick": self.left_stick.to_dict(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> ModeShiftConfig:
+        if not isinstance(data, dict):
+            return cls()
+        try:
+            code = int(data.get("trigger_code", -1))
+        except (TypeError, ValueError):
+            code = -1
+        ls = data.get("left_stick")
+        return cls(
+            enabled=bool(data.get("enabled", False)),
+            trigger_code=code,
+            left_stick=StickConfig.from_dict(ls if isinstance(ls, dict) else None),
+        )
+
+
+@dataclass(frozen=True)
+class ButtonChordConfig:
+    """2-button chord binding (B1): press btn_a + btn_b together to trigger an action."""
+
+    btn_a: int = 310  # LB
+    btn_b: int = 314  # Select/Back
+    action_type: str = "hud"  # "button" | "profile" | "hud" | "macro"
+    action_value: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "btn_a": int(self.btn_a),
+            "btn_b": int(self.btn_b),
+            "action_type": str(self.action_type),
+            "action_value": str(self.action_value),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> ButtonChordConfig:
+        if not isinstance(data, dict):
+            return cls()
+        atype = str(data.get("action_type", "hud")).strip().lower()
+        if atype not in ("button", "profile", "hud", "macro"):
+            atype = "hud"
+        try:
+            ba = int(data.get("btn_a", 310))
+            bb = int(data.get("btn_b", 314))
+        except (TypeError, ValueError):
+            ba, bb = 310, 314
+        return cls(btn_a=ba, btn_b=bb, action_type=atype, action_value=str(data.get("action_value", "")))
+
+
+@dataclass(frozen=True)
 class PipelineConfig:
     """Immutable dual-stick runtime config with precompiled curve lookup tables."""
 
@@ -624,6 +753,9 @@ class PipelineConfig:
     rt_trigger: TriggerConfig = TriggerConfig()
     button_remaps: tuple[tuple[int, int], ...] = ()
     swap_sticks: bool = False
+    mode_shift: ModeShiftConfig = ModeShiftConfig()
+    shift_left_lut: tuple[float, ...] = ()
+    button_chords: tuple[ButtonChordConfig, ...] = ()
     _remap_dict: dict[int, int] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -640,11 +772,15 @@ class PipelineConfig:
         rt_trigger: TriggerConfig | None = None,
         button_remaps: dict[int, int] | tuple[tuple[int, int], ...] | None = None,
         swap_sticks: bool = False,
+        mode_shift: ModeShiftConfig | None = None,
+        button_chords: tuple[ButtonChordConfig, ...] | list[ButtonChordConfig] | None = None,
     ) -> PipelineConfig:
         r_cfg = right if right is not None else StickConfig()
         s_cfg = stall_suppressor if stall_suppressor is not None else StallSuppressorConfig()
         lt_cfg = lt_trigger if lt_trigger is not None else TriggerConfig()
         rt_cfg = rt_trigger if rt_trigger is not None else TriggerConfig()
+        ms_cfg = mode_shift if mode_shift is not None else ModeShiftConfig()
+        chords = tuple(button_chords) if button_chords else ()
         if isinstance(button_remaps, dict):
             remaps = tuple(sorted((int(k), int(v)) for k, v in button_remaps.items()))
         elif isinstance(button_remaps, (tuple, list)):
@@ -662,6 +798,9 @@ class PipelineConfig:
             rt_trigger=rt_cfg,
             button_remaps=remaps,
             swap_sticks=bool(swap_sticks),
+            mode_shift=ms_cfg,
+            shift_left_lut=build_curve_lut(ms_cfg.left_stick) if ms_cfg.enabled else (),
+            button_chords=chords,
         )
 
 
@@ -736,7 +875,18 @@ def compute_post_deadzone_magnitude(rx: float, ry: float, cfg: StickConfig) -> f
 class StickProcessor:
     """Stateful single-stick processor holding only previous output for selective smoothing."""
 
-    __slots__ = ("_prev_x", "_prev_y", "_target_x", "_target_y", "_has_prev")
+    __slots__ = (
+        "_prev_x",
+        "_prev_y",
+        "_target_x",
+        "_target_y",
+        "_has_prev",
+        "_drift_x",
+        "_drift_y",
+        "_drift_anchor_x",
+        "_drift_anchor_y",
+        "_drift_still_s",
+    )
 
     def __init__(self) -> None:
         self._prev_x: float = 0.0
@@ -744,14 +894,24 @@ class StickProcessor:
         self._target_x: float = 0.0
         self._target_y: float = 0.0
         self._has_prev: bool = False
+        self._drift_x: float = 0.0
+        self._drift_y: float = 0.0
+        self._drift_anchor_x: float = 0.0
+        self._drift_anchor_y: float = 0.0
+        self._drift_still_s: float = 0.0
 
     def reset(self) -> None:
-        """Clear internal smoothing filter state."""
+        """Clear internal smoothing & live drift guard state."""
         self._prev_x = 0.0
         self._prev_y = 0.0
         self._target_x = 0.0
         self._target_y = 0.0
         self._has_prev = False
+        self._drift_x = 0.0
+        self._drift_y = 0.0
+        self._drift_anchor_x = 0.0
+        self._drift_anchor_y = 0.0
+        self._drift_still_s = 0.0
 
     def needs_convergence_tick(self, target_x: float, target_y: float, cfg: StickConfig) -> bool:
         """Return True while smoothing output has not yet settled onto target."""
@@ -775,10 +935,28 @@ class StickProcessor:
         x = rx
         y = ry
 
-        # Stage 0: Optional center-drift & outer-reach calibration (bypassed at defaults).
+        # Stage 0: Optional center-drift, per-direction reach, Live Drift Guard (A5) & Rotation (A3).
+        if cfg.live_drift_guard:
+            if _hypot(x, y) < 0.12:
+                if _hypot(x - self._drift_anchor_x, y - self._drift_anchor_y) < 0.015:
+                    self._drift_still_s += dt if dt > 0.0 else 0.002
+                    if self._drift_still_s >= 1.5:
+                        self._drift_x += (x - self._drift_x) * 0.08
+                        self._drift_y += (y - self._drift_y) * 0.08
+                else:
+                    self._drift_anchor_x = x
+                    self._drift_anchor_y = y
+                    self._drift_still_s = 0.0
+            else:
+                self._drift_still_s = 0.0
+            x -= self._drift_x
+            y -= self._drift_y
+
         if cfg._has_calibration:
-            x = (x - cfg.center_offset_x) * cfg._inv_reach_x
-            y = (y - cfg.center_offset_y) * cfg._inv_reach_y
+            dx_c = x - cfg.center_offset_x
+            dy_c = y - cfg.center_offset_y
+            x = dx_c * (cfg._inv_reach_x if dx_c >= 0.0 else cfg._inv_reach_neg_x)
+            y = dy_c * (cfg._inv_reach_y if dy_c >= 0.0 else cfg._inv_reach_neg_y)
             if x < -1.0:
                 x = -1.0
             elif x > 1.0:
@@ -787,6 +965,11 @@ class StickProcessor:
                 y = -1.0
             elif y > 1.0:
                 y = 1.0
+
+        if cfg._has_rotation:
+            c_r = cfg._rot_cos
+            s_r = cfg._rot_sin
+            x, y = (x * c_r - y * s_r), (x * s_r + y * c_r)
 
         # Stage 1: Inner deadzone shaping (exact zero-jump Circle / Cross / Hybrid).
         if cfg.inner_deadzone > 1e-6:
@@ -822,23 +1005,32 @@ class StickProcessor:
             r = 1.0
         r_post_dz = r
 
-        # Stage 2: Response curve lookup (bypassed cleanly for 1:1 linear power curve).
-        if r > 1e-9 and not cfg._is_linear_power:
-            if r >= 1.0:
-                r_curved = lut[-1]
-            else:
-                last = len(lut) - 1
-                pos = r * last
-                idx = int(pos)
-                if idx >= last:
-                    r_curved = lut[last]
+        # Stage 2: Response curve lookup (G2 separate X/Y power curves or radial LUT).
+        if r > 1e-9:
+            if cfg.use_separate_xy_curves:
+                ax_c = x if x >= 0.0 else -x
+                ay_c = y if y >= 0.0 else -y
+                if ax_c > 1e-9 and abs(cfg._exp_x - 1.0) >= 1e-6:
+                    x = _copysign(ax_c ** cfg._exp_x, x)
+                if ay_c > 1e-9 and abs(cfg._exp_y - 1.0) >= 1e-6:
+                    y = _copysign(ay_c ** cfg._exp_y, y)
+                r = _hypot(x, y)
+            elif not cfg._is_linear_power:
+                if r >= 1.0:
+                    r_curved = lut[-1]
                 else:
-                    v0 = lut[idx]
-                    r_curved = v0 + (lut[idx + 1] - v0) * (pos - idx)
-            s = r_curved / r
-            x *= s
-            y *= s
-            r = r_curved
+                    last = len(lut) - 1
+                    pos = r * last
+                    idx = int(pos)
+                    if idx >= last:
+                        r_curved = lut[last]
+                    else:
+                        v0 = lut[idx]
+                        r_curved = v0 + (lut[idx + 1] - v0) * (pos - idx)
+                s = r_curved / r
+                x *= s
+                y *= s
+                r = r_curved
 
         # Stage 2.5: Anti-deadzone (compensates in-game minimum deadzone without jump).
         if r > 1e-9 and cfg._anti_dz > 1e-6:
@@ -926,12 +1118,16 @@ class StickProcessor:
                 x *= scale
                 y *= scale
 
-        x *= cfg.x_outer_scale
+        if cfg._has_asym_sens:
+            x *= cfg.x_outer_scale * (cfg.sens_pos_x if x >= 0.0 else cfg.sens_neg_x)
+            y *= cfg.y_outer_scale * (cfg.sens_pos_y if y >= 0.0 else cfg.sens_neg_y)
+        else:
+            x *= cfg.x_outer_scale
+            y *= cfg.y_outer_scale
         if x < -1.0:
             x = -1.0
         elif x > 1.0:
             x = 1.0
-        y *= cfg.y_outer_scale
         if y < -1.0:
             y = -1.0
         elif y > 1.0:

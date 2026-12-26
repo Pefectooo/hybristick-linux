@@ -639,6 +639,7 @@ class MacroEditorDialog(QDialog):
         sl.addWidget(self.stage1_editor)
 
         self.timeline = MacroTimelineWidget(self.stages_card)
+        self.timeline.delayAdjusted.connect(self._on_timeline_delay_adjusted)
         sl.addWidget(self.timeline)
         self.stage1_editor.stepsChanged.connect(self._refresh_timeline)
         self._refresh_timeline()
@@ -708,6 +709,13 @@ class MacroEditorDialog(QDialog):
         root.addWidget(buttons)
 
         self._sync_type_visibility()
+
+    def _on_timeline_delay_adjusted(self, step_idx: int, new_ms: int) -> None:
+        steps = self.stage1_editor.get_steps()
+        if 0 <= step_idx < len(steps) and steps[step_idx].get("type") == "delay":
+            steps[step_idx]["ms"] = max(1, int(new_ms))
+            self.stage1_editor.set_steps(steps)
+            self._refresh_timeline()
 
     def _refresh_timeline(self, _val=None) -> None:
         if hasattr(self, "timeline"):

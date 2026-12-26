@@ -65,6 +65,13 @@ ACCENT_THEMES: dict[str, tuple[str, str, str]] = {
     "amber": ("Solar Amber", "#F59E0B", "#FFB84D"),
 }
 
+SURFACE_THEMES: dict[str, tuple[str, str, str, str]] = {
+    # key: (label, window_bg, card_bg, border)
+    "obsidian": ("Obsidian Dark", "#0B0D12", "#12151E", "#232734"),
+    "oled": ("True OLED Black", "#000000", "#07080B", "#1A1D26"),
+    "slate": ("Nordic Slate", "#121722", "#1A2232", "#2D3952"),
+}
+
 
 def set_accent_theme(key: str) -> tuple[str, str]:
     """Update shared accent QColor in-place and return (primary_hex, light_hex)."""
@@ -1395,13 +1402,21 @@ class MacroTimelineWidget(QWidget):
         QColor("#FF7A59"),
     )
 
+    delayAdjusted = pyqtSignal(int, int)  # (step_index, new_ms)
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMinimumHeight(76)
-        self.setMaximumHeight(118)
+        self.setMinimumHeight(82)
+        self.setMaximumHeight(124)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setToolTip("Scroll wheel to zoom timeline · Drag any delay region horizontally to resize ms")
         self._lanes: list[tuple[str, list[tuple[float, float]]]] = []
+        self._delay_spans: list[tuple[int, float, float]] = []  # (step_idx, start_ms, dur_ms)
         self._total_ms: float = 0.0
+        self._zoom: float = 1.0
+        self._drag_step_idx: int = -1
+        self._drag_start_x: float = 0.0
+        self._drag_orig_ms: float = 0.0
 
     def set_steps(
         self,
@@ -1420,7 +1435,8 @@ class MacroTimelineWidget(QWidget):
         intervals: dict[str, list[tuple[float, float]]] = {}
         order: list[str] = []
 
-        for s in steps or []:
+        self._delay_spans = []
+        for s_idx, s in enumerate(steps or []):
             st = s.get("type")
             if st == "press":
                 k = str(s.get("key", "")).strip()
@@ -1436,7 +1452,9 @@ class MacroTimelineWidget(QWidget):
                     start = open_press.pop(k)
                     intervals[k].append((start, max(start + 1.0, t)))
             elif st == "delay":
-                t += max(0.0, float(s.get("ms", 0) or 0)) * inv_scale
+                dur = max(0.0, float(s.get("ms", 0) or 0)) * inv_scale
+                self._delay_spans.append((s_idx, t, dur))
+                t += dur
             elif st == "delay_var":
                 vn = str(s.get("var", ""))
                 t += max(0.0, float(dvars.get(vn, s.get("default_ms", 0) or 0))) * inv_scale
@@ -1447,6 +1465,52 @@ class MacroTimelineWidget(QWidget):
         self._lanes = [(k, intervals[k]) for k in order[:6]]
         self._total_ms = max(1.0, t)
         self.update()
+
+    def wheelEvent(self, event) -> None:
+        dy = event.angleDelta().y()
+        if dy != 0:
+            self._zoom = max(1.0, min(6.0, self._zoom * (1.2 if dy > 0 else 1.0 / 1.2)))
+            self.update()
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._delay_spans and self._total_ms > 0:
+            label_w = 96.0
+            plot_w = max(40.0, float(self.width()) - label_w - 12.0)
+            vis_ms = self._total_ms / self._zoom
+            mx = float(event.position().x())
+            if mx >= label_w:
+                click_ms = ((mx - label_w) / plot_w) * vis_ms
+                for s_idx, s_t, dur in self._delay_spans:
+                    if s_t <= click_ms <= s_t + max(4.0, dur):
+                        self._drag_step_idx = s_idx
+                        self._drag_start_x = mx
+                        self._drag_orig_ms = dur
+                        self.setCursor(Qt.CursorShape.SizeHorCursor)
+                        event.accept()
+                        return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag_step_idx >= 0:
+            plot_w = max(40.0, float(self.width()) - 108.0)
+            vis_ms = self._total_ms / self._zoom
+            dx = float(event.position().x()) - self._drag_start_x
+            new_ms = max(1, int(round(self._drag_orig_ms + (dx / plot_w) * vis_ms)))
+            self.delayAdjusted.emit(self._drag_step_idx, new_ms)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._drag_step_idx >= 0:
+            self._drag_step_idx = -1
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
@@ -1471,14 +1535,15 @@ class MacroTimelineWidget(QWidget):
         plot_h = max(20.0, h - pad_t - pad_b)
         row_h = plot_h / float(len(self._lanes))
 
-        # Subtle vertical grid ticks (0%, 25%, 50%, 75%, 100%)
+        vis_ms = max(1.0, self._total_ms / self._zoom)
+        # Subtle vertical grid ticks (0%, 25%, 50%, 75%, 100% of visible zoom window)
         p.setFont(QFont("JetBrains Mono", 7))
         for frac in (0.0, 0.25, 0.50, 0.75, 1.0):
             gx = label_w + frac * plot_w
             p.setPen(QPen(QColor("#1D2230"), 1.0))
             p.drawLine(QPointF(gx, pad_t), QPointF(gx, h - pad_b))
             p.setPen(QColor("#69728C"))
-            ms_lbl = f"{self._total_ms * frac:.0f}ms"
+            ms_lbl = f"{vis_ms * frac:.0f}ms"
             p.drawText(QRectF(gx - 22, h - pad_b + 2, 44, 13), Qt.AlignmentFlag.AlignCenter, ms_lbl)
 
         # Draw each key lane
@@ -1492,14 +1557,19 @@ class MacroTimelineWidget(QWidget):
             bar_h = max(4.0, min(11.0, row_h - 4.0))
             by = y0 + (row_h - bar_h) * 0.5
             for s_ms, e_ms in spans:
-                x1 = label_w + (s_ms / self._total_ms) * plot_w
-                x2 = label_w + (e_ms / self._total_ms) * plot_w
+                if s_ms > vis_ms:
+                    continue
+                x1 = label_w + (s_ms / vis_ms) * plot_w
+                x2 = label_w + (min(e_ms, vis_ms) / vis_ms) * plot_w
                 bw = max(3.0, x2 - x1)
                 fill = QColor(col)
                 fill.setAlpha(185)
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(fill)
                 p.drawRoundedRect(QRectF(x1, by, bw, bar_h), 3.0, 3.0)
+        if self._zoom > 1.05:
+            p.setPen(QColor("#00E5FF"))
+            p.drawText(QRectF(6, h - pad_b + 2, 80, 13), Qt.AlignmentFlag.AlignLeft, f"ZOOM {self._zoom:.1f}×")
         p.end()
 
 

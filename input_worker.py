@@ -330,15 +330,25 @@ def list_gamepads() -> list[GamepadInfo]:
     return found
 
 
-def _default_uinput_factory() -> Any:
+VIRTUAL_IDENTITIES: dict[str, tuple[str, int, int, int]] = {
+    "xbox_one": ("HybriStick Virtual Xbox One Pad", 0x045E, 0x02EA, 0x0301),
+    "xbox_360": ("HybriStick Virtual Xbox 360 Pad", 0x045E, 0x028E, 0x0114),
+    "ds4": ("HybriStick Virtual DualShock 4", 0x054C, 0x09CC, 0x8111),
+}
+
+
+def _default_uinput_factory(identity: str = "xbox_one", name_suffix: str = "") -> Any:
     if not EVDEV_AVAILABLE or evdev is None:
         raise RuntimeError("python-evdev is not installed.")
+    v_name, vid, pid, ver = VIRTUAL_IDENTITIES.get(identity, VIRTUAL_IDENTITIES["xbox_one"])
+    if name_suffix:
+        v_name = f"{v_name} {name_suffix}"
     return evdev.UInput(
         events=build_virtual_capabilities(),
-        name=VIRTUAL_DEVICE_NAME,
-        vendor=VIRTUAL_VENDOR_ID,
-        product=VIRTUAL_PRODUCT_ID,
-        version=VIRTUAL_VERSION,
+        name=v_name,
+        vendor=vid,
+        product=pid,
+        version=ver,
         bustype=BUS_USB,
     )
 
@@ -436,6 +446,12 @@ class InputWorker:
         self._state_dirty = True
         self._active = bool(active)
         self._exclusive_grab = bool(exclusive_grab)
+        self._virtual_identity: str = "xbox_one"
+        self._virtual_name_suffix: str = ""
+        self._custom_uinput_factory = uinput_factory is not None
+        self._chord_callback: Callable[[Any], None] | None = None
+        self._gamepad_macro_stick: tuple[float, float] | None = None
+        self._gamepad_macro_stop = threading.Event()
 
         self._device: Any = None
         self._device_path: str = ""
@@ -633,6 +649,81 @@ class InputWorker:
         threading.Thread(target=_do_pulse, name="HybriStickRumblePulse", daemon=True).start()
         return True
 
+    def set_chord_callback(self, callback: Callable[[Any], None] | None) -> None:
+        self._chord_callback = callback
+
+    def set_virtual_identity(self, identity: str, name_suffix: str = "") -> None:
+        """Switch virtual uinput controller identity (xbox_one | xbox_360 | ds4)."""
+        key = identity if identity in VIRTUAL_IDENTITIES else "xbox_one"
+        with self._lock:
+            changed = key != self._virtual_identity or name_suffix != self._virtual_name_suffix
+            self._virtual_identity = key
+            self._virtual_name_suffix = name_suffix
+            if changed:
+                self._close_uinput_locked()
+                self._state_dirty = True
+        self._wake()
+
+    def run_native_gamepad_macro(self, steps: list[dict[str, Any]]) -> None:
+        """Execute a native virtual gamepad macro (analog stick + buttons) directly on uinput (E1)."""
+        self._gamepad_macro_stop.set()
+        self._gamepad_macro_stop = threading.Event()
+        stop_ev = self._gamepad_macro_stop
+
+        def _runner() -> None:
+            pressed_codes: set[int] = set()
+            try:
+                for step in steps:
+                    if stop_ev.is_set():
+                        break
+                    stype = str(step.get("type", "")).lower()
+                    if stype == "delay":
+                        ms = max(0.0, float(step.get("ms", 0.0)))
+                        if ms > 0.0:
+                            stop_ev.wait(ms * 0.001)
+                    elif stype == "stick":
+                        lx = max(-1.0, min(1.0, float(step.get("x", 0.0))))
+                        ly = max(-1.0, min(1.0, float(step.get("y", 0.0))))
+                        self._gamepad_macro_stick = (lx, ly)
+                        ui = self._uinput
+                        if ui is not None:
+                            ui.write(EV_ABS, ABS_X, denormalize_stick_axis(lx))
+                            ui.write(EV_ABS, ABS_Y, denormalize_stick_axis(ly))
+                            ui.syn()
+                    elif stype == "stick_release":
+                        self._gamepad_macro_stick = None
+                    elif stype == "btn_press":
+                        code = int(step.get("code", 0))
+                        if code > 0:
+                            pressed_codes.add(code)
+                            ui = self._uinput
+                            if ui is not None:
+                                ui.write(EV_KEY, code, 1)
+                                ui.syn()
+                    elif stype == "btn_release":
+                        code = int(step.get("code", 0))
+                        if code > 0:
+                            pressed_codes.discard(code)
+                            ui = self._uinput
+                            if ui is not None:
+                                ui.write(EV_KEY, code, 0)
+                                ui.syn()
+            finally:
+                self._gamepad_macro_stick = None
+                ui = self._uinput
+                if ui is not None:
+                    for code in list(pressed_codes):
+                        try:
+                            ui.write(EV_KEY, code, 0)
+                        except Exception:
+                            pass
+                    try:
+                        ui.syn()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_runner, name="HybriStickGamepadMacro", daemon=True).start()
+
     def set_active(self, active: bool) -> None:
         """Enable or pause virtual processing (ungrabbing physical device when paused)."""
         with self._lock:
@@ -696,7 +787,10 @@ class InputWorker:
         if self._uinput is not None:
             return
         try:
-            self._uinput = self._uinput_factory()
+            if self._custom_uinput_factory:
+                self._uinput = self._uinput_factory()
+            else:
+                self._uinput = _default_uinput_factory(self._virtual_identity, self._virtual_name_suffix)
             self._uinput_error = ""
         except PermissionError:
             self._uinput = None
@@ -960,20 +1054,32 @@ class InputWorker:
         ui = self._uinput if should_write_uinput else None
 
         if emit_left:
-            olx, oly = self._left_proc.process(
-                self._raw_lx, self._raw_ly, cfg.left, cfg.left_lut, dt_s
-            )
-            stall_now = self._is_stall_suppressed(cfg)
-            self._stall_active_prev = stall_now
-            macro_now = self._macro_stick_suppressed
-            self._macro_suppress_prev = macro_now
-            if macro_now:
-                olx = 0.0
-                oly = 0.0
-            elif stall_now:
-                oly = 0.0
-                if cfg.stall_suppressor.mode == "xy":
+            gm_stick = self._gamepad_macro_stick
+            if gm_stick is not None:
+                olx, oly = gm_stick
+            else:
+                use_shift = (
+                    cfg.mode_shift.enabled
+                    and cfg.mode_shift.trigger_code >= 0
+                    and cfg.mode_shift.trigger_code in self._pressed_buttons
+                    and bool(cfg.shift_left_lut)
+                )
+                l_cfg = cfg.mode_shift.left_stick if use_shift else cfg.left
+                l_lut = cfg.shift_left_lut if use_shift else cfg.left_lut
+                olx, oly = self._left_proc.process(
+                    self._raw_lx, self._raw_ly, l_cfg, l_lut, dt_s
+                )
+                stall_now = self._is_stall_suppressed(cfg)
+                self._stall_active_prev = stall_now
+                macro_now = self._macro_stick_suppressed
+                self._macro_suppress_prev = macro_now
+                if macro_now:
                     olx = 0.0
+                    oly = 0.0
+                elif stall_now:
+                    oly = 0.0
+                    if cfg.stall_suppressor.mode == "xy":
+                        olx = 0.0
             self._out_lx = olx
             self._out_ly = oly
             if ui is not None:
@@ -1222,6 +1328,29 @@ class InputWorker:
                         self._stall_btn_held = False
                         left_dirty = True
                     swallow = swallow or stall.swallow_button
+
+                if cfg.mode_shift.enabled and ev_code == cfg.mode_shift.trigger_code:
+                    left_dirty = True
+
+                if ev_val == 1 and cfg.button_chords:
+                    for chord in cfg.button_chords:
+                        if ev_code in (chord.btn_a, chord.btn_b) and (
+                            chord.btn_a in self._pressed_buttons and chord.btn_b in self._pressed_buttons
+                        ):
+                            if chord.action_type == "button":
+                                try:
+                                    vbtn = int(chord.action_value)
+                                except (TypeError, ValueError):
+                                    vbtn = 0
+                                if vbtn > 0 and ui is not None:
+                                    ui.write(EV_KEY, vbtn, 1)
+                                    ui.write(EV_KEY, vbtn, 0)
+                                    other_dirty = True
+                            elif self._chord_callback is not None:
+                                try:
+                                    self._chord_callback(chord)
+                                except Exception:
+                                    pass
 
                 if swallow:
                     continue

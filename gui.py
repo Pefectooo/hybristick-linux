@@ -15,6 +15,8 @@ from PyQt6.QtGui import QAction, QCloseEvent, QHideEvent, QKeyEvent, QKeySequenc
 from PyQt6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
+    QDoubleSpinBox,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -43,7 +45,22 @@ from input_worker import (
     button_code_name,
     list_gamepads,
     BTN_DISABLED,
+    VIRTUAL_IDENTITIES,
     read_controller_battery,
+)
+from v3_dialogs import (
+    CalibrationWizardDialog,
+    CustomHudSkinDialog,
+    FlipCancelTrainerDialog,
+    HealthReportDialog,
+    InputReplayDialog,
+    ProfileDiffDialog,
+)
+from v3_services import (
+    NATIVE_GAMEPAD_MACROS,
+    ObsOverlayServer,
+    RemoteControlServer,
+    sync_controller_lightbar,
 )
 from dialogs import (
     CommandPaletteDialog,
@@ -52,12 +69,32 @@ from dialogs import (
     ShortcutsDialog,
     SpeedflipReadinessDialog,
 )
-from hud_overlay import FreeplayHudWindow, HUD_LAYOUTS, HUD_STYLES, ensure_kde_hud_always_on_top_rule
+from hud_overlay import (
+    FreeplayHudWindow,
+    HUD_LAYOUTS,
+    HUD_STYLES,
+    StatusPillHudWindow,
+    ensure_kde_hud_always_on_top_rule,
+)
+from v3_1_dialogs import (
+    CadenceTrainerDialog,
+    LaunchOptionsHelperDialog,
+    PresetBrowserDialog,
+    SessionHistoryDialog,
+    SpeedflipAnalyzerDialog,
+)
+from v3_1_services import (
+    SessionHistoryStore,
+    export_profile_to_gist,
+    import_profile_from_gist,
+)
 from macros.config import sync_autostart_entry
 from macros.keymaps import display_label as macro_display_label
 from macros.window_detect import ActiveProfileDetector, match_window_pattern
 from math_engine import (
+    ButtonChordConfig,
     DEFAULT_CURVE_POINTS,
+    ModeShiftConfig,
     PipelineConfig,
     StallSuppressorConfig,
     StickConfig,
@@ -77,6 +114,7 @@ from profiles import (
 )
 from widgets import (
     ACCENT_THEMES,
+    SURFACE_THEMES,
     ResponseCurveWidget,
     SegmentedControl,
     StatusDot,
@@ -92,7 +130,7 @@ from widgets import (
     set_accent_theme,
 )
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "3.0.0"
 APP_DIR = Path(__file__).resolve().parent
 ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
 CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
@@ -104,8 +142,8 @@ def format_proton_launch_env(vendor: int, product: int) -> str:
     return f"SDL_GAMECONTROLLER_IGNORE_DEVICES=0x{vendor:04x}/0x{product:04x} SDL_JOYSTICK_HIDAPI=0"
 
 
-def load_stylesheet(accent_key: str = "crimson") -> str:
-    """Read style.qss, resolve asset paths, and apply the selected accent color palette."""
+def load_stylesheet(accent_key: str = "crimson", surface_key: str = "obsidian") -> str:
+    """Read style.qss, resolve asset paths, and apply accent + surface palettes (L3)."""
     primary, light = set_accent_theme(accent_key)
     if not STYLE_PATH.exists():
         return ""
@@ -120,6 +158,17 @@ def load_stylesheet(accent_key: str = "crimson") -> str:
             .replace("#FF4D67", light)
             .replace("#ff4d67", light)
             .replace("rgba(255, 46, 76,", f"rgba({r}, {g}, {b},")
+        )
+    if surface_key in SURFACE_THEMES and surface_key != "obsidian":
+        _lbl, win_bg, card_bg, bdr = SURFACE_THEMES[surface_key]
+        css = (
+            css.replace("#0B0D12", win_bg)
+            .replace("#0b0d12", win_bg)
+            .replace("#0F1117", win_bg)
+            .replace("#12151E", card_bg)
+            .replace("#13151C", card_bg)
+            .replace("#151822", card_bg)
+            .replace("#232734", bdr)
         )
     return css
 
@@ -233,8 +282,15 @@ class MainWindow(QMainWindow):
         self._lt_cfg = TriggerConfig()
         self._rt_cfg = TriggerConfig()
         self._button_remaps: dict[int, int] = {}
+        self._mode_shift_cfg: ModeShiftConfig = ModeShiftConfig()
+        self._button_chords: list[ButtonChordConfig] = []
         self._match_window: str = ""
         self._swap_sticks: bool = False
+        self._obs_server: ObsOverlayServer = ObsOverlayServer(port=int(self._settings.get("obs_server_port", 47890) or 47890))
+        self._ctl_server: RemoteControlServer | None = None
+        self._worker2: InputWorker | None = None
+        self._worker.set_chord_callback(self._on_worker_chord_triggered)
+        self._worker.set_virtual_identity(str(self._settings.get("virtual_identity") or "xbox_one"))
         self._binding_stall_btn = False
         self._current_profile_name = ""
         self._active = True
@@ -245,6 +301,9 @@ class MainWindow(QMainWindow):
         self._remember_profile_per_device = bool(self._settings.get("remember_profile_per_device", True))
         self._device_profiles: dict[str, str] = dict(self._settings.get("device_profiles") or {})
         self._accent_theme: str = str(self._settings.get("accent_theme") or "crimson")
+        self._surface_theme: str = str(self._settings.get("surface_theme") or "obsidian")
+        self._status_pill: StatusPillHudWindow | None = None
+        self._session_store = SessionHistoryStore()
         self._profile_cycle_hotkey: list[str] = list(self._settings.get("profile_cycle_hotkey") or [])
         self._auto_switched_from_default = False
         self._ab_active = False
@@ -308,6 +367,25 @@ class MainWindow(QMainWindow):
         self._undo_coalesce_timer.timeout.connect(self._commit_undo_snapshot)
 
         self._build_ui()
+        # Load any saved custom HUD skins (C4) into style selector
+        for skey in sorted((self._settings.get("hud_custom_skins") or {}).keys()):
+            if self.hud_style_combo.findData(skey) < 0:
+                self.hud_style_combo.addItem(f"★ {skey.replace('custom:', '')}", skey)
+        cur_st = str(self._settings.get("hud_style") or "obsidian")
+        sti = self.hud_style_combo.findData(cur_st)
+        if sti >= 0:
+            self.hud_style_combo.setCurrentIndex(sti)
+        if enable_tray:
+            try:
+                self._ctl_server = RemoteControlServer(self._handle_ctl_request)
+                self._ctl_server.start()
+            except Exception:
+                self._ctl_server = None
+        if bool(self._settings.get("obs_server_enabled", False)):
+            try:
+                self._obs_server.start()
+            except Exception:
+                pass
         self._setup_shortcuts()
         self.apply_accent_theme(self._accent_theme, persist=False)
         self._load_initial_profile()
@@ -605,6 +683,49 @@ class MainWindow(QMainWindow):
         self.diag_bar.setVisible(False)
         vis_layout.addWidget(self.diag_bar)
 
+        # v3.0.0 Training Lab & Replay quick bar (visible when Diag is toggled on)
+        self.lab_bar = QFrame(vis_card)
+        self.lab_bar.setObjectName("TelemetryBadge")
+        lab_l = QHBoxLayout(self.lab_bar)
+        lab_l.setContentsMargins(10, 4, 10, 4)
+        lab_l.setSpacing(6)
+        lab_lbl = QLabel("LAB:", self.lab_bar)
+        lab_lbl.setObjectName("MutedText")
+        lab_l.addWidget(lab_lbl)
+        self.btn_flip_trainer = QPushButton("Flip-Cancel Coach", self.lab_bar)
+        self.btn_flip_trainer.setObjectName("CompactBtn")
+        self.btn_flip_trainer.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_flip_trainer.clicked.connect(self._open_flip_cancel_trainer)
+        self.btn_replay_rec = QPushButton("Stick Replay", self.lab_bar)
+        self.btn_replay_rec.setObjectName("CompactBtn")
+        self.btn_replay_rec.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_replay_rec.clicked.connect(self._open_input_replay)
+        self.btn_health_report = QPushButton("Wear Report", self.lab_bar)
+        self.btn_health_report.setObjectName("CompactBtn")
+        self.btn_health_report.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_health_report.clicked.connect(self._open_health_report)
+        self.btn_sf_analyzer = QPushButton("Speedflip", self.lab_bar)
+        self.btn_sf_analyzer.setObjectName("CompactBtn")
+        self.btn_sf_analyzer.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sf_analyzer.clicked.connect(self._open_speedflip_analyzer)
+        self.btn_cadence = QPushButton("Cadence", self.lab_bar)
+        self.btn_cadence.setObjectName("CompactBtn")
+        self.btn_cadence.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cadence.clicked.connect(self._open_cadence_trainer)
+        self.btn_sess_hist = QPushButton("History", self.lab_bar)
+        self.btn_sess_hist.setObjectName("CompactBtn")
+        self.btn_sess_hist.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sess_hist.clicked.connect(self._open_session_history)
+        lab_l.addWidget(self.btn_flip_trainer)
+        lab_l.addWidget(self.btn_sf_analyzer)
+        lab_l.addWidget(self.btn_cadence)
+        lab_l.addWidget(self.btn_replay_rec)
+        lab_l.addWidget(self.btn_health_report)
+        lab_l.addWidget(self.btn_sess_hist)
+        lab_l.addStretch(1)
+        self.lab_bar.setVisible(False)
+        vis_layout.addWidget(self.lab_bar)
+
         self.sparkline = TelemetrySparklineWidget(parent=vis_card)
         self.sparkline.setVisible(False)
         vis_layout.addWidget(self.sparkline)
@@ -824,7 +945,24 @@ class MainWindow(QMainWindow):
         self.btn_cal_reset.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_cal_reset.clicked.connect(self._on_reset_calibration)
         cal_btns.addWidget(self.btn_cal_reset)
+
+        self.btn_cal_wizard = QPushButton("5s Wizard...", cal_card)
+        self.btn_cal_wizard.setObjectName("CompactBtn")
+        self.btn_cal_wizard.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cal_wizard.setToolTip("Guided 5-second center, 4-direction reach, and safe deadzone wizard")
+        self.btn_cal_wizard.clicked.connect(self._open_calibration_wizard)
+        cal_btns.addWidget(self.btn_cal_wizard)
         cal_l.addLayout(cal_btns)
+
+        dg_row = QHBoxLayout()
+        dg_lbl = QLabel("Live Drift Guard (Auto-Zero Micro-Drift)", cal_card)
+        dg_lbl.setObjectName("ControlLabel")
+        dg_row.addWidget(dg_lbl, 1)
+        self.drift_guard_toggle = ToggleSwitch(cal_card)
+        self.drift_guard_toggle.setToolTip("Silently tracks and cancels slow resting stick drift after 1.5s still")
+        self.drift_guard_toggle.toggled.connect(self._on_control_changed)
+        dg_row.addWidget(self.drift_guard_toggle)
+        cal_l.addLayout(dg_row)
 
         self.cal_summary_lbl = QLabel("Center offset: (+0.000, +0.000)  ·  Outer reach: (1.00, 1.00)", cal_card)
         self.cal_summary_lbl.setObjectName("MutedText")
@@ -1020,6 +1158,29 @@ class MainWindow(QMainWindow):
         self.curve_exp_slider.valueChanged.connect(self._on_curve_exponent_changed)
         cl.addWidget(self.curve_exp_slider)
 
+        # G2: Per-Axis Independent X/Y Response Curves
+        sep_xy_row = QHBoxLayout()
+        sep_xy_lbl = QLabel("Separate X / Y Response Curves (G2)", card)
+        sep_xy_lbl.setObjectName("ControlLabel")
+        sep_xy_row.addWidget(sep_xy_lbl, 1)
+        self.sep_xy_curve_toggle = ToggleSwitch(card)
+        self.sep_xy_curve_toggle.setToolTip("Tune horizontal steering (X) and vertical aerial pitch (Y) with independent exponents")
+        self.sep_xy_curve_toggle.toggled.connect(self._on_control_changed)
+        sep_xy_row.addWidget(self.sep_xy_curve_toggle)
+        cl.addLayout(sep_xy_row)
+
+        self.curve_exp_x_slider = ValueSliderRow(
+            "X-Axis Curve Exponent", 0.25, 3.00, step=0.01, decimals=2, default_value=1.00, parent=card
+        )
+        self.curve_exp_x_slider.valueChanged.connect(self._on_control_changed)
+        cl.addWidget(self.curve_exp_x_slider)
+
+        self.curve_exp_y_slider = ValueSliderRow(
+            "Y-Axis Curve Exponent", 0.25, 3.00, step=0.01, decimals=2, default_value=1.00, parent=card
+        )
+        self.curve_exp_y_slider.valueChanged.connect(self._on_control_changed)
+        cl.addWidget(self.curve_exp_y_slider)
+
         cl.addWidget(_make_divider(card))
 
         preset_lbl = _make_section_label("QUICK CURVE PRESETS", card)
@@ -1108,6 +1269,40 @@ class MainWindow(QMainWindow):
         )
         self.y_scale_slider.valueChanged.connect(self._on_control_changed)
         al.addWidget(self.y_scale_slider)
+
+        self.rotation_slider = ValueSliderRow(
+            "Angular Rotation Offset",
+            -15.0,
+            15.0,
+            step=0.5,
+            decimals=1,
+            suffix="°",
+            subtitle="Aligns thumb push angle so forward flips & cancels stay straight (0°)",
+            default_value=0.0,
+            parent=axis_card,
+        )
+        self.rotation_slider.valueChanged.connect(self._on_control_changed)
+        al.addWidget(self.rotation_slider)
+
+        asym_row = QHBoxLayout()
+        asym_row.setSpacing(6)
+        asym_lbl = QLabel("Dir Sens (+X / -X / +Y / -Y)", axis_card)
+        asym_lbl.setObjectName("MutedText")
+        asym_row.addWidget(asym_lbl, 1)
+        self.sens_px_spin = QDoubleSpinBox(axis_card)
+        self.sens_nx_spin = QDoubleSpinBox(axis_card)
+        self.sens_py_spin = QDoubleSpinBox(axis_card)
+        self.sens_ny_spin = QDoubleSpinBox(axis_card)
+        for sp in (self.sens_px_spin, self.sens_nx_spin, self.sens_py_spin, self.sens_ny_spin):
+            sp.setRange(0.50, 1.50)
+            sp.setSingleStep(0.02)
+            sp.setDecimals(2)
+            sp.setValue(1.00)
+            sp.setFixedWidth(56)
+            sp.setButtonSymbols(QDoubleSpinBox.ButtonSymbols.NoButtons)
+            sp.valueChanged.connect(self._on_control_changed)
+            asym_row.addWidget(sp)
+        al.addLayout(asym_row)
 
         inv_row = QHBoxLayout()
         inv_row.setSpacing(10)
@@ -1428,6 +1623,16 @@ class MainWindow(QMainWindow):
         self.trig_out_dz.valueChanged.connect(self._on_trigger_changed)
         tl.addWidget(self.trig_out_dz)
 
+        tcal_row = QHBoxLayout()
+        self.btn_cal_trig_max = QPushButton("Calibrate Trigger Max (Hold Full Squeeze)", trig_card)
+        self.btn_cal_trig_max.setObjectName("CompactBtn")
+        self.btn_cal_trig_max.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cal_trig_max.setToolTip("Hold LT/RT fully squeezed and click so worn triggers reach true 100% (255/255)")
+        self.btn_cal_trig_max.clicked.connect(self._on_calibrate_trigger_max)
+        tcal_row.addWidget(self.btn_cal_trig_max)
+        tcal_row.addStretch(1)
+        tl.addLayout(tcal_row)
+
         hair_row = QHBoxLayout()
         hair_lbl = QLabel("Hair-Trigger Mode (Instant 100% at Threshold)", trig_card)
         hair_lbl.setObjectName("ControlLabel")
@@ -1483,6 +1688,108 @@ class MainWindow(QMainWindow):
         self._remap_rows_layout.setSpacing(4)
         rl.addLayout(self._remap_rows_layout)
         layout.addWidget(remap_card)
+
+        # A1: Dual-Layer Action Set (Mode Shift) card
+        ms_card = QFrame(page)
+        ms_card.setObjectName("Card")
+        msl = QVBoxLayout(ms_card)
+        msl.setContentsMargins(16, 13, 16, 13)
+        msl.setSpacing(8)
+        ms_head = QHBoxLayout()
+        ms_head.addWidget(_make_section_label("DUAL-LAYER MODE SHIFT (HOLD BUTTON)", ms_card))
+        ms_head.addStretch(1)
+        self.mode_shift_toggle = ToggleSwitch(ms_card)
+        self.mode_shift_toggle.toggled.connect(self._on_mode_shift_changed)
+        ms_head.addWidget(self.mode_shift_toggle)
+        msl.addLayout(ms_head)
+
+        ms_row = QHBoxLayout()
+        ms_row.addWidget(QLabel("Hold Button", ms_card))
+        self.mode_shift_btn_combo = QComboBox(ms_card)
+        for code in VIRTUAL_BUTTON_CODES:
+            self.mode_shift_btn_combo.addItem(button_code_name(code), code)
+        self.mode_shift_btn_combo.currentIndexChanged.connect(self._on_mode_shift_changed)
+        ms_row.addWidget(self.mode_shift_btn_combo, 1)
+        msl.addLayout(ms_row)
+
+        self.ms_curve_slider = ValueSliderRow(
+            "Shift Layer Curve Exp",
+            0.30,
+            3.00,
+            step=0.05,
+            decimals=2,
+            subtitle="Secondary Left Stick response curve while Shift button is held",
+            default_value=1.35,
+            parent=ms_card,
+        )
+        self.ms_curve_slider.valueChanged.connect(self._on_mode_shift_changed)
+        msl.addWidget(self.ms_curve_slider)
+
+        self.ms_diag_slider = ValueSliderRow(
+            "Shift Layer Diagonal Stability",
+            0.00,
+            1.00,
+            step=0.05,
+            decimals=2,
+            subtitle="Secondary diagonal stability while Shift button is held",
+            default_value=0.35,
+            parent=ms_card,
+        )
+        self.ms_diag_slider.valueChanged.connect(self._on_mode_shift_changed)
+        msl.addWidget(self.ms_diag_slider)
+        layout.addWidget(ms_card)
+
+        # B1: Button Chords & E1: Native Virtual Gamepad Macros card
+        chord_card = QFrame(page)
+        chord_card.setObjectName("Card")
+        chl = QVBoxLayout(chord_card)
+        chl.setContentsMargins(16, 13, 16, 13)
+        chl.setSpacing(8)
+        chl.addWidget(_make_section_label("BUTTON CHORDS (2-BUTTON COMBOS) & NATIVE GAMEPAD MACROS", chord_card))
+
+        ch_add = QHBoxLayout()
+        ch_add.setSpacing(5)
+        self.chord_a_combo = QComboBox(chord_card)
+        self.chord_b_combo = QComboBox(chord_card)
+        for code in VIRTUAL_BUTTON_CODES:
+            bn = button_code_name(code)
+            self.chord_a_combo.addItem(bn, code)
+            self.chord_b_combo.addItem(bn, code)
+        self.chord_act_combo = QComboBox(chord_card)
+        for atype, aval, label in (
+            ("hud", "", "Toggle HUD"),
+            ("profile", "", "Cycle Profile"),
+            ("macro", "native_speedflip_right", "Native Speedflip R"),
+            ("macro", "native_speedflip_left", "Native Speedflip L"),
+            ("macro", "native_halfflip", "Native Half-Flip"),
+        ):
+            self.chord_act_combo.addItem(label, (atype, aval))
+        add_ch_btn = QPushButton("+ Chord", chord_card)
+        add_ch_btn.setObjectName("CompactBtn")
+        add_ch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_ch_btn.clicked.connect(self._on_add_button_chord)
+        ch_add.addWidget(self.chord_a_combo, 1)
+        ch_add.addWidget(QLabel("+", chord_card))
+        ch_add.addWidget(self.chord_b_combo, 1)
+        ch_add.addWidget(self.chord_act_combo, 1)
+        ch_add.addWidget(add_ch_btn)
+        chl.addLayout(ch_add)
+
+        self._chord_rows_layout = QVBoxLayout()
+        self._chord_rows_layout.setSpacing(4)
+        chl.addLayout(self._chord_rows_layout)
+
+        gm_row = QHBoxLayout()
+        gm_row.setSpacing(6)
+        gm_row.addWidget(QLabel("Test Native Virtual Pad Macro:", chord_card))
+        for mid, (mlabel, _fn) in NATIVE_GAMEPAD_MACROS.items():
+            b = QPushButton(mlabel.replace("Native Gamepad ", ""), chord_card)
+            b.setObjectName("CompactBtn")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _c=False, m=mid: self._trigger_native_gamepad_macro(m))
+            gm_row.addWidget(b)
+        chl.addLayout(gm_row)
+        layout.addWidget(chord_card)
 
         layout.addStretch(1)
         return page
@@ -1593,7 +1900,30 @@ class MainWindow(QMainWindow):
         self.btn_prof_import_code.setToolTip("Paste a HYBRI1:... profile share code")
         self.btn_prof_import_code.clicked.connect(self._import_profile_share_code)
         row4.addWidget(self.btn_prof_import_code)
+        self.btn_prof_diff = QPushButton("Diff Profiles...", card)
+        self.btn_prof_diff.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_prof_diff.setToolTip("Side-by-side comparison of any two profiles")
+        self.btn_prof_diff.clicked.connect(self._open_profile_diff)
+        row4.addWidget(self.btn_prof_diff)
         cl.addLayout(row4)
+
+        row5 = QHBoxLayout()
+        row5.setSpacing(8)
+        self.btn_preset_browser = QPushButton("Pro Presets...", card)
+        self.btn_preset_browser.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_preset_browser.clicked.connect(self._open_preset_browser)
+        self.btn_gist_push = QPushButton("Push Gist", card)
+        self.btn_gist_push.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_gist_push.clicked.connect(self._export_profile_gist)
+        self.btn_gist_pull = QPushButton("Import Gist...", card)
+        self.btn_gist_pull.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_gist_pull.clicked.connect(self._import_profile_gist)
+        self.btn_launch_helper = QPushButton("Launch Helper...", card)
+        self.btn_launch_helper.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_launch_helper.clicked.connect(self._open_launch_helper)
+        for b in (self.btn_preset_browser, self.btn_gist_push, self.btn_gist_pull, self.btn_launch_helper):
+            row5.addWidget(b)
+        cl.addLayout(row5)
 
         self.profile_feedback_lbl = QLabel("", card)
         self.profile_feedback_lbl.setObjectName("MutedText")
@@ -1664,6 +1994,14 @@ class MainWindow(QMainWindow):
             self.accent_combo.setCurrentIndex(ti)
         self.accent_combo.currentIndexChanged.connect(self._on_accent_theme_changed)
         theme_row.addWidget(self.accent_combo)
+        self.surface_combo = QComboBox(pref_card)
+        for skey, (slbl, _w, _c, _b) in SURFACE_THEMES.items():
+            self.surface_combo.addItem(slbl, skey)
+        sti = self.surface_combo.findData(self._surface_theme)
+        if sti >= 0:
+            self.surface_combo.setCurrentIndex(sti)
+        self.surface_combo.currentIndexChanged.connect(self._on_surface_theme_changed)
+        theme_row.addWidget(self.surface_combo)
         pl.addLayout(theme_row)
 
         hud_row = QHBoxLayout()
@@ -1751,6 +2089,95 @@ class MainWindow(QMainWindow):
         self.hud_opacity_slider.set_value(float(self._settings.get("hud_opacity", 1.0)), emit=False)
         self.hud_opacity_slider.valueChanged.connect(self._on_hud_opacity_changed)
         pl.addWidget(self.hud_opacity_slider)
+
+        # C2, C3, C4: HUD Trails, IPS Counter & Custom Skin Builder
+        hud_v3_row = QHBoxLayout()
+        hud_v3_row.setSpacing(8)
+        hud_v3_row.addWidget(QLabel("HUD Stick Trails", pref_card))
+        self.hud_trails_toggle = ToggleSwitch(pref_card)
+        self.hud_trails_toggle.setChecked(bool(self._settings.get("hud_show_trails", False)))
+        self.hud_trails_toggle.toggled.connect(self._on_hud_trails_toggled)
+        hud_v3_row.addWidget(self.hud_trails_toggle)
+        hud_v3_row.addWidget(QLabel("IPS Counter", pref_card))
+        self.hud_ips_toggle = ToggleSwitch(pref_card)
+        self.hud_ips_toggle.setChecked(bool(self._settings.get("hud_show_ips", False)))
+        self.hud_ips_toggle.toggled.connect(self._on_hud_ips_toggled)
+        hud_v3_row.addWidget(self.hud_ips_toggle)
+        hud_v3_row.addStretch(1)
+        self.hud_custom_skin_btn = QPushButton("Custom Skin...", pref_card)
+        self.hud_custom_skin_btn.setObjectName("CompactBtn")
+        self.hud_custom_skin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hud_custom_skin_btn.clicked.connect(self._open_custom_hud_skin)
+        hud_v3_row.addWidget(self.hud_custom_skin_btn)
+        pl.addLayout(hud_v3_row)
+
+        # I4, I5, L2: Center Logo, Animated Ripples, Status Pill HUD
+        hud_v31_row = QHBoxLayout()
+        hud_v31_row.setSpacing(8)
+        hud_v31_row.addWidget(QLabel("Press Ripples", pref_card))
+        self.hud_ripples_toggle = ToggleSwitch(pref_card)
+        self.hud_ripples_toggle.setChecked(bool(self._settings.get("hud_anim_ripples", False)))
+        self.hud_ripples_toggle.toggled.connect(self._on_hud_ripples_toggled)
+        hud_v31_row.addWidget(self.hud_ripples_toggle)
+        hud_v31_row.addWidget(QLabel("Status Pill", pref_card))
+        self.status_pill_toggle = ToggleSwitch(pref_card)
+        self.status_pill_toggle.toggled.connect(self._on_status_pill_toggled)
+        hud_v31_row.addWidget(self.status_pill_toggle)
+        hud_v31_row.addStretch(1)
+        self.hud_logo_btn = QPushButton("Center Logo...", pref_card)
+        self.hud_logo_btn.setObjectName("CompactBtn")
+        self.hud_logo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hud_logo_btn.clicked.connect(self._on_pick_hud_logo)
+        hud_v31_row.addWidget(self.hud_logo_btn)
+        pl.addLayout(hud_v31_row)
+
+        # B6: Virtual Controller Identity + C5: LED Lightbar Sync
+        id_row = QHBoxLayout()
+        id_row.setSpacing(8)
+        id_row.addWidget(QLabel("Virtual Pad Identity", pref_card))
+        self.virt_id_combo = QComboBox(pref_card)
+        for key, label in (("xbox_one", "Xbox One"), ("xbox_360", "Xbox 360"), ("ds4", "DualShock 4")):
+            self.virt_id_combo.addItem(label, key)
+        vi = self.virt_id_combo.findData(str(self._settings.get("virtual_identity") or "xbox_one"))
+        if vi >= 0:
+            self.virt_id_combo.setCurrentIndex(vi)
+        self.virt_id_combo.currentIndexChanged.connect(self._on_virtual_identity_changed)
+        id_row.addWidget(self.virt_id_combo)
+        id_row.addStretch(1)
+        id_row.addWidget(QLabel("PS LED Sync", pref_card))
+        self.led_sync_toggle = ToggleSwitch(pref_card)
+        self.led_sync_toggle.setChecked(bool(self._settings.get("led_lightbar_sync", True)))
+        self.led_sync_toggle.toggled.connect(self._on_led_sync_toggled)
+        id_row.addWidget(self.led_sync_toggle)
+        pl.addLayout(id_row)
+
+        # C6: OBS Browser Source Server
+        obs_row = QHBoxLayout()
+        obs_row.setSpacing(6)
+        obs_row.addWidget(QLabel("OBS Browser Source Overlay", pref_card))
+        self.obs_toggle = ToggleSwitch(pref_card)
+        self.obs_toggle.setChecked(bool(self._settings.get("obs_server_enabled", False)))
+        self.obs_toggle.toggled.connect(self._on_obs_server_toggled)
+        obs_row.addWidget(self.obs_toggle)
+        self.obs_url_lbl = QLabel(self._obs_server.url, pref_card)
+        self.obs_url_lbl.setObjectName("MonoValue")
+        obs_row.addWidget(self.obs_url_lbl, 1)
+        obs_copy = QPushButton("Copy URL", pref_card)
+        obs_copy.setObjectName("CompactBtn")
+        obs_copy.setCursor(Qt.CursorShape.PointingHandCursor)
+        obs_copy.clicked.connect(lambda: (QApplication.clipboard().setText(self._obs_server.url), self.show_toast("Copied OBS Browser Source URL!", "ok")))
+        obs_row.addWidget(obs_copy)
+        pl.addLayout(obs_row)
+
+        # F1: Second Controller Slot (Multi-Controller)
+        p2_row = QHBoxLayout()
+        p2_row.setSpacing(6)
+        p2_row.addWidget(QLabel("Second Controller (Pad 2)", pref_card))
+        self.pad2_combo = QComboBox(pref_card)
+        self.pad2_combo.addItem("Disabled", "")
+        self.pad2_combo.currentIndexChanged.connect(self._on_pad2_changed)
+        p2_row.addWidget(self.pad2_combo, 1)
+        pl.addLayout(p2_row)
 
         haptic_row = QHBoxLayout()
         hap_lbl = QLabel("Haptic Rumble Pulse on Profile Switch", pref_card)
@@ -1843,12 +2270,23 @@ class MainWindow(QMainWindow):
         menu.addAction(active_action)
 
         menu.addSeparator()
+        tray_hud_toggle = QAction("Toggle Gamepad HUD", menu)
+        tray_hud_toggle.triggered.connect(lambda: self.hud_btn.toggle())
+        menu.addAction(tray_hud_toggle)
         self._tray_hud_lock_action = QAction(
             "Unlock HUD Click-Through" if self._settings.get("hud_click_through", False) else "Lock HUD Click-Through",
             menu,
         )
         self._tray_hud_lock_action.triggered.connect(self.toggle_hud_click_through)
         menu.addAction(self._tray_hud_lock_action)
+
+        hud_style_menu = QMenu("HUD Style", menu)
+        for skey, slabel in HUD_STYLES:
+            sa = QAction(slabel, hud_style_menu)
+            sa.triggered.connect(lambda _c=False, k=skey: self._tray_pick_hud_style(k))
+            hud_style_menu.addAction(sa)
+        menu.addMenu(hud_style_menu)
+
         prof_menu = QMenu("Switch Profile", menu)
         menu.addMenu(prof_menu)
         menu.addSeparator()
@@ -1902,6 +2340,16 @@ class MainWindow(QMainWindow):
         self.master_btn.setChecked(checked)
         self._on_master_toggled(checked)
 
+    def _tray_pick_hud_style(self, style_k: str) -> None:
+        idx = self.hud_style_combo.findData(style_k)
+        if idx >= 0:
+            self.hud_style_combo.setCurrentIndex(idx)
+        else:
+            self._settings["hud_style"] = style_k
+            self._profiles.save_settings({"hud_style": style_k})
+            if self._hud is not None:
+                self._hud.set_style_key(style_k)
+
     # ------------------------------------------------------------------
     # State & Config Synchronization
     # ------------------------------------------------------------------
@@ -1931,9 +2379,38 @@ class MainWindow(QMainWindow):
 
             self.curve_mode_seg.set_current_key(cfg.curve_mode, emit=False)
             self.curve_exp_slider.set_value(cfg.curve_exponent, emit=False)
+            self.sep_xy_curve_toggle.blockSignals(True)
+            self.sep_xy_curve_toggle.setChecked(cfg.use_separate_xy_curves)
+            self.sep_xy_curve_toggle.blockSignals(False)
+            self.curve_exp_x_slider.set_value(cfg.curve_exponent_x, emit=False)
+            self.curve_exp_y_slider.set_value(cfg.curve_exponent_y, emit=False)
 
             self.x_scale_slider.set_value(cfg.x_outer_scale, emit=False)
             self.y_scale_slider.set_value(cfg.y_outer_scale, emit=False)
+            self.rotation_slider.set_value(cfg.rotation_deg, emit=False)
+            for sp, val in (
+                (self.sens_px_spin, cfg.sens_pos_x),
+                (self.sens_nx_spin, cfg.sens_neg_x),
+                (self.sens_py_spin, cfg.sens_pos_y),
+                (self.sens_ny_spin, cfg.sens_neg_y),
+            ):
+                sp.blockSignals(True)
+                sp.setValue(val)
+                sp.blockSignals(False)
+            self.drift_guard_toggle.blockSignals(True)
+            self.drift_guard_toggle.setChecked(cfg.live_drift_guard)
+            self.drift_guard_toggle.blockSignals(False)
+            self.mode_shift_toggle.blockSignals(True)
+            self.mode_shift_toggle.setChecked(self._mode_shift_cfg.enabled)
+            self.mode_shift_toggle.blockSignals(False)
+            msi = self.mode_shift_btn_combo.findData(self._mode_shift_cfg.trigger_code)
+            if msi >= 0:
+                self.mode_shift_btn_combo.blockSignals(True)
+                self.mode_shift_btn_combo.setCurrentIndex(msi)
+                self.mode_shift_btn_combo.blockSignals(False)
+            self.ms_curve_slider.set_value(self._mode_shift_cfg.left_stick.curve_exponent, emit=False)
+            self.ms_diag_slider.set_value(self._mode_shift_cfg.left_stick.diagonal_stability, emit=False)
+            self._rebuild_button_chord_rows()
             self.invert_x_toggle.blockSignals(True)
             self.invert_x_toggle.setChecked(cfg.invert_x)
             self.invert_x_toggle.blockSignals(False)
@@ -2053,7 +2530,9 @@ class MainWindow(QMainWindow):
         hybrid_outer = stick_editable and cfg.outer_shape == "hybrid"
         self.sq_blend_slider.setEnabled(hybrid_outer)
         self.sq_width_slider.setEnabled(hybrid_outer)
-        self.curve_exp_slider.setEnabled(stick_editable and cfg.curve_mode == "power")
+        self.curve_exp_slider.setEnabled(stick_editable and cfg.curve_mode == "power" and not cfg.use_separate_xy_curves)
+        self.curve_exp_x_slider.setEnabled(stick_editable and cfg.use_separate_xy_curves)
+        self.curve_exp_y_slider.setEnabled(stick_editable and cfg.use_separate_xy_curves)
 
         snap_active = stick_editable and cfg.cardinal_snap_enabled
         self.cardinal_thresh_slider.setEnabled(snap_active)
@@ -2139,6 +2618,8 @@ class MainWindow(QMainWindow):
             self._lt_cfg = prof.lt_trigger
             self._rt_cfg = prof.rt_trigger
             self._button_remaps = dict(prof.button_remaps)
+            self._mode_shift_cfg = prof.mode_shift
+            self._button_chords = list(prof.button_chords)
             self._swap_sticks = prof.swap_sticks
             self._sync_controls_from_active_stick()
             self._apply_pipeline_to_worker()
@@ -2225,9 +2706,15 @@ class MainWindow(QMainWindow):
             rt_trigger=self._rt_cfg,
             button_remaps=self._button_remaps,
             swap_sticks=self._swap_sticks,
+            mode_shift=self._mode_shift_cfg,
+            button_chords=self._button_chords,
         )
         self._active_lut = pipeline.left_lut if self._editing_stick == "left" else pipeline.right_lut
         self._worker.set_config(pipeline)
+        if self._worker2 is not None:
+            self._worker2.set_config(pipeline)
+        if self._hud is not None:
+            self._hud.set_inner_deadzone_hint(self._left_cfg.inner_deadzone)
 
     def _on_control_changed(self, _value=None) -> None:
         if self._syncing_controls:
@@ -2252,12 +2739,23 @@ class MainWindow(QMainWindow):
             outer_smoothing=self.outer_smooth_slider.value(),
             curve_mode=self.curve_mode_seg.current_key(),
             curve_exponent=self.curve_exp_slider.value(),
+            use_separate_xy_curves=self.sep_xy_curve_toggle.isChecked(),
+            curve_exponent_x=self.curve_exp_x_slider.value(),
+            curve_exponent_y=self.curve_exp_y_slider.value(),
             curve_points=prev.curve_points,
             anti_deadzone=self.anti_dz_slider.value(),
             center_offset_x=prev.center_offset_x,
             center_offset_y=prev.center_offset_y,
             outer_reach_x=prev.outer_reach_x,
             outer_reach_y=prev.outer_reach_y,
+            reach_neg_x=prev.reach_neg_x,
+            reach_neg_y=prev.reach_neg_y,
+            sens_pos_x=self.sens_px_spin.value(),
+            sens_neg_x=self.sens_nx_spin.value(),
+            sens_pos_y=self.sens_py_spin.value(),
+            sens_neg_y=self.sens_ny_spin.value(),
+            rotation_deg=self.rotation_slider.value(),
+            live_drift_guard=self.drift_guard_toggle.isChecked(),
             invert_x=self.invert_x_toggle.isChecked(),
             invert_y=self.invert_y_toggle.isChecked(),
         )
@@ -2601,6 +3099,7 @@ class MainWindow(QMainWindow):
     def _on_diag_toggled(self, checked: bool) -> None:
         self.visualizer.set_circularity_mode(checked)
         self.diag_bar.setVisible(checked)
+        self.lab_bar.setVisible(checked)
         self.sparkline.setVisible(checked)
         if checked:
             self._on_reset_diag()
@@ -2826,13 +3325,15 @@ class MainWindow(QMainWindow):
         if key not in ACCENT_THEMES:
             key = "crimson"
         self._accent_theme = key
-        css = load_stylesheet(key)
+        css = load_stylesheet(key, self._surface_theme)
         app = QApplication.instance()
         if app is not None and css:
             app.setStyleSheet(css)
         primary_hex = ACCENT_THEMES[key][1]
         if self._hud is not None:
             self._hud.set_accent_color(self._resolve_hud_accent())
+        if bool(self._settings.get("led_lightbar_sync", True)):
+            sync_controller_lightbar(primary_hex)
         if hasattr(self, "visualizer"):
             self.visualizer.update()
         if hasattr(self, "curve_widget"):
@@ -2910,6 +3411,12 @@ class MainWindow(QMainWindow):
                 self._hud.set_style_key(str(self._settings.get("hud_style") or "obsidian"))
                 self._hud.set_scale(float(self._settings.get("hud_scale") or 1.0))
                 self._hud.set_opacity(float(self._settings.get("hud_opacity", 1.0)))
+                self._hud.set_show_trails(bool(self._settings.get("hud_show_trails", False)))
+                self._hud.set_show_ips(bool(self._settings.get("hud_show_ips", False)))
+                self._hud.set_anim_ripples(bool(self._settings.get("hud_anim_ripples", False)))
+                self._hud.set_center_logo(str(self._settings.get("hud_center_logo") or ""))
+                self._hud.set_inner_deadzone_hint(self._left_cfg.inner_deadzone)
+                self._hud.set_custom_skins(dict(self._settings.get("hud_custom_skins") or {}))
                 self._hud.set_click_through(bool(self._settings.get("hud_click_through", False)))
                 hx = self._settings.get("hud_x")
                 hy = self._settings.get("hud_y")
@@ -3083,6 +3590,17 @@ class MainWindow(QMainWindow):
             ("Action", "Toggle A/B Profile Quick-Compare", lambda: self.ab_toggle_btn.toggle()),
             ("Action", "Toggle Stick Diagnostics & Sparkline", lambda: self.diag_btn.toggle()),
             ("Action", "Open Health Doctor & Speedflip Check", self._open_speedflip_readiness_dialog),
+            ("Action", "Open Guided 5-Second Calibration Wizard", self._open_calibration_wizard),
+            ("Action", "Open Flip-Cancel & Stall Purity Coach", self._open_flip_cancel_trainer),
+            ("Action", "Open Stick Replay Recorder & Scrubber", self._open_input_replay),
+            ("Action", "Open Controller Wear & Health Report", self._open_health_report),
+            ("Action", "Open Visual Profile Diff Viewer", self._open_profile_diff),
+            ("Action", "Open Custom HUD Skin Builder", self._open_custom_hud_skin),
+            ("Action", "Open Live Speedflip Analyzer & Timing Coach", self._open_speedflip_analyzer),
+            ("Action", "Open Wavedash & Jump Cadence Trainer", self._open_cadence_trainer),
+            ("Action", "Open Session Telemetry History & Polling Inspector", self._open_session_history),
+            ("Action", "Open Pro Preset Library", self._open_preset_browser),
+            ("Action", "Open Steam / Heroic / Lutris Launch Helper", self._open_launch_helper),
             ("Action", "Open Updates & Changelog", self._on_check_updates),
             ("Action", "Toggle Exclusive Grab (EVIOCGRAB)", lambda: self.grab_toggle.toggle()),
             ("Action", "Save Active Profile (Ctrl+S)", self._save_current_profile),
@@ -3295,6 +3813,17 @@ class MainWindow(QMainWindow):
         self.device_combo.setCurrentIndex(selected_idx)
         self.device_combo.blockSignals(False)
 
+        if hasattr(self, "pad2_combo"):
+            prev_p2 = str(self.pad2_combo.currentData() or "")
+            self.pad2_combo.blockSignals(True)
+            self.pad2_combo.clear()
+            self.pad2_combo.addItem("Disabled", "")
+            for dev in devices:
+                self.pad2_combo.addItem(f"{dev.name}  ({Path(dev.path).name})", dev.path)
+            p2i = self.pad2_combo.findData(prev_p2)
+            self.pad2_combo.setCurrentIndex(p2i if p2i >= 0 else 0)
+            self.pad2_combo.blockSignals(False)
+
         chosen = str(self.device_combo.currentData() or "")
         self._worker.set_device(chosen or None)
         self._update_proton_helper()
@@ -3480,6 +4009,382 @@ class MainWindow(QMainWindow):
         if self.isVisible():
             self.show_toast(f"Loaded profile '{prof.name}'", "info")
 
+    # ------------------------------------------------------------------
+    # v3.0.0 Feature Handlers (Pillars A–F)
+    # ------------------------------------------------------------------
+
+    def _on_mode_shift_changed(self, _val=None) -> None:
+        if self._syncing_controls:
+            return
+        code = int(self.mode_shift_btn_combo.currentData() or -1)
+        shift_stick = replace(
+            self._left_cfg,
+            curve_mode="power",
+            curve_exponent=self.ms_curve_slider.value(),
+            diagonal_stability=self.ms_diag_slider.value(),
+        )
+        self._mode_shift_cfg = ModeShiftConfig(
+            enabled=self.mode_shift_toggle.isChecked(),
+            trigger_code=code,
+            left_stick=shift_stick,
+        )
+        self._mark_profile_dirty(True)
+        self._apply_pipeline_to_worker()
+
+    def _rebuild_button_chord_rows(self) -> None:
+        if not hasattr(self, "_chord_rows_layout"):
+            return
+        while self._chord_rows_layout.count():
+            item = self._chord_rows_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        if not self._button_chords:
+            lbl = QLabel("No button chords bound.", self)
+            lbl.setObjectName("MutedText")
+            self._chord_rows_layout.addWidget(lbl)
+            return
+        for idx, ch in enumerate(self._button_chords):
+            row_w = QWidget()
+            r = QHBoxLayout(row_w)
+            r.setContentsMargins(2, 1, 2, 1)
+            r.setSpacing(6)
+            desc = f"{button_code_name(ch.btn_a)} + {button_code_name(ch.btn_b)}  →  {ch.action_type}"
+            if ch.action_value:
+                desc += f" ({ch.action_value})"
+            lbl = QLabel(desc, row_w)
+            lbl.setObjectName("MonoValue")
+            r.addWidget(lbl, 1)
+            rm = QPushButton("×", row_w)
+            rm.setObjectName("SmallIconBtn")
+            rm.clicked.connect(lambda _c=False, i=idx: self._on_remove_button_chord(i))
+            r.addWidget(rm)
+            self._chord_rows_layout.addWidget(row_w)
+
+    def _on_add_button_chord(self) -> None:
+        ba = int(self.chord_a_combo.currentData() or 310)
+        bb = int(self.chord_b_combo.currentData() or 314)
+        if ba == bb:
+            self.show_toast("Pick two different buttons for a chord.", "warn")
+            return
+        atype, aval = self.chord_act_combo.currentData() or ("hud", "")
+        self._button_chords.append(ButtonChordConfig(btn_a=ba, btn_b=bb, action_type=str(atype), action_value=str(aval)))
+        self._rebuild_button_chord_rows()
+        self._mark_profile_dirty(True)
+        self._apply_pipeline_to_worker()
+
+    def _on_remove_button_chord(self, idx: int) -> None:
+        if 0 <= idx < len(self._button_chords):
+            self._button_chords.pop(idx)
+            self._rebuild_button_chord_rows()
+            self._mark_profile_dirty(True)
+            self._apply_pipeline_to_worker()
+
+    def _on_worker_chord_triggered(self, chord: ButtonChordConfig) -> None:
+        def _run() -> None:
+            if chord.action_type == "hud":
+                self.hud_btn.toggle()
+            elif chord.action_type == "profile":
+                if chord.action_value:
+                    self.load_profile_by_name(chord.action_value)
+                else:
+                    self.cycle_next_profile()
+            elif chord.action_type == "macro":
+                self._trigger_native_gamepad_macro(chord.action_value)
+        QTimer.singleShot(0, _run)
+
+    def _trigger_native_gamepad_macro(self, macro_id: str) -> None:
+        entry = NATIVE_GAMEPAD_MACROS.get(macro_id)
+        if entry is None:
+            return
+        label, builder = entry
+        self._worker.run_native_gamepad_macro(builder())
+        self.show_toast(f"Triggered {label}", "info")
+
+    def _open_calibration_wizard(self) -> None:
+        def _get_raw() -> tuple[float, float]:
+            snap = self._worker.get_snapshot()
+            return (snap.raw_lx, -snap.raw_ly) if self._editing_stick == "left" else (snap.raw_rx, -snap.raw_ry)
+
+        def _apply(res: dict[str, float]) -> None:
+            cfg = replace(
+                self._active_stick_config(),
+                center_offset_x=res["center_offset_x"],
+                center_offset_y=res["center_offset_y"],
+                outer_reach_x=res["outer_reach_x"],
+                reach_neg_x=res["reach_neg_x"],
+                outer_reach_y=res["outer_reach_y"],
+                reach_neg_y=res["reach_neg_y"],
+                inner_deadzone=res["inner_deadzone"],
+            )
+            self._set_active_stick_config(cfg)
+            self._sync_controls_from_active_stick()
+            self._mark_profile_dirty(True)
+            self._apply_pipeline_to_worker()
+            self.show_toast("Applied 5-second guided calibration!", "ok")
+
+        CalibrationWizardDialog(_get_raw, _apply, parent=self).exec()
+
+    def _open_custom_hud_skin(self) -> None:
+        dlg = CustomHudSkinDialog(layout_key=str(self._settings.get("hud_layout") or "xbox"), parent=self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            name, colors = dlg.get_skin()
+            key = f"custom:{name}"
+            skins = dict(self._settings.get("hud_custom_skins") or {})
+            skins[key] = colors
+            self._settings["hud_custom_skins"] = skins
+            self._settings["hud_style"] = key
+            self._profiles.save_settings({"hud_custom_skins": skins, "hud_style": key})
+            if self.hud_style_combo.findData(key) < 0:
+                self.hud_style_combo.addItem(f"★ {name}", key)
+            self.hud_style_combo.setCurrentIndex(self.hud_style_combo.findData(key))
+            if self._hud is not None:
+                self._hud.set_custom_skins(skins)
+                self._hud.set_style_key(key)
+            self.show_toast(f"Saved custom HUD skin '{name}'!", "ok")
+
+    def _open_flip_cancel_trainer(self) -> None:
+        def _get_out() -> tuple[float, float]:
+            snap = self._worker.get_snapshot()
+            return (snap.out_lx, -snap.out_ly)
+        FlipCancelTrainerDialog(_get_out, parent=self).exec()
+
+    def _open_input_replay(self) -> None:
+        def _get_sample() -> tuple[float, float, float, float]:
+            snap = self._worker.get_snapshot()
+            return (snap.raw_lx, -snap.raw_ly, snap.out_lx, -snap.out_ly)
+
+        def _preview(rx: float, ry: float, ox: float, oy: float) -> None:
+            self.visualizer.set_state(rx, ry, ox, oy)
+
+        InputReplayDialog(_get_sample, _preview, parent=self).exec()
+
+    def _open_health_report(self) -> None:
+        snap = self._worker.get_snapshot()
+        err_pct, cov = self.visualizer.get_circularity_stats()
+        cfg = self._active_stick_config()
+        data = {
+            "device": snap.device_name or "No controller",
+            "profile": self._current_profile_name or "Default",
+            "circ_err": err_pct,
+            "circ_cov": cov,
+            "polling_hz": snap.polling_hz,
+            "latency_us": snap.latency_us,
+            "cx": cfg.center_offset_x,
+            "cy": cfg.center_offset_y,
+            "rx": cfg.outer_reach_x,
+            "rnx": cfg.reach_neg_x,
+            "ry": cfg.outer_reach_y,
+            "rny": cfg.reach_neg_y,
+            "inner_dz": cfg.inner_deadzone,
+            "outer_dz": cfg.outer_deadzone,
+            "heat_samples": self.visualizer.get_heatmap_samples(),
+        }
+        HealthReportDialog(data, parent=self).exec()
+
+    def _open_profile_diff(self) -> None:
+        ProfileDiffDialog(self._profiles.list_profiles(), parent=self).exec()
+
+    # ------------------------------------------------------------------
+    # v3.1.0 Feature Handlers (G0, H5, I4, I5, J1, J4, J5, L1–L5)
+    # ------------------------------------------------------------------
+
+    def _on_calibrate_trigger_max(self) -> None:
+        snap = self._worker.get_snapshot()
+        raw_t = snap.raw_lt if self._editing_trigger == "lt" else snap.raw_rt
+        if raw_t < 100:
+            self.show_toast("Hold the trigger fully squeezed while clicking Calibrate Trigger Max.", "warn")
+            return
+        needed_odz = max(0.0, min(0.45, round(1.0 - (raw_t / 255.0) + 0.01, 2)))
+        self.trig_out_dz.set_value(needed_odz, emit=True)
+        self.show_toast(f"Calibrated {self._editing_trigger.upper()} max ({raw_t}/255 → 100% via outer DZ {needed_odz:.2f})", "ok")
+
+    def _on_surface_theme_changed(self, _idx: int) -> None:
+        skey = str(self.surface_combo.currentData() or "obsidian")
+        self._surface_theme = skey if skey in SURFACE_THEMES else "obsidian"
+        self._settings["surface_theme"] = self._surface_theme
+        self._profiles.save_settings({"surface_theme": self._surface_theme})
+        self.apply_accent_theme(self._accent_theme, persist=False)
+        self.show_toast(f"Surface → {SURFACE_THEMES[self._surface_theme][0]}", "ok")
+
+    def _on_hud_ripples_toggled(self, checked: bool) -> None:
+        self._settings["hud_anim_ripples"] = bool(checked)
+        self._profiles.save_settings({"hud_anim_ripples": bool(checked)})
+        if self._hud is not None:
+            self._hud.set_anim_ripples(bool(checked))
+
+    def _on_pick_hud_logo(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Choose HUD Center Emblem (Cancel to clear)", "", "Images (*.png *.svg *.jpg *.webp)")
+        self._settings["hud_center_logo"] = path
+        self._profiles.save_settings({"hud_center_logo": path})
+        if self._hud is not None:
+            self._hud.set_center_logo(path)
+        self.show_toast("Updated HUD center logo." if path else "Cleared HUD center logo.", "ok")
+
+    def _on_status_pill_toggled(self, checked: bool) -> None:
+        if checked:
+            if self._status_pill is None:
+                self._status_pill = StatusPillHudWindow()
+            self._status_pill.set_target_screen(self.screen())
+            self._status_pill.show()
+            self._status_pill.raise_()
+        elif self._status_pill is not None:
+            self._status_pill.hide()
+
+    def _open_speedflip_analyzer(self) -> None:
+        def _get_st() -> tuple[float, float, tuple[int, ...]]:
+            snap = self._worker.get_snapshot()
+            return (snap.out_lx, -snap.out_ly, snap.active_buttons)
+        SpeedflipAnalyzerDialog(_get_st, parent=self).exec()
+
+    def _open_cadence_trainer(self) -> None:
+        CadenceTrainerDialog(lambda: self._worker.get_snapshot().active_buttons, parent=self).exec()
+
+    def _open_session_history(self) -> None:
+        snap = self._worker.get_snapshot()
+        SessionHistoryDialog(self._session_store.load(), snap.polling_hz, parent=self).exec()
+
+    def _open_preset_browser(self) -> None:
+        def _apply(prof: Profile) -> None:
+            self._profiles.save_profile(prof)
+            self._refresh_profile_views(select_name=prof.name)
+            self.load_profile_by_name(prof.name)
+            self.show_toast(f"Applied preset '{prof.name}'!", "ok")
+        PresetBrowserDialog(_apply, parent=self).exec()
+
+    def _export_profile_gist(self) -> None:
+        prof = self._build_profile_from_ui(self._current_profile_name or "HybriStick Profile")
+        try:
+            url = export_profile_to_gist(prof)
+            QApplication.clipboard().setText(url)
+            self.show_toast(f"Published Gist & copied URL: {url}", "ok")
+        except Exception as exc:
+            QMessageBox.warning(self, "Gist Export Failed", str(exc))
+
+    def _import_profile_gist(self) -> None:
+        url, ok = QInputDialog.getText(self, "Import Profile from GitHub Gist", "Paste GitHub Gist URL or HYBRI1: code:")
+        if not ok or not url.strip():
+            return
+        try:
+            prof = import_profile_from_gist(url)
+            self._profiles.save_profile(prof)
+            self._refresh_profile_views(select_name=prof.name)
+            self.load_profile_by_name(prof.name)
+            self.show_toast(f"Imported Gist profile '{prof.name}'!", "ok")
+        except Exception as exc:
+            QMessageBox.warning(self, "Gist Import Failed", str(exc))
+
+    def _open_launch_helper(self) -> None:
+        vp = ""
+        dev = self._detected_devices.get(str(self.device_combo.currentData() or ""))
+        if dev is not None:
+            vp = f"0x{dev.vendor:04x}/0x{dev.product:04x}"
+        LaunchOptionsHelperDialog(vp, self._current_profile_name or "Default", parent=self).exec()
+
+    def _on_hud_trails_toggled(self, checked: bool) -> None:
+        self._settings["hud_show_trails"] = bool(checked)
+        self._profiles.save_settings({"hud_show_trails": bool(checked)})
+        if self._hud is not None:
+            self._hud.set_show_trails(bool(checked))
+
+    def _on_hud_ips_toggled(self, checked: bool) -> None:
+        self._settings["hud_show_ips"] = bool(checked)
+        self._profiles.save_settings({"hud_show_ips": bool(checked)})
+        if self._hud is not None:
+            self._hud.set_show_ips(bool(checked))
+
+    def _on_virtual_identity_changed(self, _idx: int) -> None:
+        key = str(self.virt_id_combo.currentData() or "xbox_one")
+        self._settings["virtual_identity"] = key
+        self._profiles.save_settings({"virtual_identity": key})
+        self._worker.set_virtual_identity(key)
+        self.show_toast(f"Virtual pad identity → {self.virt_id_combo.currentText()}", "ok")
+
+    def _on_led_sync_toggled(self, checked: bool) -> None:
+        self._settings["led_lightbar_sync"] = bool(checked)
+        self._profiles.save_settings({"led_lightbar_sync": bool(checked)})
+        if checked:
+            sync_controller_lightbar(ACCENT_THEMES.get(self._accent_theme, ACCENT_THEMES["crimson"])[1])
+
+    def _on_obs_server_toggled(self, checked: bool) -> None:
+        self._settings["obs_server_enabled"] = bool(checked)
+        self._profiles.save_settings({"obs_server_enabled": bool(checked)})
+        if checked:
+            try:
+                url = self._obs_server.start()
+                self.obs_url_lbl.setText(url)
+                self.show_toast(f"OBS Browser Source live at {url}", "ok")
+            except Exception as exc:
+                self.show_toast(f"OBS server failed: {exc}", "warn")
+        else:
+            self._obs_server.stop()
+            self.show_toast("OBS Browser Source server stopped.", "info")
+
+    def _on_pad2_changed(self, _idx: int) -> None:
+        path = str(self.pad2_combo.currentData() or "")
+        if not path:
+            if self._worker2 is not None:
+                self._worker2.stop()
+                self._worker2.close_fds()
+                self._worker2 = None
+            return
+        if self._worker2 is None:
+            self._worker2 = InputWorker(exclusive_grab=self._exclusive_grab, active=self._active)
+            self._worker2.set_virtual_identity(str(self._settings.get("virtual_identity") or "xbox_one"), name_suffix="(Pad 2)")
+            self._worker2.start()
+        self._worker2.set_device(path)
+        self._apply_pipeline_to_worker()
+        self.show_toast(f"Pad 2 connected → {self.pad2_combo.currentText()}", "ok")
+
+    def _handle_ctl_request(self, req: dict) -> dict:
+        cmd = str(req.get("cmd", "")).lower()
+        if cmd == "status":
+            snap = self._worker.get_snapshot()
+            return {
+                "ok": True,
+                "version": APP_VERSION,
+                "profile": self._current_profile_name,
+                "active": self._active,
+                "device": snap.device_name,
+                "polling_hz": round(snap.polling_hz, 1),
+                "hud_visible": bool(self._hud is not None and self._hud.isVisible()),
+            }
+        if cmd == "profile":
+            name = str(req.get("name", "")).strip()
+            QTimer.singleShot(0, lambda n=name: self.load_profile_by_name(n))
+            return {"ok": True, "profile": name}
+        if cmd == "hud":
+            act = str(req.get("action", "toggle")).lower()
+            def _do_hud() -> None:
+                if act == "toggle":
+                    self.hud_btn.toggle()
+                elif act == "show":
+                    self.hud_btn.setChecked(True)
+                elif act == "hide":
+                    self.hud_btn.setChecked(False)
+                elif act == "lock":
+                    self._on_hud_lock_toggled(True)
+                elif act == "unlock":
+                    self._on_hud_lock_toggled(False)
+            QTimer.singleShot(0, _do_hud)
+            return {"ok": True, "hud": act}
+        if cmd == "active":
+            st = str(req.get("state", "toggle")).lower()
+            def _do_act() -> None:
+                if st == "on":
+                    self.master_btn.setChecked(True)
+                elif st == "off":
+                    self.master_btn.setChecked(False)
+                else:
+                    self.master_btn.toggle()
+            QTimer.singleShot(0, _do_act)
+            return {"ok": True, "active": st}
+        if cmd == "gamepad-macro":
+            mid = str(req.get("macro_id", "")).strip()
+            QTimer.singleShot(0, lambda m=mid: self._trigger_native_gamepad_macro(m))
+            return {"ok": True, "macro_id": mid}
+        return {"ok": False, "error": f"Unknown command: {cmd}"}
+
     def _selected_list_profile_name(self) -> str:
         item = self.profile_list.currentItem()
         if item is None:
@@ -3505,6 +4410,8 @@ class MainWindow(QMainWindow):
             button_remaps=tuple(sorted(self._button_remaps.items())),
             match_window=self._match_window,
             swap_sticks=self._swap_sticks,
+            mode_shift=self._mode_shift_cfg,
+            button_chords=tuple(self._button_chords),
         )
 
     def _save_current_profile(self) -> None:
@@ -3746,6 +4653,28 @@ class MainWindow(QMainWindow):
                 macro_name=self._active_macro_label,
             )
 
+        if self._obs_server.is_running():
+            self._obs_server.update_state({
+                "lx": snap.out_lx,
+                "ly": -snap.out_ly,
+                "rx": snap.out_rx,
+                "ry": -snap.out_ry,
+                "lt": snap.out_lt / 255.0,
+                "rt": snap.out_rt / 255.0,
+                "buttons": list(snap.active_buttons),
+                "accent": self._resolve_hud_accent(),
+                "layout": str(self._settings.get("hud_layout") or "ps5"),
+                "style": str(self._settings.get("hud_style") or "obsidian"),
+            })
+
+        if self._status_pill is not None and self._status_pill.isVisible():
+            self._status_pill.set_status(
+                self._current_profile_name or "Default",
+                self._active,
+                snap.polling_hz,
+                self._resolve_hud_accent(),
+            )
+
         self.input_monitor.set_state(
             snap.raw_lt,
             snap.out_lt,
@@ -3834,6 +4763,27 @@ class MainWindow(QMainWindow):
             self._tray.hide()
         if self._hud is not None:
             self._hud.close()
+        if self._status_pill is not None:
+            self._status_pill.close()
+        if self._hz_count > 0 or self.visualizer.get_heatmap_samples() > 0:
+            err_pct, _cov = self.visualizer.get_circularity_stats()
+            avg_hz = (self._hz_sum / float(self._hz_count)) if self._hz_count > 0 else 0.0
+            try:
+                self._session_store.append_session({
+                    "profile": self._current_profile_name or "Default",
+                    "avg_hz": round(avg_hz, 1),
+                    "circ_err": round(err_pct, 2),
+                    "heat_samples": self.visualizer.get_heatmap_samples(),
+                })
+            except Exception:
+                pass
+        self._obs_server.stop()
+        if self._ctl_server is not None:
+            self._ctl_server.stop()
+        if self._worker2 is not None:
+            self._worker2.stop()
+            self._worker2.close_fds()
+            self._worker2 = None
         self._worker.stop()
         self.close()
         if app is not None:
@@ -3870,5 +4820,26 @@ class MainWindow(QMainWindow):
             self._tray.hide()
         if self._hud is not None:
             self._hud.close()
+        if self._status_pill is not None:
+            self._status_pill.close()
+        if self._hz_count > 0 or self.visualizer.get_heatmap_samples() > 0:
+            err_pct, _cov = self.visualizer.get_circularity_stats()
+            avg_hz = (self._hz_sum / float(self._hz_count)) if self._hz_count > 0 else 0.0
+            try:
+                self._session_store.append_session({
+                    "profile": self._current_profile_name or "Default",
+                    "avg_hz": round(avg_hz, 1),
+                    "circ_err": round(err_pct, 2),
+                    "heat_samples": self.visualizer.get_heatmap_samples(),
+                })
+            except Exception:
+                pass
+        self._obs_server.stop()
+        if self._ctl_server is not None:
+            self._ctl_server.stop()
+        if self._worker2 is not None:
+            self._worker2.stop()
+            self._worker2.close_fds()
+            self._worker2 = None
         self._worker.stop()
         super().closeEvent(event)

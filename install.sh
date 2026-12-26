@@ -280,7 +280,7 @@ fi
 echo "[4/5] Installing application files to ${INSTALL_DIR}..."
 mkdir -p "${INSTALL_DIR}/assets" "${BIN_DIR}" "${ICON_DIR}" "${APPS_DIR}"
 
-for f in math_engine.py profiles.py input_worker.py widgets.py dialogs.py hud_overlay.py macro_tab.py gui.py main.py style.qss requirements.txt README.md run.sh; do
+for f in math_engine.py profiles.py input_worker.py widgets.py dialogs.py hud_overlay.py v3_services.py v3_dialogs.py v3_1_services.py v3_1_dialogs.py hybristick_ctl.py macro_tab.py gui.py main.py style.qss requirements.txt README.md run.sh; do
   if [ -f "${SOURCE_DIR}/${f}" ]; then
     install -m 0644 "${SOURCE_DIR}/${f}" "${INSTALL_DIR}/${f}"
   fi
@@ -346,6 +346,13 @@ fi
 exec "\${RUN_PYTHON}" "\${APP_DIR}/main.py" "\$@"
 EOF
 chmod 0755 "${LAUNCHER_PATH}"
+
+cat > "${BIN_DIR}/hybristick-ctl" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+exec "${PYTHON_BIN}" "${INSTALL_DIR}/hybristick_ctl.py" "\$@"
+EOF
+chmod 0755 "${BIN_DIR}/hybristick-ctl"
 
 # 5. Install icon and .desktop launcher entry.
 echo "[5/5] Installing icon and desktop shortcut..."

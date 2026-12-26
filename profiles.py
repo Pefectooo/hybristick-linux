@@ -13,7 +13,13 @@ from typing import Any
 import zipfile
 import zlib
 
-from math_engine import StallSuppressorConfig, StickConfig, TriggerConfig
+from math_engine import (
+    ButtonChordConfig,
+    ModeShiftConfig,
+    StallSuppressorConfig,
+    StickConfig,
+    TriggerConfig,
+)
 
 DEFAULT_PROFILE_NAME = "Comp Hybrid (Circle + Square)"
 
@@ -39,6 +45,8 @@ class Profile:
     button_remaps: tuple[tuple[int, int], ...] = ()
     match_window: str = ""
     swap_sticks: bool = False
+    mode_shift: ModeShiftConfig = ModeShiftConfig()
+    button_chords: tuple[ButtonChordConfig, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -55,6 +63,8 @@ class Profile:
             "button_remaps": {str(k): int(v) for k, v in self.button_remaps},
             "match_window": self.match_window,
             "swap_sticks": self.swap_sticks,
+            "mode_shift": self.mode_shift.to_dict(),
+            "button_chords": [c.to_dict() for c in self.button_chords],
         }
 
     @classmethod
@@ -76,6 +86,12 @@ class Profile:
                     parsed_remaps.append((int(k), int(v)))
                 except (TypeError, ValueError):
                     continue
+        chords_raw = data.get("button_chords")
+        parsed_chords: list[ButtonChordConfig] = []
+        if isinstance(chords_raw, list):
+            for item in chords_raw:
+                if isinstance(item, dict):
+                    parsed_chords.append(ButtonChordConfig.from_dict(item))
         return cls(
             name=name,
             description=description,
@@ -91,6 +107,10 @@ class Profile:
             button_remaps=tuple(sorted(parsed_remaps)),
             match_window=str(data.get("match_window", "") or "").strip(),
             swap_sticks=bool(data.get("swap_sticks", False)),
+            mode_shift=ModeShiftConfig.from_dict(
+                data.get("mode_shift") if isinstance(data.get("mode_shift"), dict) else None
+            ),
+            button_chords=tuple(parsed_chords),
         )
 
 
@@ -234,6 +254,16 @@ class ProfileManager:
                     "hud_custom_accent": "",
                     "haptic_profile_pulse": True,
                     "start_minimized": False,
+                    "virtual_identity": "xbox_one",
+                    "hud_show_trails": False,
+                    "hud_show_ips": False,
+                    "hud_custom_skins": {},
+                    "led_lightbar_sync": True,
+                    "obs_server_enabled": False,
+                    "obs_server_port": 47890,
+                    "hud_center_logo": "",
+                    "hud_anim_ripples": False,
+                    "surface_theme": "obsidian",
                 }
             )
 
@@ -309,6 +339,8 @@ class ProfileManager:
             button_remaps=profile.button_remaps,
             match_window=profile.match_window.strip(),
             swap_sticks=bool(profile.swap_sticks),
+            mode_shift=profile.mode_shift,
+            button_chords=profile.button_chords,
         )
         existing = self._find_path_for_name(clean_name)
         target = existing if existing is not None else self._path_for_new_name(clean_name)
