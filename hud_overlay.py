@@ -1,25 +1,41 @@
-"""Vector Gamepad Overlay HUD for HybriStick Linux (PS5 DualSense, PS4 DS4, Xbox One/Series).
+"""Studio-grade Vector Gamepad Overlay HUD for HybriStick Linux.
 
-Supports multiple controller layouts, visual skins (Obsidian Matte, Esports White, Minimal Outline),
-live analog sticks, progressive LT/RT trigger fills, LB/RB bumpers, D-pad, face buttons,
-draggable positioning, and optional click-through lock.
+Supports PS5 DualSense, PS4 DualShock 4, and Xbox One / Series X layouts across
+3 visual styles (Obsidian Matte, Esports White, Minimal Outline), with:
+- Seamlessly connected shoulder bumpers & low-profile progressive triggers
+- Native Wayland/X11 window dragging (`startSystemMove`)
+- Automatic KDE Plasma 6 Wayland KWin Always-On-Top rule (`kwinrulesrc` + `qdbus6`)
+- Flat, parent-anchored right-click context menu that never clips off-screen
 """
 
 from __future__ import annotations
 
+import configparser
+import ctypes
 import math
-from PyQt6.QtCore import QPoint, QPointF, QRectF, Qt, pyqtSignal
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import uuid
+
+from PyQt6 import sip
+from PyQt6.QtCore import QMargins, QPoint, QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import (
     QColor,
     QFont,
+    QGuiApplication,
     QLinearGradient,
     QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
+    QPolygonF,
     QRadialGradient,
 )
 from PyQt6.QtWidgets import QMenu, QWidget
+
+HUD_WINDOW_TITLE = "HybriStick Gamepad HUD"
 
 HUD_LAYOUTS: tuple[tuple[str, str], ...] = (
     ("ps5", "PS5 DualSense"),
@@ -31,17 +47,22 @@ HUD_STYLES: tuple[tuple[str, str], ...] = (
     ("obsidian", "Obsidian Matte"),
     ("white", "Esports White"),
     ("outline", "Minimal Outline"),
+    ("pastel", "Neon Pastel"),
+    ("midnight", "Midnight Cobalt"),
+    ("crimson", "Crimson Carbon"),
+    ("sunset", "Solar Sunset"),
+    ("stealth", "Smoked Glass"),
 )
 
 # Linux evdev button codes
 _BTN_SOUTH = 304   # A / Cross
 _BTN_EAST = 305    # B / Circle
-_BTN_NORTH = 307   # X / Square (evdev: 307=BTN_NORTH/X on Xbox? Wait: 307=BTN_NORTH/X, 308=BTN_WEST/Y)
-_BTN_WEST = 308
+_BTN_NORTH = 307   # X (Xbox) / Triangle (PS)
+_BTN_WEST = 308    # Y (Xbox) / Square (PS)
 _BTN_TL = 310      # LB / L1
 _BTN_TR = 311      # RB / R1
-_BTN_SELECT = 314  # Back / Share
-_BTN_START = 315   # Start / Options
+_BTN_SELECT = 314  # View / Share
+_BTN_START = 315   # Menu / Options
 _BTN_MODE = 316    # Guide / PS
 _BTN_THUMBL = 317  # L3
 _BTN_THUMBR = 318  # R3
@@ -51,20 +72,193 @@ _BTN_DPAD_LEFT = 546
 _BTN_DPAD_RIGHT = 547
 
 
+def ensure_kde_hud_always_on_top_rule(config_path: Path | None = None) -> bool:
+    """Install a targeted KWin rule so the HUD stays above borderless games on KDE Wayland.
+
+    Wayland's xdg-shell ignores Qt's WindowStaysOnTopHint; KWin enforces Keep Above
+    via `~/.config/kwinrulesrc` + `qdbus6 org.kde.KWin /KWin reconfigure`.
+    Returns True if a rule is present/installed cleanly, False on non-KDE sessions.
+    """
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").lower()
+    if config_path is None and "kde" not in desktop and "plasma" not in desktop and not os.environ.get("KDE_FULL_SESSION"):
+        return False
+
+    rc_path = config_path or (Path.home() / ".config" / "kwinrulesrc")
+    rc_path.parent.mkdir(parents=True, exist_ok=True)
+
+    cfg = configparser.ConfigParser(interpolation=None)
+    cfg.optionxform = str  # preserve exact KWin key casing
+    if rc_path.is_file():
+        try:
+            cfg.read(rc_path, encoding="utf-8")
+        except Exception:
+            pass
+
+    rule_desc = "HybriStick Gamepad HUD Always-On-Top"
+    existing_sec = None
+    for sec in cfg.sections():
+        if sec == "General":
+            continue
+        if cfg.get(sec, "Description", fallback="") == rule_desc:
+            existing_sec = sec
+            break
+
+    changed = False
+    if existing_sec is None:
+        sec_id = str(uuid.uuid4())
+        cfg[sec_id] = {
+            "Description": rule_desc,
+            "title": HUD_WINDOW_TITLE,
+            "titlematch": "1",
+            "above": "true",
+            "aboverule": "2",
+            "skiptaskbar": "true",
+            "skiptaskbarrule": "2",
+            "skippager": "true",
+            "skippagerrule": "2",
+            "noborder": "true",
+            "noborderrule": "2",
+        }
+        if "General" not in cfg:
+            cfg["General"] = {}
+        raw_rules = [r.strip() for r in cfg["General"].get("rules", "").split(",") if r.strip()]
+        if sec_id not in raw_rules:
+            raw_rules.append(sec_id)
+        cfg["General"]["rules"] = ",".join(raw_rules)
+        cfg["General"]["count"] = str(len(raw_rules))
+        changed = True
+
+    if changed:
+        tmp = rc_path.with_suffix(".tmp")
+        with tmp.open("w", encoding="utf-8") as fh:
+            cfg.write(fh, space_around_delimiters=False)
+        tmp.replace(rc_path)
+
+    if config_path is None:
+        qdbus = shutil.which("qdbus6") or shutil.which("qdbus")
+        if qdbus:
+            try:
+                subprocess.run(
+                    [qdbus, "org.kde.KWin", "/KWin", "reconfigure"],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.5,
+                )
+            except Exception:
+                pass
+    return True
+
+
+class _LayerShellHelper:
+    """Safe ctypes binding to KDE/Qt6 `libLayerShellQtInterface.so.6` (`wlr-layer-shell`).
+
+    On Wayland compositors that implement `zwlr_layer_shell_v1` (KDE Plasma 6,
+    Hyprland, Sway, etc.), placing the HUD on `LayerOverlay (3)` guarantees it
+    renders above borderless and fullscreen games AND preserves exact `(x, y)`
+    positioning via `AnchorTop | AnchorLeft` margins across lock/unlock toggles.
+    Falls back cleanly (no-op) on X11, offscreen tests, or systems without the lib.
+    """
+
+    LAYER_OVERLAY = 3
+    ANCHOR_TOP_LEFT = 1 | 4  # AnchorTop | AnchorLeft
+    KB_NONE = 0
+
+    _lib = None
+    _checked = False
+
+    @classmethod
+    def _load(cls):
+        if cls._checked:
+            return cls._lib
+        cls._checked = True
+        app = QGuiApplication.instance()
+        if app is None or not app.platformName().startswith("wayland"):
+            return None
+        try:
+            lib = ctypes.CDLL("libLayerShellQtInterface.so.6")
+            lib._ZN12LayerShellQt6Window3getEP7QWindow.argtypes = [ctypes.c_void_p]
+            lib._ZN12LayerShellQt6Window3getEP7QWindow.restype = ctypes.c_void_p
+            lib._ZN12LayerShellQt6Window8setLayerENS0_5LayerE.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib._ZN12LayerShellQt6Window10setAnchorsE6QFlagsINS0_6AnchorEE.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib._ZN12LayerShellQt6Window10setMarginsERK8QMargins.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            lib._ZN12LayerShellQt6Window16setExclusiveZoneEi.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib._ZN12LayerShellQt6Window24setKeyboardInteractivityENS0_21KeyboardInteractivityE.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+            ]
+            lib._ZN12LayerShellQt6Window17setActivateOnShowEb.argtypes = [ctypes.c_void_p, ctypes.c_bool]
+            lib._ZN12LayerShellQt6Window9setScreenEP7QScreen.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            lib._ZN12LayerShellQt6Window26setWantsToBeOnActiveScreenEb.argtypes = [ctypes.c_void_p, ctypes.c_bool]
+            cls._lib = lib
+        except Exception:
+            cls._lib = None
+        return cls._lib
+
+    @classmethod
+    def is_available(cls) -> bool:
+        return cls._load() is not None
+
+    @classmethod
+    def attach(cls, qwindow, x: int, y: int, target_screen=None) -> bool:
+        lib = cls._load()
+        if lib is None or qwindow is None:
+            return False
+        try:
+            if target_screen is not None:
+                qwindow.setScreen(target_screen)
+            lsw = lib._ZN12LayerShellQt6Window3getEP7QWindow(sip.unwrapinstance(qwindow))
+            if not lsw:
+                return False
+            if target_screen is not None:
+                lib._ZN12LayerShellQt6Window26setWantsToBeOnActiveScreenEb(lsw, False)
+                lib._ZN12LayerShellQt6Window9setScreenEP7QScreen(lsw, sip.unwrapinstance(target_screen))
+            lib._ZN12LayerShellQt6Window8setLayerENS0_5LayerE(lsw, cls.LAYER_OVERLAY)
+            lib._ZN12LayerShellQt6Window10setAnchorsE6QFlagsINS0_6AnchorEE(lsw, cls.ANCHOR_TOP_LEFT)
+            m = QMargins(int(x), int(y), 0, 0)
+            lib._ZN12LayerShellQt6Window10setMarginsERK8QMargins(lsw, sip.unwrapinstance(m))
+            lib._ZN12LayerShellQt6Window16setExclusiveZoneEi(lsw, -1)
+            lib._ZN12LayerShellQt6Window24setKeyboardInteractivityENS0_21KeyboardInteractivityE(lsw, cls.KB_NONE)
+            lib._ZN12LayerShellQt6Window17setActivateOnShowEb(lsw, False)
+            return True
+        except Exception:
+            return False
+
+    @classmethod
+    def set_margins(cls, qwindow, x: int, y: int) -> bool:
+        lib = cls._load()
+        if lib is None or qwindow is None:
+            return False
+        try:
+            lsw = lib._ZN12LayerShellQt6Window3getEP7QWindow(sip.unwrapinstance(qwindow))
+            if not lsw:
+                return False
+            m = QMargins(int(x), int(y), 0, 0)
+            lib._ZN12LayerShellQt6Window10setMarginsERK8QMargins(lsw, sip.unwrapinstance(m))
+            return True
+        except Exception:
+            return False
+
+
 class FreeplayHudWindow(QWidget):
-    """Frameless, translucent, always-on-top vector Gamepad Overlay HUD."""
+    """Frameless, translucent, always-on-top studio-grade vector Gamepad Overlay HUD."""
 
     position_changed = pyqtSignal(int, int)
     settings_changed = pyqtSignal(str, str, float, bool)
 
-    BASE_W = 300
-    BASE_H = 216
+    BASE_W = 340
+    BASE_H = 232
 
     def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+        super().__init__(None)
         self._click_through = False
         self._drag_offset: QPoint | None = None
-        self._layout_key = "ps5"   # ps5 | ps4 | xbox
+        self._drag_press_local: QPoint | None = None
+        self._layer_shell_active = False
+        self._target_screen = None
+        self._hud_x = 120
+        self._hud_y = 120
+        self._has_custom_pos = False
+        self._layout_key = "ps5"      # ps5 | ps4 | xbox
         self._style_key = "obsidian"  # obsidian | white | outline
         self._scale = 1.0
         self._accent = QColor("#FF2E4C")
@@ -74,18 +268,92 @@ class FreeplayHudWindow(QWidget):
         self._ly = 0.0
         self._rx = 0.0
         self._ry = 0.0
-        self._lt = 0.0  # 0.0 .. 1.0
-        self._rt = 0.0  # 0.0 .. 1.0
+        self._lt = 0.0
+        self._rt = 0.0
         self._buttons: frozenset[int] = frozenset()
         self._hat_x = 0
         self._hat_y = 0
         self._profile_name = ""
         self._macro_name = ""
 
+        self.setWindowTitle(HUD_WINDOW_TITLE)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
         self._apply_scale()
+        self._init_default_position()
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self._apply_window_flags()
+
+    def _init_default_position(self) -> None:
+        screen = QGuiApplication.primaryScreen()
+        if screen is not None:
+            geo = screen.availableGeometry()
+            self._hud_x = max(24, geo.width() - self.width() - 48)
+            self._hud_y = max(24, geo.height() - self.height() - 48)
+
+    def set_target_screen(self, screen) -> None:
+        """Pin the HUD to the same monitor/QScreen as the main window."""
+        self._target_screen = screen
+        if screen is None:
+            return
+        if not self._has_custom_pos:
+            geo = screen.availableGeometry()
+            self._hud_x = max(24, geo.width() - self.width() - 48)
+            self._hud_y = max(24, geo.height() - self.height() - 48)
+        if _LayerShellHelper.is_available():
+            was_vis = self.isVisible()
+            if was_vis:
+                self.hide()
+            self._attach_layer_shell()
+            if was_vis:
+                self.show()
+        else:
+            wh = self.windowHandle()
+            if wh is not None:
+                wh.setScreen(screen)
+
+    def _clamp_pos(self, x: int, y: int) -> tuple[int, int]:
+        screen = self._target_screen or self.screen() or QGuiApplication.primaryScreen()
+        if screen is None:
+            return (max(0, int(x)), max(0, int(y)))
+        geo = screen.geometry()
+        max_x = max(0, geo.width() - self.width())
+        max_y = max(0, geo.height() - self.height())
+        return (max(0, min(max_x, int(x))), max(0, min(max_y, int(y))))
+
+    def _attach_layer_shell(self) -> bool:
+        if not _LayerShellHelper.is_available():
+            self._layer_shell_active = False
+            return False
+        self.winId()
+        wh = self.windowHandle()
+        cx, cy = self._clamp_pos(self._hud_x, self._hud_y)
+        self._hud_x, self._hud_y = cx, cy
+        ok = _LayerShellHelper.attach(wh, cx, cy, target_screen=self._target_screen)
+        self._layer_shell_active = ok
+        return ok
+
+    def move(self, *args) -> None:  # type: ignore[override]
+        if len(args) == 1 and isinstance(args[0], QPoint):
+            nx, ny = int(args[0].x()), int(args[0].y())
+        elif len(args) == 2:
+            nx, ny = int(args[0]), int(args[1])
+        else:
+            super().move(*args)
+            return
+        nx, ny = self._clamp_pos(nx, ny)
+        self._hud_x, self._hud_y = nx, ny
+        self._has_custom_pos = True
+        if self._layer_shell_active:
+            _LayerShellHelper.set_margins(self.windowHandle(), nx, ny)
+            self.update()
+        else:
+            super().move(nx, ny)
+
+    def showEvent(self, event) -> None:
+        if _LayerShellHelper.is_available() and not self._layer_shell_active:
+            self._attach_layer_shell()
+        super().showEvent(event)
 
     def _apply_scale(self) -> None:
         s = max(0.65, min(1.50, float(self._scale)))
@@ -93,17 +361,29 @@ class FreeplayHudWindow(QWidget):
         self.setFixedSize(int(round(self.BASE_W * s)), int(round(self.BASE_H * s)))
 
     def _apply_window_flags(self) -> None:
+        was_vis = self.isVisible()
+        if was_vis and not self._layer_shell_active:
+            # Capture current screen position before Qt recreates the window on X11
+            p = self.pos()
+            if p.x() != 0 or p.y() != 0 or self._has_custom_pos:
+                self._hud_x, self._hud_y = int(p.x()), int(p.y())
         flags = (
-            Qt.WindowType.FramelessWindowHint
+            Qt.WindowType.Window
+            | Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
         )
         if self._click_through:
-            flags |= Qt.WindowType.WindowTransparentForInput
-        was_vis = self.isVisible()
+            flags |= Qt.WindowType.WindowTransparentForInput | Qt.WindowType.WindowDoesNotAcceptFocus
         self.setWindowFlags(flags)
+        if _LayerShellHelper.is_available():
+            self._attach_layer_shell()
         if was_vis:
+            if not self._layer_shell_active:
+                super().move(self._hud_x, self._hud_y)
             self.show()
+            if not self._layer_shell_active:
+                super().move(self._hud_x, self._hud_y)
+            self.raise_()
 
     def set_layout_key(self, key: str) -> None:
         if key in ("ps5", "ps4", "xbox") and key != self._layout_key:
@@ -111,7 +391,8 @@ class FreeplayHudWindow(QWidget):
             self.update()
 
     def set_style_key(self, key: str) -> None:
-        if key in ("obsidian", "white", "outline") and key != self._style_key:
+        valid = {k for k, _ in HUD_STYLES}
+        if key in valid and key != self._style_key:
             self._style_key = key
             self.update()
 
@@ -127,6 +408,7 @@ class FreeplayHudWindow(QWidget):
         if want == self._click_through:
             return
         self._click_through = want
+        self.setCursor(Qt.CursorShape.ArrowCursor if want else Qt.CursorShape.OpenHandCursor)
         self._apply_window_flags()
         self.update()
 
@@ -184,7 +466,6 @@ class FreeplayHudWindow(QWidget):
         if self.isVisible():
             self.update()
 
-    # Backward-compatible helper used by tests
     def set_state(
         self,
         raw_x: float,
@@ -202,18 +483,42 @@ class FreeplayHudWindow(QWidget):
         )
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
-        if not self._click_through:
-            if event.button() == Qt.MouseButton.LeftButton:
-                self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+        if self._click_through:
+            super().mousePressEvent(event)
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            if self._layer_shell_active:
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
+                self._drag_press_local = event.position().toPoint()
                 event.accept()
                 return
-            if event.button() == Qt.MouseButton.RightButton:
-                self._open_context_menu(event.globalPosition().toPoint())
+            wh = self.windowHandle()
+            if wh is not None and wh.startSystemMove():
                 event.accept()
                 return
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.RightButton:
+            self._open_context_menu(event.position().toPoint())
+            event.accept()
+            return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._layer_shell_active and self._drag_press_local is not None and not self._click_through:
+            cur = event.position().toPoint()
+            delta = cur - self._drag_press_local
+            if delta.x() != 0 or delta.y() != 0:
+                nx, ny = self._clamp_pos(self._hud_x + delta.x(), self._hud_y + delta.y())
+                if nx != self._hud_x or ny != self._hud_y:
+                    self._hud_x, self._hud_y = nx, ny
+                    self._has_custom_pos = True
+                    _LayerShellHelper.set_margins(self.windowHandle(), nx, ny)
+                    self.update()
+            event.accept()
+            return
         if self._drag_offset is not None and not self._click_through:
             pos = event.globalPosition().toPoint() - self._drag_offset
             self.move(pos)
@@ -222,41 +527,63 @@ class FreeplayHudWindow(QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self._drag_press_local is not None:
+            self._drag_press_local = None
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+            self.position_changed.emit(int(self._hud_x), int(self._hud_y))
+            event.accept()
+            return
         if self._drag_offset is not None:
             self._drag_offset = None
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
             g = self.geometry()
+            self._hud_x, self._hud_y = int(g.x()), int(g.y())
             self.position_changed.emit(int(g.x()), int(g.y()))
             event.accept()
             return
         super().mouseReleaseEvent(event)
 
-    def _open_context_menu(self, global_pos: QPoint) -> None:
+    def moveEvent(self, event) -> None:
+        super().moveEvent(event)
+        if self.isVisible() and not self._layer_shell_active:
+            g = self.geometry()
+            self._hud_x, self._hud_y = int(g.x()), int(g.y())
+            self.position_changed.emit(int(g.x()), int(g.y()))
+
+    def _open_context_menu(self, local_pos: QPoint) -> None:
         menu = QMenu(self)
-        lay_menu = menu.addMenu("Controller Layout")
+        menu.setStyleSheet(
+            "QMenu { background-color: #13151C; border: 1px solid #2E3548; border-radius: 8px; padding: 4px; }"
+            "QMenu::item { padding: 5px 14px; border-radius: 5px; color: #E8ECF5; font-size: 12px; }"
+            "QMenu::item:selected { background-color: #FF2E4C; color: #FFFFFF; }"
+            "QMenu::separator { height: 1px; background: #232734; margin: 4px 8px; }"
+        )
+
+        hdr1 = menu.addAction("── Controller Layout ──")
+        hdr1.setEnabled(False)
         for key, label in HUD_LAYOUTS:
-            act = lay_menu.addAction(label)
-            act.setCheckable(True)
-            act.setChecked(self._layout_key == key)
+            act = menu.addAction(f"{'● ' if self._layout_key == key else '   '}{label}")
             act.triggered.connect(lambda _c=False, k=key: self._pick_option(layout=k))
 
-        sty_menu = menu.addMenu("Visual Style")
+        menu.addSeparator()
+        hdr2 = menu.addAction("── Visual Style ──")
+        hdr2.setEnabled(False)
         for key, label in HUD_STYLES:
-            act = sty_menu.addAction(label)
-            act.setCheckable(True)
-            act.setChecked(self._style_key == key)
+            act = menu.addAction(f"{'● ' if self._style_key == key else '   '}{label}")
             act.triggered.connect(lambda _c=False, k=key: self._pick_option(style=k))
 
-        scl_menu = menu.addMenu("Overlay Size")
+        menu.addSeparator()
+        hdr3 = menu.addAction("── Overlay Size ──")
+        hdr3.setEnabled(False)
         for val, label in ((0.75, "Compact (75%)"), (1.0, "Normal (100%)"), (1.25, "Large (125%)")):
-            act = scl_menu.addAction(label)
-            act.setCheckable(True)
-            act.setChecked(abs(self._scale - val) < 0.05)
+            act = menu.addAction(f"{'● ' if abs(self._scale - val) < 0.05 else '   '}{label}")
             act.triggered.connect(lambda _c=False, v=val: self._pick_option(scale=v))
 
         menu.addSeparator()
-        lock_act = menu.addAction("Lock Click-Through (Ctrl+K to unlock)")
+        lock_act = menu.addAction("Lock Click-Through (Unlock in Profiles or Tray)")
         lock_act.triggered.connect(lambda: self._pick_option(click_through=True))
-        menu.exec(global_pos)
+
+        menu.popup(self.mapToGlobal(local_pos))
 
     def _pick_option(
         self,
@@ -277,106 +604,300 @@ class FreeplayHudWindow(QWidget):
         self.settings_changed.emit(self._layout_key, self._style_key, self._scale, self._click_through)
 
     # ------------------------------------------------------------------
-    # Vector Controller Rendering (300 x 216 logical canvas)
+    # Studio-Grade Vector Controller Rendering (340 x 232 logical canvas)
     # ------------------------------------------------------------------
 
     def _palette(self) -> dict[str, QColor]:
         acc = self._accent
         if self._style_key == "white":
             return {
-                "body": QColor(232, 236, 244, 240),
-                "body_dark": QColor(30, 34, 46, 245),
-                "border": QColor(170, 178, 196, 220),
-                "well": QColor(24, 28, 38, 235),
-                "btn_bg": QColor(34, 39, 52, 235),
-                "btn_border": QColor(90, 98, 120, 200),
-                "btn_fg": QColor(235, 240, 248),
-                "stick_cap": QColor(245, 247, 252),
+                "body_top": QColor(246, 248, 252, 250),
+                "body_bot": QColor(210, 216, 228, 250),
+                "trim_top": QColor(34, 38, 48, 252),
+                "trim_bot": QColor(18, 20, 27, 252),
+                "border": QColor(156, 165, 184, 235),
+                "inner_hi": QColor(255, 255, 255, 175),
+                "well": QColor(20, 23, 31, 250),
+                "btn_top": QColor(42, 47, 60, 250),
+                "btn_bot": QColor(22, 25, 34, 250),
+                "btn_border": QColor(95, 104, 126, 215),
+                "btn_fg": QColor(236, 241, 250),
+                "stick_top": QColor(252, 253, 255),
+                "stick_bot": QColor(212, 218, 230),
                 "accent": acc,
             }
         if self._style_key == "outline":
             return {
-                "body": QColor(12, 14, 20, 115),
-                "body_dark": QColor(12, 14, 20, 150),
-                "border": QColor(acc.red(), acc.green(), acc.blue(), 190),
-                "well": QColor(10, 12, 18, 160),
-                "btn_bg": QColor(16, 19, 28, 175),
-                "btn_border": QColor(135, 145, 175, 165),
-                "btn_fg": QColor(225, 232, 245),
-                "stick_cap": QColor(230, 236, 248, 220),
+                "body_top": QColor(12, 14, 20, 125),
+                "body_bot": QColor(8, 10, 15, 155),
+                "trim_top": QColor(12, 14, 20, 165),
+                "trim_bot": QColor(8, 10, 14, 185),
+                "border": QColor(acc.red(), acc.green(), acc.blue(), 225),
+                "inner_hi": QColor(acc.red(), acc.green(), acc.blue(), 70),
+                "well": QColor(10, 12, 18, 195),
+                "btn_top": QColor(20, 24, 34, 210),
+                "btn_bot": QColor(12, 14, 22, 220),
+                "btn_border": QColor(acc.red(), acc.green(), acc.blue(), 160),
+                "btn_fg": QColor(235, 240, 250),
+                "stick_top": QColor(240, 244, 252, 240),
+                "stick_bot": QColor(190, 198, 216, 240),
                 "accent": acc,
             }
-        # Default: Obsidian Matte (sleek dark pro-esports look)
+        if self._style_key == "pastel":
+            return {
+                "body_top": QColor(255, 78, 226, 250),
+                "body_mid": QColor(186, 152, 255, 250),
+                "body_bot": QColor(86, 244, 255, 250),
+                "trim_top": QColor(252, 253, 255, 252),
+                "trim_bot": QColor(232, 238, 250, 252),
+                "border": QColor(255, 255, 255, 210),
+                "inner_hi": QColor(255, 255, 255, 165),
+                "well": QColor(255, 255, 255, 210),
+                "btn_top": QColor(34, 32, 46, 252),
+                "btn_bot": QColor(18, 17, 26, 252),
+                "btn_border": QColor(255, 255, 255, 195),
+                "btn_fg": QColor(255, 255, 255),
+                "stick_top": QColor(42, 44, 56),
+                "stick_bot": QColor(18, 20, 28),
+                "accent": acc,
+            }
+        if self._style_key == "midnight":
+            return {
+                "body_top": QColor(32, 68, 138, 250),
+                "body_mid": QColor(20, 44, 96, 250),
+                "body_bot": QColor(12, 24, 56, 252),
+                "trim_top": QColor(14, 22, 44, 252),
+                "trim_bot": QColor(8, 13, 28, 252),
+                "border": QColor(96, 168, 255, 225),
+                "inner_hi": QColor(160, 210, 255, 68),
+                "well": QColor(9, 15, 32, 252),
+                "btn_top": QColor(26, 46, 92, 252),
+                "btn_bot": QColor(14, 24, 50, 252),
+                "btn_border": QColor(96, 168, 255, 185),
+                "btn_fg": QColor(232, 244, 255),
+                "stick_top": QColor(238, 246, 255),
+                "stick_bot": QColor(182, 204, 232),
+                "accent": acc,
+            }
+        if self._style_key == "crimson":
+            return {
+                "body_top": QColor(138, 24, 46, 250),
+                "body_mid": QColor(88, 16, 32, 250),
+                "body_bot": QColor(34, 12, 20, 252),
+                "trim_top": QColor(24, 14, 20, 252),
+                "trim_bot": QColor(14, 9, 13, 252),
+                "border": QColor(255, 86, 118, 220),
+                "inner_hi": QColor(255, 164, 182, 58),
+                "well": QColor(16, 10, 14, 252),
+                "btn_top": QColor(54, 22, 32, 252),
+                "btn_bot": QColor(24, 12, 18, 252),
+                "btn_border": QColor(255, 98, 128, 180),
+                "btn_fg": QColor(255, 238, 242),
+                "stick_top": QColor(250, 244, 246),
+                "stick_bot": QColor(204, 188, 194),
+                "accent": acc,
+            }
+        if self._style_key == "sunset":
+            return {
+                "body_top": QColor(255, 126, 72, 250),
+                "body_mid": QColor(236, 62, 134, 250),
+                "body_bot": QColor(94, 34, 142, 252),
+                "trim_top": QColor(32, 18, 44, 252),
+                "trim_bot": QColor(18, 10, 28, 252),
+                "border": QColor(255, 208, 160, 215),
+                "inner_hi": QColor(255, 236, 204, 110),
+                "well": QColor(22, 12, 34, 248),
+                "btn_top": QColor(46, 26, 62, 252),
+                "btn_bot": QColor(24, 14, 36, 252),
+                "btn_border": QColor(255, 182, 140, 195),
+                "btn_fg": QColor(255, 246, 242),
+                "stick_top": QColor(255, 248, 244),
+                "stick_bot": QColor(220, 196, 214),
+                "accent": acc,
+            }
+        if self._style_key == "stealth":
+            return {
+                "body_top": QColor(24, 28, 38, 178),
+                "body_bot": QColor(12, 14, 20, 198),
+                "trim_top": QColor(16, 18, 26, 210),
+                "trim_bot": QColor(8, 10, 15, 222),
+                "border": QColor(140, 152, 178, 165),
+                "inner_hi": QColor(255, 255, 255, 42),
+                "well": QColor(8, 10, 15, 215),
+                "btn_top": QColor(34, 38, 50, 215),
+                "btn_bot": QColor(16, 18, 26, 225),
+                "btn_border": QColor(130, 142, 168, 170),
+                "btn_fg": QColor(232, 238, 248),
+                "stick_top": QColor(238, 242, 250, 235),
+                "stick_bot": QColor(186, 196, 214, 235),
+                "accent": acc,
+            }
+        # Default: Obsidian Matte
         return {
-            "body": QColor(34, 37, 46, 242),
-            "body_dark": QColor(18, 20, 27, 248),
-            "border": QColor(62, 68, 86, 225),
-            "well": QColor(16, 18, 25, 245),
-            "btn_bg": QColor(26, 29, 39, 245),
-            "btn_border": QColor(82, 90, 112, 210),
-            "btn_fg": QColor(220, 226, 240),
-            "stick_cap": QColor(236, 240, 248),
+            "body_top": QColor(50, 54, 66, 250),
+            "body_bot": QColor(24, 27, 35, 252),
+            "trim_top": QColor(22, 25, 33, 252),
+            "trim_bot": QColor(12, 14, 20, 252),
+            "border": QColor(84, 92, 114, 225),
+            "inner_hi": QColor(255, 255, 255, 36),
+            "well": QColor(12, 14, 20, 252),
+            "btn_top": QColor(40, 44, 56, 252),
+            "btn_bot": QColor(20, 23, 31, 252),
+            "btn_border": QColor(94, 102, 126, 220),
+            "btn_fg": QColor(228, 234, 248),
+            "stick_top": QColor(248, 250, 255),
+            "stick_bot": QColor(204, 212, 226),
             "accent": acc,
         }
 
     def _build_body_path(self) -> QPainterPath:
-        """Build smooth symmetric controller silhouette in 300x216 logical coordinates."""
+        """Build authentic sculpted controller silhouette in 340x232 logical coordinates."""
         path = QPainterPath()
         if self._layout_key == "xbox":
-            # Wider, sculpted Xbox One / Series silhouette
-            path.moveTo(78, 42)
-            path.cubicTo(115, 36, 185, 36, 222, 42)
-            path.cubicTo(255, 48, 276, 86, 278, 134)
-            path.cubicTo(280, 174, 266, 198, 246, 196)
-            path.cubicTo(226, 194, 212, 162, 196, 152)
-            path.cubicTo(174, 144, 126, 144, 104, 152)
-            path.cubicTo(88, 162, 74, 194, 54, 196)
-            path.cubicTo(34, 198, 20, 174, 22, 134)
-            path.cubicTo(24, 86, 45, 48, 78, 42)
+            # Authentic compact Xbox One / Series X|S silhouette (matching GamepadViewer proportions):
+            # crisp shoulder peaks, wide flat central brow, straight angled outer flanks, compact grips & flat bottom bridge
+            path.moveTo(106, 44)
+            path.cubicTo(122, 46, 130, 52, 146, 52)
+            path.lineTo(194, 52)
+            path.cubicTo(210, 52, 218, 46, 234, 44)
+            path.cubicTo(260, 42, 282, 54, 294, 78)
+            path.cubicTo(306, 104, 316, 140, 318, 172)
+            path.cubicTo(320, 194, 304, 204, 286, 202)
+            path.cubicTo(268, 200, 252, 178, 238, 166)
+            path.cubicTo(226, 158, 206, 158, 170, 158)
+            path.cubicTo(134, 158, 114, 158, 102, 166)
+            path.cubicTo(88, 178, 72, 200, 54, 202)
+            path.cubicTo(36, 204, 20, 194, 22, 172)
+            path.cubicTo(24, 140, 34, 104, 46, 78)
+            path.cubicTo(58, 54, 80, 42, 106, 44)
             path.closeSubpath()
         elif self._layout_key == "ps4":
-            # Classic rounded DualShock 4 grips
-            path.moveTo(72, 46)
-            path.cubicTo(112, 42, 188, 42, 228, 46)
-            path.cubicTo(258, 52, 274, 92, 274, 142)
-            path.cubicTo(274, 180, 256, 198, 238, 194)
-            path.cubicTo(220, 190, 208, 158, 194, 150)
-            path.cubicTo(176, 146, 124, 146, 106, 150)
-            path.cubicTo(92, 158, 80, 190, 62, 194)
-            path.cubicTo(44, 198, 26, 180, 26, 142)
-            path.cubicTo(26, 92, 42, 52, 72, 46)
+            path.moveTo(84, 46)
+            path.cubicTo(126, 42, 214, 42, 256, 46)
+            path.cubicTo(290, 52, 308, 96, 308, 152)
+            path.cubicTo(308, 194, 288, 214, 266, 210)
+            path.cubicTo(244, 206, 230, 170, 214, 160)
+            path.cubicTo(194, 154, 146, 154, 126, 160)
+            path.cubicTo(110, 170, 96, 206, 74, 210)
+            path.cubicTo(52, 214, 32, 194, 32, 152)
+            path.cubicTo(32, 96, 50, 52, 84, 46)
             path.closeSubpath()
         else:
-            # PS5 DualSense sleek tapered horns (matches modern RL overlays)
-            path.moveTo(72, 44)
-            path.cubicTo(110, 40, 190, 40, 228, 44)
-            path.cubicTo(258, 48, 274, 88, 280, 142)
-            path.cubicTo(284, 178, 268, 202, 250, 198)
-            path.cubicTo(232, 194, 214, 160, 198, 152)
-            path.cubicTo(176, 146, 124, 146, 102, 152)
-            path.cubicTo(86, 160, 68, 194, 50, 198)
-            path.cubicTo(32, 202, 16, 178, 20, 142)
-            path.cubicTo(26, 88, 42, 48, 72, 44)
+            # PS5 DualSense sleek tapered horns
+            path.moveTo(84, 44)
+            path.cubicTo(126, 40, 214, 40, 256, 44)
+            path.cubicTo(290, 50, 308, 94, 316, 154)
+            path.cubicTo(320, 194, 302, 218, 280, 214)
+            path.cubicTo(258, 210, 236, 172, 218, 162)
+            path.cubicTo(194, 154, 146, 154, 122, 162)
+            path.cubicTo(104, 172, 82, 210, 60, 214)
+            path.cubicTo(38, 218, 20, 194, 24, 154)
+            path.cubicTo(32, 94, 50, 50, 84, 44)
             path.closeSubpath()
         return path
 
-    def _draw_trigger(self, p: QPainter, rect: QRectF, val: float, pal: dict[str, QColor]) -> None:
+    def _draw_connected_shoulder_and_trigger(
+        self,
+        p: QPainter,
+        side: str,
+        trig_val: float,
+        bumper_pressed: bool,
+        pal: dict[str, QColor],
+    ) -> None:
+        """Draw low-profile, sculpted LT/RT trigger + flush LB/RB bumper physically joined to the body."""
         acc = pal["accent"]
-        p.setPen(QPen(pal["border"], 1.1))
-        p.setBrush(pal["body_dark"])
-        p.drawRoundedRect(rect, 6.0, 6.0)
-        if val > 0.01:
-            fh = rect.height() * val
-            fill_r = QRectF(rect.left() + 1.0, rect.bottom() - fh, rect.width() - 2.0, fh)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(acc)
-            p.drawRoundedRect(fill_r, 5.0, 5.0)
+        is_xbox = self._layout_key == "xbox"
 
-    def _draw_bumper(self, p: QPainter, rect: QRectF, pressed: bool, pal: dict[str, QColor]) -> None:
-        acc = pal["accent"]
-        p.setPen(QPen(acc if pressed else pal["border"], 1.2))
-        p.setBrush(acc if pressed else pal["body_dark"])
-        p.drawRoundedRect(rect, 5.0, 5.0)
+        # 1. Trigger tucked right into the top shoulder contour (extends down into body so zero gap!)
+        tpath = QPainterPath()
+        if side == "left":
+            if is_xbox:
+                x1, x2 = 76, 118
+                tpath.moveTo(x1 - 2, 54)
+                tpath.lineTo(x1 + 5, 13)
+                tpath.cubicTo(x1 + 8, 8, x2 - 6, 8, x2 - 2, 14)
+                tpath.lineTo(x2 + 2, 54)
+                tpath.closeSubpath()
+                trect = QRectF(x1 - 2, 9, (x2 - x1) + 4, 38)
+            else:
+                x1, x2 = 68, 110
+                tpath.moveTo(x1 - 2, 54)
+                tpath.lineTo(x1 + 3, 18)
+                tpath.cubicTo(x1 + 6, 12, x2 - 6, 12, x2 - 2, 19)
+                tpath.lineTo(x2 + 2, 54)
+                tpath.closeSubpath()
+                trect = QRectF(x1 - 2, 13, (x2 - x1) + 4, 34)
+        else:
+            if is_xbox:
+                x1, x2 = 222, 264
+                tpath.moveTo(x2 + 2, 54)
+                tpath.lineTo(x2 - 5, 13)
+                tpath.cubicTo(x2 - 8, 8, x1 + 6, 8, x1 + 2, 14)
+                tpath.lineTo(x1 - 2, 54)
+                tpath.closeSubpath()
+                trect = QRectF(x1 - 2, 9, (x2 - x1) + 4, 38)
+            else:
+                x1, x2 = 230, 272
+                tpath.moveTo(x2 + 2, 54)
+                tpath.lineTo(x2 - 3, 18)
+                tpath.cubicTo(x2 - 6, 12, x1 + 6, 12, x1 + 2, 19)
+                tpath.lineTo(x1 - 2, 54)
+                tpath.closeSubpath()
+                trect = QRectF(x1 - 2, 13, (x2 - x1) + 4, 34)
+
+        tg = QLinearGradient(trect.topLeft(), trect.bottomLeft())
+        tg.setColorAt(0.0, pal["trim_top"])
+        tg.setColorAt(1.0, pal["trim_bot"])
+        p.setPen(QPen(pal["border"], 1.2))
+        p.setBrush(tg)
+        p.drawPath(tpath)
+
+        if trig_val > 0.01:
+            p.save()
+            p.setClipPath(tpath, Qt.ClipOperation.IntersectClip)
+            fh = trect.height() * trig_val
+            fill_r = QRectF(trect.left(), trect.bottom() - fh, trect.width(), fh + 12.0)
+            fg = QLinearGradient(fill_r.topLeft(), fill_r.bottomLeft())
+            fg.setColorAt(0.0, acc.lighter(122))
+            fg.setColorAt(1.0, acc)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(fg)
+            p.drawRect(fill_r)
+            p.restore()
+            p.setPen(QPen(acc.lighter(135), 1.4))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(tpath)
+
+        # 2. Compact, flush curved bumper hugging only the upper shoulder peak (short & crisp!)
+        bpath = QPainterPath()
+        if side == "left":
+            if is_xbox:
+                bpath.moveTo(68, 55)
+                bpath.cubicTo(78, 39, 98, 35, 118, 39)
+                bpath.lineTo(116, 51)
+                bpath.cubicTo(98, 47, 82, 49, 74, 60)
+            else:
+                bpath.moveTo(64, 53)
+                bpath.cubicTo(74, 38, 92, 35, 110, 38)
+                bpath.lineTo(108, 49)
+                bpath.cubicTo(92, 46, 78, 48, 70, 58)
+            bpath.closeSubpath()
+        else:
+            if is_xbox:
+                bpath.moveTo(272, 55)
+                bpath.cubicTo(262, 39, 242, 35, 222, 39)
+                bpath.lineTo(224, 51)
+                bpath.cubicTo(242, 47, 258, 49, 266, 60)
+            else:
+                bpath.moveTo(276, 53)
+                bpath.cubicTo(266, 38, 248, 35, 230, 38)
+                bpath.lineTo(232, 49)
+                bpath.cubicTo(248, 46, 262, 48, 270, 58)
+            bpath.closeSubpath()
+
+        p.setPen(QPen(acc.lighter(130) if bumper_pressed else pal["border"], 1.3))
+        p.setBrush(acc if bumper_pressed else pal["trim_top"])
+        p.drawPath(bpath)
 
     def _draw_stick(
         self,
@@ -391,29 +912,47 @@ class FreeplayHudWindow(QWidget):
     ) -> None:
         acc = pal["accent"]
         mag = min(1.0, math.hypot(x, y))
-        # Outer well
+
+        well_grad = QRadialGradient(QPointF(cx, cy), radius)
+        well_grad.setColorAt(0.0, QColor(8, 10, 14, 250))
+        well_grad.setColorAt(0.82, pal["well"])
+        well_grad.setColorAt(1.0, QColor(48, 54, 70, 220))
         p.setPen(QPen(pal["border"], 1.3))
-        p.setBrush(pal["well"])
+        p.setBrush(well_grad)
         p.drawEllipse(QPointF(cx, cy), radius, radius)
 
-        # Deflected cap position
-        travel = radius * 0.48
+        travel = radius * 0.46
         kx = cx + x * travel
         ky = cy - y * travel
         cap_r = radius * 0.64
 
-        if mag > 0.06 or clicked:
-            halo = QRadialGradient(QPointF(kx, ky), cap_r * 1.55)
-            halo.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), 155 if clicked else int(125 * mag)))
+        if mag > 0.05 or clicked:
+            halo_r = cap_r * 1.65
+            halo = QRadialGradient(QPointF(kx, ky), halo_r)
+            alpha = 185 if clicked else int(145 * mag)
+            halo.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), alpha))
+            halo.setColorAt(0.6, QColor(acc.red(), acc.green(), acc.blue(), int(alpha * 0.35)))
             halo.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 0))
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(halo)
-            p.drawEllipse(QPointF(kx, ky), cap_r * 1.55, cap_r * 1.55)
+            p.drawEllipse(QPointF(kx, ky), halo_r, halo_r)
 
-        rim_col = acc if (mag > 0.08 or clicked) else pal["btn_border"]
-        p.setPen(QPen(rim_col, 2.2 if (mag > 0.08 or clicked) else 1.4))
-        p.setBrush(acc if clicked else pal["stick_cap"])
+        cap_grad = QLinearGradient(QPointF(kx, ky - cap_r), QPointF(kx, ky + cap_r))
+        if clicked:
+            cap_grad.setColorAt(0.0, acc.lighter(120))
+            cap_grad.setColorAt(1.0, acc)
+        else:
+            cap_grad.setColorAt(0.0, pal["stick_top"])
+            cap_grad.setColorAt(1.0, pal["stick_bot"])
+
+        rim_col = acc if (mag > 0.06 or clicked) else pal["btn_border"]
+        p.setPen(QPen(rim_col, 2.4 if (mag > 0.06 or clicked) else 1.5))
+        p.setBrush(cap_grad)
         p.drawEllipse(QPointF(kx, ky), cap_r, cap_r)
+
+        p.setPen(QPen(QColor(0, 0, 0, 38) if not clicked else QColor(255, 255, 255, 70), 1.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(kx, ky), cap_r * 0.66, cap_r * 0.66)
 
     def _draw_dpad(self, p: QPainter, cx: float, cy: float, pal: dict[str, QColor]) -> None:
         acc = pal["accent"]
@@ -422,43 +961,81 @@ class FreeplayHudWindow(QWidget):
         left = self._hat_x < 0 or _BTN_DPAD_LEFT in self._buttons
         right = self._hat_x > 0 or _BTN_DPAD_RIGHT in self._buttons
 
-        arm_w, arm_l = 10.0, 12.0
+        if self._layout_key == "xbox":
+            # Subtle recessed Xbox One / Series circular-octagonal dish shadow behind crisp cross D-pad
+            p.setPen(QPen(QColor(255, 255, 255, 16), 1.0))
+            p.setBrush(QColor(0, 0, 0, 72))
+            p.drawEllipse(QPointF(cx, cy), 20.5, 20.5)
+        else:
+            p.setPen(QPen(QColor(255, 255, 255, 18), 1.0))
+            p.setBrush(QColor(0, 0, 0, 55))
+            p.drawEllipse(QPointF(cx, cy), 22.0, 22.0)
+
+        arm_w, arm_l = 10.5, 12.5
         arms = (
-            (QRectF(cx - arm_w * 0.5, cy - arm_w * 0.5 - arm_l, arm_w, arm_l + 2), up),
-            (QRectF(cx - arm_w * 0.5, cy + arm_w * 0.5 - 2, arm_w, arm_l + 2), down),
-            (QRectF(cx - arm_w * 0.5 - arm_l, cy - arm_w * 0.5, arm_l + 2, arm_w), left),
-            (QRectF(cx + arm_w * 0.5 - 2, cy - arm_w * 0.5, arm_l + 2, arm_w), right),
+            (QRectF(cx - arm_w * 0.5, cy - arm_w * 0.5 - arm_l, arm_w, arm_l + 2.5), up),
+            (QRectF(cx - arm_w * 0.5, cy + arm_w * 0.5 - 2.5, arm_w, arm_l + 2.5), down),
+            (QRectF(cx - arm_w * 0.5 - arm_l, cy - arm_w * 0.5, arm_l + 2.5, arm_w), left),
+            (QRectF(cx + arm_w * 0.5 - 2.5, cy - arm_w * 0.5, arm_l + 2.5, arm_w), right),
         )
-        # Center pivot
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(pal["btn_bg"])
+        p.setBrush(pal["btn_bot"])
         p.drawRect(QRectF(cx - arm_w * 0.5, cy - arm_w * 0.5, arm_w, arm_w))
+
         for rect, pressed in arms:
-            p.setPen(QPen(acc if pressed else pal["btn_border"], 1.1))
-            p.setBrush(acc if pressed else pal["btn_bg"])
-            p.drawRoundedRect(rect, 2.5, 2.5)
+            g = QLinearGradient(rect.topLeft(), rect.bottomLeft())
+            if pressed:
+                g.setColorAt(0.0, acc.lighter(115))
+                g.setColorAt(1.0, acc)
+            else:
+                g.setColorAt(0.0, pal["btn_top"])
+                g.setColorAt(1.0, pal["btn_bot"])
+            p.setPen(QPen(acc.lighter(125) if pressed else pal["btn_border"], 1.1))
+            p.setBrush(g)
+            p.drawRoundedRect(rect, 3.0, 3.0)
+
+    def _draw_ps_symbol(self, p: QPainter, bx: float, by: float, sym: str, color: QColor) -> None:
+        p.setPen(QPen(color, 1.45, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        r = 3.8
+        if sym == "tri":
+            poly = QPolygonF([
+                QPointF(bx, by - r),
+                QPointF(bx - r * 0.92, by + r * 0.72),
+                QPointF(bx + r * 0.92, by + r * 0.72),
+            ])
+            p.drawPolygon(poly)
+        elif sym == "cir":
+            p.drawEllipse(QPointF(bx, by), r * 0.92, r * 0.92)
+        elif sym == "sqr":
+            p.drawRect(QRectF(bx - r * 0.8, by - r * 0.8, r * 1.6, r * 1.6))
+        else:
+            d = r * 0.78
+            p.drawLine(QPointF(bx - d, by - d), QPointF(bx + d, by + d))
+            p.drawLine(QPointF(bx + d, by - d), QPointF(bx - d, by + d))
 
     def _draw_face_buttons(self, p: QPainter, cx: float, cy: float, pal: dict[str, QColor]) -> None:
         acc = pal["accent"]
         is_ps = self._layout_key in ("ps5", "ps4")
-        spread = 17.5
-        btn_r = 7.6
-        # (dx, dy, code, ps_sym, xbox_sym)
+        spread = 19.5
+        btn_r = 8.6
+
+        # Authentic subtle Xbox letter colors when unpressed
+        xbox_letter_cols = {
+            "A": QColor("#36E080"),
+            "B": QColor("#FF5C6C"),
+            "X": QColor("#3CCBFF"),
+            "Y": QColor("#FFD147"),
+        }
         specs = (
-            (0.0, spread, _BTN_SOUTH, "✕", "A"),
-            (spread, 0.0, _BTN_EAST, "○", "B"),
-            (-spread, 0.0, _BTN_WEST, "□", "X"),
-            (0.0, -spread, _BTN_NORTH, "△", "Y"),
+            (0.0, spread, _BTN_SOUTH, "cross", "A"),
+            (spread, 0.0, _BTN_EAST, "cir", "B"),
+            (-spread, 0.0, _BTN_WEST, "sqr", "X"),
+            (0.0, -spread, _BTN_NORTH, "tri", "Y"),
         )
-        p.setFont(QFont("Inter", 7, QFont.Weight.Bold))
-        for dx, dy, code, ps_lbl, xb_lbl in specs:
+        p.setFont(QFont("Inter", 8, QFont.Weight.Bold))
+        for dx, dy, code, ps_sym, xb_lbl in specs:
             bx, by = cx + dx, cy + dy
-            # Map evdev NORTH/WEST cleanly for Xbox vs PlayStation
-            if code == _BTN_WEST:
-                pressed = _BTN_NORTH in self._buttons or _BTN_WEST in self._buttons and False
-                pressed = _BTN_NORTH in self._buttons if not is_ps else _BTN_NORTH in self._buttons
-            # Exact Linux evdev Xbox/PS mapping:
-            # 304=SOUTH(A/Cross), 305=EAST(B/Circle), 307=NORTH(X/Square on Xbox, Triangle on PS), 308=WEST(Y/Triangle on Xbox, Square on PS)
             if code == _BTN_SOUTH:
                 pressed = _BTN_SOUTH in self._buttons
             elif code == _BTN_EAST:
@@ -468,15 +1045,36 @@ class FreeplayHudWindow(QWidget):
             else:
                 pressed = (_BTN_NORTH if is_ps else _BTN_WEST) in self._buttons
 
-            p.setPen(QPen(acc if pressed else pal["btn_border"], 1.2))
-            p.setBrush(acc if pressed else pal["btn_bg"])
+            if pressed:
+                halo = QRadialGradient(QPointF(bx, by), btn_r * 1.7)
+                halo.setColorAt(0.0, QColor(acc.red(), acc.green(), acc.blue(), 150))
+                halo.setColorAt(1.0, QColor(acc.red(), acc.green(), acc.blue(), 0))
+                p.setPen(Qt.PenStyle.NoPen)
+                p.setBrush(halo)
+                p.drawEllipse(QPointF(bx, by), btn_r * 1.7, btn_r * 1.7)
+
+            bg = QLinearGradient(QPointF(bx, by - btn_r), QPointF(bx, by + btn_r))
+            if pressed:
+                bg.setColorAt(0.0, acc.lighter(118))
+                bg.setColorAt(1.0, acc)
+            else:
+                bg.setColorAt(0.0, pal["btn_top"])
+                bg.setColorAt(1.0, pal["btn_bot"])
+
+            p.setPen(QPen(acc.lighter(130) if pressed else pal["btn_border"], 1.3))
+            p.setBrush(bg)
             p.drawEllipse(QPointF(bx, by), btn_r, btn_r)
-            p.setPen(QColor("#FFFFFF") if pressed else pal["btn_fg"])
-            p.drawText(
-                QRectF(bx - btn_r, by - btn_r, btn_r * 2.0, btn_r * 2.0),
-                Qt.AlignmentFlag.AlignCenter,
-                ps_lbl if is_ps else xb_lbl,
-            )
+
+            if is_ps:
+                self._draw_ps_symbol(p, bx, by, ps_sym, QColor("#FFFFFF") if pressed else pal["btn_fg"])
+            else:
+                fg = QColor("#FFFFFF") if pressed else xbox_letter_cols[xb_lbl]
+                p.setPen(fg)
+                p.drawText(
+                    QRectF(bx - btn_r, by - btn_r, btn_r * 2.0, btn_r * 2.0),
+                    Qt.AlignmentFlag.AlignCenter,
+                    xb_lbl,
+                )
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self)
@@ -486,77 +1084,148 @@ class FreeplayHudWindow(QWidget):
         pal = self._palette()
         acc = pal["accent"]
 
-        # 1. Top Triggers (LT / RT) behind shoulders
-        self._draw_trigger(p, QRectF(56, 8, 36, 26), self._lt, pal)
-        self._draw_trigger(p, QRectF(208, 8, 36, 26), self._rt, pal)
-
-        # 2. Bumpers (LB / RB)
-        self._draw_bumper(p, QRectF(52, 33, 46, 12), _BTN_TL in self._buttons, pal)
-        self._draw_bumper(p, QRectF(202, 33, 46, 12), _BTN_TR in self._buttons, pal)
-
-        # 3. Main Controller Body
+        # 1. Connected Shoulders (LT/LB and RT/RB clipped to exterior of body so they join seamlessly with zero interior bleed in outline mode!)
         body_path = self._build_body_path()
-        p.setPen(QPen(pal["border"], 1.6))
-        p.setBrush(pal["body"])
+        outer_clip = QPainterPath()
+        outer_clip.addRect(QRectF(0.0, 0.0, float(self.BASE_W), float(self.BASE_H)))
+        outer_clip = outer_clip.subtracted(body_path)
+        p.save()
+        p.setClipPath(outer_clip)
+        self._draw_connected_shoulder_and_trigger(p, "left", self._lt, _BTN_TL in self._buttons, pal)
+        self._draw_connected_shoulder_and_trigger(p, "right", self._rt, _BTN_TR in self._buttons, pal)
+        p.restore()
+
+        # 2. Sculpted Controller Body with soft drop-shadow & 3D vertical shading
+        p.save()
+        p.translate(0.0, 3.0)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 80))
+        p.drawPath(body_path)
+        p.restore()
+
+        body_grad = QLinearGradient(QPointF(170, 38), QPointF(170, 210))
+        body_grad.setColorAt(0.0, pal["body_top"])
+        if "body_mid" in pal:
+            body_grad.setColorAt(0.52, pal["body_mid"])
+        body_grad.setColorAt(1.0, pal["body_bot"])
+        p.setPen(QPen(pal["border"], 1.7))
+        p.setBrush(body_grad)
         p.drawPath(body_path)
 
-        # DualSense / DS4 center dark trim & touchpad
+        # Clipped interior details (specular rim, DualSense trim / Xbox Nexus crest)
+        p.save()
+        p.setClipPath(body_path)
+        p.setPen(QPen(pal["inner_hi"], 2.0))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawArc(QRectF(44, 38, 252, 38), 20 * 16, 140 * 16)
+
         if self._layout_key in ("ps5", "ps4"):
             trim = QPainterPath()
-            trim.moveTo(106, 44)
-            trim.lineTo(194, 44)
-            trim.lineTo(186, 146)
-            trim.lineTo(114, 146)
+            trim.moveTo(120, 42)
+            trim.lineTo(220, 42)
+            trim.lineTo(210, 156)
+            trim.lineTo(130, 156)
             trim.closeSubpath()
+            tg = QLinearGradient(QPointF(170, 42), QPointF(170, 156))
+            tg.setColorAt(0.0, pal["trim_top"])
+            tg.setColorAt(1.0, pal["trim_bot"])
             p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(pal["body_dark"])
+            p.setBrush(tg)
             p.drawPath(trim)
 
-            # Touchpad
-            tp = QRectF(112, 48, 76, 42)
-            p.setPen(QPen(pal["border"], 1.0))
-            p.setBrush(pal["btn_bg"])
-            p.drawRoundedRect(tp, 6.0, 6.0)
-        else:
-            # Xbox Guide button (top center)
-            g_pressed = _BTN_MODE in self._buttons
-            p.setPen(QPen(acc if g_pressed else pal["btn_border"], 1.4))
-            p.setBrush(acc if g_pressed else pal["body_dark"])
-            p.drawEllipse(QPointF(150, 68), 11.0, 11.0)
+            tp = QRectF(128, 48, 84, 46)
+            p.setPen(QPen(QColor(acc.red(), acc.green(), acc.blue(), 140), 1.4))
+            p.setBrush(pal["btn_bot"])
+            p.drawRoundedRect(tp, 7.0, 7.0)
 
-        # Small Select/Start pills
+            ps_p = _BTN_MODE in self._buttons
+            p.setPen(QPen(acc if ps_p else pal["btn_border"], 1.2))
+            p.setBrush(acc if ps_p else pal["btn_top"])
+            p.drawEllipse(QPointF(170, 138), 6.5, 6.5)
+        else:
+            # Authentic Xbox One / Series X|S sculpted glossy V-brow collar around Guide sphere
+            brow = QPainterPath()
+            brow.moveTo(116, 40)
+            brow.lineTo(224, 40)
+            brow.cubicTo(214, 58, 200, 76, 170, 78)
+            brow.cubicTo(140, 76, 126, 58, 116, 40)
+            brow.closeSubpath()
+            bg = QLinearGradient(QPointF(170, 40), QPointF(170, 78))
+            bg.setColorAt(0.0, pal["trim_top"])
+            bg.setColorAt(1.0, pal["trim_bot"])
+            p.setPen(QPen(QColor(255, 255, 255, 22), 1.0))
+            p.setBrush(bg)
+            p.drawPath(brow)
+
+            # Glowing Xbox Guide / Nexus sphere
+            g_pressed = _BTN_MODE in self._buttons
+            g_rad = 12.0
+            g_cy = 63.0
+            if self._style_key != "outline":
+                g_grad = QRadialGradient(QPointF(168, g_cy - 2), g_rad)
+                if g_pressed:
+                    g_grad.setColorAt(0.0, acc.lighter(135))
+                    g_grad.setColorAt(1.0, acc)
+                else:
+                    g_grad.setColorAt(0.0, QColor(255, 255, 255, 252))
+                    g_grad.setColorAt(0.75, QColor(225, 232, 244, 248))
+                    g_grad.setColorAt(1.0, QColor(170, 180, 200, 240))
+                p.setPen(QPen(acc if g_pressed else QColor(16, 18, 24, 220), 1.4))
+                p.setBrush(g_grad)
+                p.drawEllipse(QPointF(170, g_cy), g_rad, g_rad)
+                slit_col = QColor("#FFFFFF") if g_pressed else QColor(18, 20, 26, 240)
+            else:
+                p.setPen(QPen(acc if g_pressed else pal["border"], 1.5))
+                p.setBrush(acc if g_pressed else pal["btn_bot"])
+                p.drawEllipse(QPointF(170, g_cy), g_rad, g_rad)
+                slit_col = QColor("#FFFFFF") if g_pressed else pal["btn_fg"]
+
+            # Authentic curved Xbox Nexus X arcs
+            p.setPen(QPen(slit_col, 2.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            x1 = QPainterPath()
+            x1.moveTo(162.5, g_cy - 6.0)
+            x1.quadTo(170.0, g_cy - 1.0, 177.5, g_cy + 6.5)
+            x2 = QPainterPath()
+            x2.moveTo(177.5, g_cy - 6.0)
+            x2.quadTo(170.0, g_cy - 1.0, 162.5, g_cy + 6.5)
+            p.drawPath(x1)
+            p.drawPath(x2)
+
+            # Compact Share pill centered below View / Menu
+            p.setPen(QPen(pal["btn_border"], 1.0))
+            p.setBrush(pal["btn_bot"])
+            p.drawRoundedRect(QRectF(164, 102, 12, 6), 2.8, 2.8)
+        p.restore()
+
+        # Select / Start (View / Menu) buttons
         sel_p = _BTN_SELECT in self._buttons
         st_p = _BTN_START in self._buttons
-        p.setPen(QPen(acc if sel_p else pal["btn_border"], 1.0))
-        p.setBrush(acc if sel_p else pal["btn_bg"])
-        p.drawRoundedRect(QRectF(101 if self._layout_key != "xbox" else 124, 54 if self._layout_key != "xbox" else 86, 7, 13) if self._layout_key != "xbox" else QRectF(124, 86, 13, 7), 3.0, 3.0)
-        p.setPen(QPen(acc if st_p else pal["btn_border"], 1.0))
-        p.setBrush(acc if st_p else pal["btn_bg"])
-        p.drawRoundedRect(QRectF(192 if self._layout_key != "xbox" else 163, 54 if self._layout_key != "xbox" else 86, 7, 13) if self._layout_key != "xbox" else QRectF(163, 86, 13, 7), 3.0, 3.0)
-
-        # 4. Sticks, D-Pad & Face Buttons (layout-specific positions!)
-        if self._layout_key == "xbox":
-            # Asymmetric: Left Stick top-left, D-Pad bottom-left, Face top-right, Right Stick bottom-right
-            self._draw_stick(p, 74, 88, 20.0, self._lx, self._ly, _BTN_THUMBL in self._buttons, pal)
-            self._draw_dpad(p, 108, 128, pal)
-            self._draw_face_buttons(p, 224, 88, pal)
-            self._draw_stick(p, 192, 128, 20.0, self._rx, self._ry, _BTN_THUMBR in self._buttons, pal)
+        if self._layout_key != "xbox":
+            r_sel = QRectF(114, 54, 7.5, 14.5)
+            r_st = QRectF(218.5, 54, 7.5, 14.5)
+            p.setPen(QPen(acc if sel_p else pal["btn_border"], 1.1))
+            p.setBrush(acc if sel_p else pal["btn_top"])
+            p.drawRoundedRect(r_sel, 3.5, 3.5)
+            p.setPen(QPen(acc if st_p else pal["btn_border"], 1.1))
+            p.setBrush(acc if st_p else pal["btn_top"])
+            p.drawRoundedRect(r_st, 3.5, 3.5)
         else:
-            # Symmetrical PlayStation (PS5 / PS4): D-Pad top-left, Face top-right, Both Sticks bottom-center
-            self._draw_dpad(p, 72, 86, pal)
-            self._draw_face_buttons(p, 228, 86, pal)
-            self._draw_stick(p, 114, 124, 19.5, self._lx, self._ly, _BTN_THUMBL in self._buttons, pal)
-            self._draw_stick(p, 186, 124, 19.5, self._rx, self._ry, _BTN_THUMBR in self._buttons, pal)
+            for cx_b, pressed in ((148.0, sel_p), (192.0, st_p)):
+                p.setPen(QPen(acc if pressed else pal["btn_border"], 1.1))
+                p.setBrush(acc if pressed else pal["btn_top"])
+                p.drawEllipse(QPointF(cx_b, 92.0), 5.6, 5.6)
 
-        # 5. Active Macro pill floating cleanly at bottom center when a macro runs
-        if self._macro_name:
-            pill = QRectF(72, 194, 156, 18)
-            p.setPen(QPen(QColor("#00E5FF"), 1.0))
-            p.setBrush(QColor(11, 14, 22, 225))
-            p.drawRoundedRect(pill, 6.0, 6.0)
-            p.setFont(QFont("JetBrains Mono", 7, QFont.Weight.Bold))
-            p.setPen(QColor("#7BF2FF"))
-            mtxt = self._macro_name if len(self._macro_name) <= 20 else self._macro_name[:19] + "…"
-            p.drawText(pill, Qt.AlignmentFlag.AlignCenter, f"MACRO: {mtxt}")
+        # 3. Layout-Specific Sticks, D-Pad & Face Buttons
+        if self._layout_key == "xbox":
+            self._draw_stick(p, 88, 95, 22.0, self._lx, self._ly, _BTN_THUMBL in self._buttons, pal)
+            self._draw_dpad(p, 128, 134, pal)
+            self._draw_face_buttons(p, 252, 95, pal)
+            self._draw_stick(p, 212, 134, 22.0, self._rx, self._ry, _BTN_THUMBR in self._buttons, pal)
+        else:
+            self._draw_dpad(p, 82, 92, pal)
+            self._draw_face_buttons(p, 258, 92, pal)
+            self._draw_stick(p, 128, 134, 21.5, self._lx, self._ly, _BTN_THUMBL in self._buttons, pal)
+            self._draw_stick(p, 212, 134, 21.5, self._rx, self._ry, _BTN_THUMBR in self._buttons, pal)
 
         p.end()

@@ -826,6 +826,13 @@ class StickVisualizerWidget(QWidget):
         p.setPen(QPen(QColor("#2C3346"), 1.2, Qt.PenStyle.DashLine))
         p.drawEllipse(center, half, half)
 
+        # Outer deadzone saturation ring (when outer_deadzone > 0).
+        if self._config.outer_deadzone > 1e-4:
+            odz_r = half * (1.0 - self._config.outer_deadzone)
+            p.setPen(QPen(QColor(255, 182, 71, 145), 1.3, Qt.PenStyle.DashLine))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(center, odz_r, odz_r)
+
         # Circularity test polar trace (72 perimeter sectors, green near 1.00, amber if error > 6%).
         if self._circ_mode:
             for idx, r_val in enumerate(self._circ_sectors):

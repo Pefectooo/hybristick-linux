@@ -51,7 +51,7 @@ from dialogs import (
     ShortcutsDialog,
     SpeedflipReadinessDialog,
 )
-from hud_overlay import FreeplayHudWindow, HUD_LAYOUTS, HUD_STYLES
+from hud_overlay import FreeplayHudWindow, HUD_LAYOUTS, HUD_STYLES, ensure_kde_hud_always_on_top_rule
 from macros.config import sync_autostart_entry
 from macros.keymaps import display_label as macro_display_label
 from macros.window_detect import ActiveProfileDetector, match_window_pattern
@@ -84,7 +84,7 @@ from widgets import (
     set_accent_theme,
 )
 
-APP_VERSION = "2.1.0"
+APP_VERSION = "2.1.1"
 APP_DIR = Path(__file__).resolve().parent
 ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
 CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
@@ -858,6 +858,19 @@ class MainWindow(QMainWindow):
         )
         self.sq_width_slider.valueChanged.connect(self._on_control_changed)
         ol.addWidget(self.sq_width_slider)
+
+        self.outer_dz_slider = ValueSliderRow(
+            "Outer Deadzone",
+            0.00,
+            0.50,
+            step=0.01,
+            decimals=2,
+            subtitle="Reaches 100% output early (e.g. 0.10 saturates at 90% tilt)",
+            default_value=0.00,
+            parent=outer_card,
+        )
+        self.outer_dz_slider.valueChanged.connect(self._on_control_changed)
+        ol.addWidget(self.outer_dz_slider)
 
         self._outer_card = outer_card
         layout.addWidget(outer_card)
@@ -1656,6 +1669,16 @@ class MainWindow(QMainWindow):
         hud_row.addWidget(self.hud_scale_combo)
         pl.addLayout(hud_row)
 
+        hud_lock_row = QHBoxLayout()
+        hl_lbl = QLabel("Lock HUD Click-Through (Uncheck here to unlock & drag)", pref_card)
+        hl_lbl.setObjectName("ControlLabel")
+        hud_lock_row.addWidget(hl_lbl, 1)
+        self.hud_lock_toggle = ToggleSwitch(pref_card)
+        self.hud_lock_toggle.setChecked(bool(self._settings.get("hud_click_through", False)))
+        self.hud_lock_toggle.toggled.connect(self._on_hud_lock_toggled)
+        hud_lock_row.addWidget(self.hud_lock_toggle)
+        pl.addLayout(hud_lock_row)
+
         cyc_row = QHBoxLayout()
         cyc_row.setSpacing(6)
         cyc_lbl = QLabel("In-Game Profile Cycle Hotkey", pref_card)
@@ -1718,6 +1741,12 @@ class MainWindow(QMainWindow):
         menu.addAction(active_action)
 
         menu.addSeparator()
+        self._tray_hud_lock_action = QAction(
+            "Unlock HUD Click-Through" if self._settings.get("hud_click_through", False) else "Lock HUD Click-Through",
+            menu,
+        )
+        self._tray_hud_lock_action.triggered.connect(self.toggle_hud_click_through)
+        menu.addAction(self._tray_hud_lock_action)
         prof_menu = QMenu("Switch Profile", menu)
         menu.addMenu(prof_menu)
         menu.addSeparator()
@@ -1796,6 +1825,7 @@ class MainWindow(QMainWindow):
             self.outer_shape_seg.set_current_key(cfg.outer_shape, emit=False)
             self.sq_blend_slider.set_value(cfg.square_blend, emit=False)
             self.sq_width_slider.set_value(cfg.square_edge_width, emit=False)
+            self.outer_dz_slider.set_value(cfg.outer_deadzone, emit=False)
 
             self.curve_mode_seg.set_current_key(cfg.curve_mode, emit=False)
             self.curve_exp_slider.set_value(cfg.curve_exponent, emit=False)
@@ -1975,6 +2005,7 @@ class MainWindow(QMainWindow):
         sc_save = QShortcut(QKeySequence.StandardKey.Save, self)
         sc_save.activated.connect(self._save_current_profile)
         sc_cmd = QShortcut(QKeySequence("Ctrl+K"), self)
+        sc_cmd.setContext(Qt.ShortcutContext.ApplicationShortcut)
         sc_cmd.activated.connect(self.open_command_palette)
 
     def _capture_ui_state(self) -> Profile:
@@ -2104,6 +2135,7 @@ class MainWindow(QMainWindow):
             inner_shape=self.inner_shape_seg.current_key(),
             inner_deadzone=self.inner_dz_slider.value(),
             inner_hybrid_blend=self.inner_blend_slider.value(),
+            outer_deadzone=self.outer_dz_slider.value(),
             outer_shape=self.outer_shape_seg.current_key(),
             square_blend=self.sq_blend_slider.value(),
             square_edge_width=self.sq_width_slider.value(),
@@ -2756,6 +2788,7 @@ class MainWindow(QMainWindow):
 
     def _on_hud_toggled(self, checked: bool) -> None:
         if checked:
+            ensure_kde_hud_always_on_top_rule()
             if self._hud is None:
                 self._hud = FreeplayHudWindow()
                 self._hud.set_accent_color(ACCENT_THEMES.get(self._accent_theme, ACCENT_THEMES["crimson"])[1])
@@ -2769,10 +2802,31 @@ class MainWindow(QMainWindow):
                     self._hud.move(hx, hy)
                 self._hud.position_changed.connect(self._on_hud_moved)
                 self._hud.settings_changed.connect(self._on_hud_menu_settings_changed)
+            self._hud.set_target_screen(self.screen())
             self._hud.show()
-            self.show_toast("Gamepad HUD active (drag to move · right-click to switch PS5/PS4/Xbox & style).", "info")
+            self._hud.raise_()
+            self.show_toast("Gamepad HUD active (drag to move · right-click for layouts/styles · unlock in Profiles or Tray).", "info")
         elif self._hud is not None:
             self._hud.hide()
+
+    def _sync_hud_lock_ui(self, locked: bool) -> None:
+        if hasattr(self, "hud_lock_toggle"):
+            self.hud_lock_toggle.blockSignals(True)
+            self.hud_lock_toggle.setChecked(locked)
+            self.hud_lock_toggle.blockSignals(False)
+        if hasattr(self, "_tray_hud_lock_action"):
+            self._tray_hud_lock_action.setText(
+                "Unlock HUD Click-Through" if locked else "Lock HUD Click-Through"
+            )
+
+    def _on_hud_lock_toggled(self, checked: bool) -> None:
+        locked = bool(checked)
+        self._settings["hud_click_through"] = locked
+        self._profiles.save_settings({"hud_click_through": locked})
+        self._sync_hud_lock_ui(locked)
+        if self._hud is not None:
+            self._hud.set_click_through(locked)
+        self.show_toast(f"Gamepad HUD {'Locked (Click-Through)' if locked else 'Unlocked (Draggable)'}", "ok")
 
     def _on_hud_settings_combo_changed(self, _idx: int) -> None:
         layout_k = str(self.hud_layout_combo.currentData() or "ps5")
@@ -2813,19 +2867,16 @@ class MainWindow(QMainWindow):
             best_sc = min(range(self.hud_scale_combo.count()), key=lambda i: abs(float(self.hud_scale_combo.itemData(i)) - scale_v))
             self.hud_scale_combo.setCurrentIndex(best_sc)
             self.hud_scale_combo.blockSignals(False)
+        self._sync_hud_lock_ui(bool(click_through))
+
+    def toggle_hud_click_through(self) -> None:
+        locked = not bool(self._settings.get("hud_click_through", False))
+        self._on_hud_lock_toggled(locked)
 
     def _on_hud_moved(self, x: int, y: int) -> None:
         self._settings["hud_x"] = x
         self._settings["hud_y"] = y
         self._profiles.save_settings({"hud_x": x, "hud_y": y})
-
-    def toggle_hud_click_through(self) -> None:
-        locked = not bool(self._settings.get("hud_click_through", False))
-        self._settings["hud_click_through"] = locked
-        self._profiles.save_settings({"hud_click_through": locked})
-        if self._hud is not None:
-            self._hud.set_click_through(locked)
-        self.show_toast(f"Freeplay HUD {'Locked (Click-Through)' if locked else 'Unlocked (Draggable)'}", "ok")
 
     def build_command_palette_items(self) -> list[tuple[str, str, object]]:
         cmds: list[tuple[str, str, object]] = [

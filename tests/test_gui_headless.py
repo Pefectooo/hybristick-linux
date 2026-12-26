@@ -319,11 +319,15 @@ class TestGuiHeadless(unittest.TestCase):
             # A/B Profile Quick-Compare preserves Slot A unsaved edits
             win.load_profile_by_name("Comp Hybrid (Circle + Square)")
             win.inner_dz_slider.set_value(0.14, emit=True)
+            win.outer_dz_slider.set_value(0.12, emit=True)
+            self.assertAlmostEqual(win._left_cfg.outer_deadzone, 0.12, places=2)
             win.ab_target_combo.setCurrentIndex(win.ab_target_combo.findData("Raw Default"))
             win.ab_toggle_btn.setChecked(True)
             self.assertAlmostEqual(win._left_cfg.inner_deadzone, 0.05, places=2)
+            self.assertAlmostEqual(win._left_cfg.outer_deadzone, 0.00, places=2)
             win.ab_toggle_btn.setChecked(False)
             self.assertAlmostEqual(win._left_cfg.inner_deadzone, 0.14, places=2)
+            self.assertAlmostEqual(win._left_cfg.outer_deadzone, 0.12, places=2)
             win._revert_current_profile()
 
             # Per-Controller Auto-Profile Memory (VID:PID -> Profile)
@@ -344,7 +348,25 @@ class TestGuiHeadless(unittest.TestCase):
             win._hud.set_state(0.5, 0.5, 0.7, 0.7, "Freestyle", "Speed Flip Right")
             win.toggle_hud_click_through()
             self.assertTrue(win._hud.is_click_through())
+            self.assertTrue(win.hud_lock_toggle.isChecked())
+            if hasattr(win, "_tray_hud_lock_action"):
+                self.assertEqual(win._tray_hud_lock_action.text(), "Unlock HUD Click-Through")
+            win.hud_lock_toggle.setChecked(False)
+            self.assertFalse(win._hud.is_click_through())
+            if hasattr(win, "_tray_hud_lock_action"):
+                self.assertEqual(win._tray_hud_lock_action.text(), "Lock HUD Click-Through")
             win.hud_btn.setChecked(False)
+
+            from hud_overlay import ensure_kde_hud_always_on_top_rule, HUD_WINDOW_TITLE
+            kwin_rc = Path(tmp) / "kwinrulesrc"
+            kwin_rc.write_text("[General]\ncount=1\nrules=existing-rule\n\n[existing-rule]\nDescription=KeepMe\n", encoding="utf-8")
+            ensure_kde_hud_always_on_top_rule(config_path=kwin_rc)
+            rc_text = kwin_rc.read_text(encoding="utf-8")
+            self.assertIn("existing-rule", rc_text)
+            self.assertIn("count=2", rc_text)
+            self.assertIn(f"title={HUD_WINDOW_TITLE}", rc_text)
+            self.assertIn("above=true", rc_text)
+            self.assertIn("aboverule=2", rc_text)
 
             from dialogs import CommandPaletteDialog
             from macro_tab import validate_step_balance

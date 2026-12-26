@@ -225,10 +225,19 @@ class TestMathEngine(unittest.TestCase):
             self.assertGreaterEqual(cust_lut[i] + 1e-9, cust_lut[i - 1])
 
         # Serialization defaults
-        parsed = StickConfig.from_dict({"curve_exponent": 99.0, "inner_deadzone": -1.0})
+        parsed = StickConfig.from_dict({"curve_exponent": 99.0, "inner_deadzone": -1.0, "outer_deadzone": 0.90})
         self.assertEqual(parsed.curve_exponent, 3.0)
         self.assertEqual(parsed.inner_deadzone, 0.0)
+        self.assertEqual(parsed.outer_deadzone, 0.50)
         self.assertEqual(parsed.curve_points, DEFAULT_CURVE_POINTS)
+
+        # Outer deadzone reaches 1.00 early (0.10 saturates at 0.90 tilt)
+        odz_cfg = StickConfig(inner_deadzone=0.0, outer_deadzone=0.10)
+        odz_lut = build_curve_lut(odz_cfg)
+        odz_proc = StickProcessor()
+        self.assertAlmostEqual(odz_proc.process(0.45, 0.0, odz_cfg, odz_lut, 0.001)[0], 0.50, places=5)
+        self.assertAlmostEqual(odz_proc.process(0.90, 0.0, odz_cfg, odz_lut, 0.001)[0], 1.00, places=5)
+        self.assertAlmostEqual(odz_proc.process(1.00, 0.0, odz_cfg, odz_lut, 0.001)[0], 1.00, places=5)
 
     def test_smoothing_and_zero_lag_bypass(self) -> None:
         # Zero smoothing jumps instantaneously with zero lag

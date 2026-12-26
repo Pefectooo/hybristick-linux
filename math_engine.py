@@ -95,6 +95,7 @@ class StickConfig:
     inner_shape: str = "circle"
     inner_deadzone: float = 0.05
     inner_hybrid_blend: float = 0.0
+    outer_deadzone: float = 0.0
     outer_shape: str = "circle"
     square_blend: float = 0.0
     square_edge_width: float = 0.35
@@ -129,6 +130,8 @@ class StickConfig:
     _inv_1_minus_dz_a: float = field(init=False, repr=False, compare=False)
     _dz_r: float = field(init=False, repr=False, compare=False)
     _inv_1_minus_dz_r: float = field(init=False, repr=False, compare=False)
+    _outer_dz: float = field(init=False, repr=False, compare=False)
+    _inv_1_minus_outer_dz: float = field(init=False, repr=False, compare=False)
     _outer_mode: int = field(init=False, repr=False, compare=False)
     _sq_blend: float = field(init=False, repr=False, compare=False)
     _r_start: float = field(init=False, repr=False, compare=False)
@@ -207,6 +210,8 @@ class StickConfig:
             or abs(ry_cal - 1.0) > 1e-5
         )
         anti_dz = _clamp(self.anti_deadzone, 0.0, 0.25)
+        outer_dz = _clamp(self.outer_deadzone, 0.0, 0.50)
+        inv_outer_dz = (1.0 / (1.0 - outer_dz)) if outer_dz > 1e-6 else 1.0
 
         object.__setattr__(self, "_tan_h", tan_h)
         object.__setattr__(self, "_tan_h_outer", tan_h_outer)
@@ -219,6 +224,8 @@ class StickConfig:
         object.__setattr__(self, "_inv_1_minus_dz_a", inv_a)
         object.__setattr__(self, "_dz_r", dz_r)
         object.__setattr__(self, "_inv_1_minus_dz_r", inv_r)
+        object.__setattr__(self, "_outer_dz", outer_dz)
+        object.__setattr__(self, "_inv_1_minus_outer_dz", inv_outer_dz)
         object.__setattr__(self, "_outer_mode", outer_mode)
         object.__setattr__(self, "_sq_blend", sq_blend)
         object.__setattr__(self, "_r_start", r_start)
@@ -240,6 +247,7 @@ class StickConfig:
             "inner_shape": self.inner_shape,
             "inner_deadzone": round(self.inner_deadzone, 4),
             "inner_hybrid_blend": round(self.inner_hybrid_blend, 4),
+            "outer_deadzone": round(self.outer_deadzone, 4),
             "outer_shape": self.outer_shape,
             "square_blend": round(self.square_blend, 4),
             "square_edge_width": round(self.square_edge_width, 4),
@@ -296,6 +304,7 @@ class StickConfig:
             inner_shape=inner_shape,
             inner_deadzone=_f("inner_deadzone", 0.05, 0.0, 0.30),
             inner_hybrid_blend=_f("inner_hybrid_blend", 0.0, 0.0, 1.0),
+            outer_deadzone=_f("outer_deadzone", 0.0, 0.0, 0.50),
             outer_shape=outer_shape,
             square_blend=_f("square_blend", 0.0, 0.0, 1.0),
             square_edge_width=_f("square_edge_width", 0.35, 0.05, 1.0),
@@ -715,8 +724,12 @@ def compute_post_deadzone_magnitude(rx: float, ry: float, cfg: StickConfig) -> f
             if r1 <= dz_r + 1e-12:
                 return 0.0
             r = (r1 - dz_r) * cfg._inv_1_minus_dz_r
+            if cfg._outer_dz > 1e-6:
+                r *= cfg._inv_1_minus_outer_dz
             return 1.0 if r > 1.0 else r
     r = math.hypot(x, y)
+    if cfg._outer_dz > 1e-6:
+        r *= cfg._inv_1_minus_outer_dz
     return 1.0 if r > 1.0 else r
 
 
@@ -795,6 +808,11 @@ class StickProcessor:
                     scale = (r1 - dz_r) * cfg._inv_1_minus_dz_r / r1
                     x *= scale
                     y *= scale
+
+        if cfg._outer_dz > 1e-6:
+            inv_odz = cfg._inv_1_minus_outer_dz
+            x *= inv_odz
+            y *= inv_odz
 
         r = _hypot(x, y)
         if r > 1.0:
