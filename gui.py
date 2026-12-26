@@ -130,7 +130,7 @@ from widgets import (
     set_accent_theme,
 )
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 APP_DIR = Path(__file__).resolve().parent
 ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
 CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
