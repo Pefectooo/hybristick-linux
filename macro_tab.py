@@ -612,6 +612,17 @@ class MacroEditorDialog(QDialog):
         self.cooldown_spin.setFixedWidth(92)
         self.cooldown_spin.setValue(max(0, min(2000, int((existing or {}).get("cooldown_ms", 0) or 0))))
         ov_row.addWidget(self.cooldown_spin)
+
+        trig_lbl = QLabel("Trigger", form_card)
+        trig_lbl.setObjectName("ControlLabel")
+        ov_row.addWidget(trig_lbl)
+        self.trigger_mode_combo = QComboBox(form_card)
+        for lbl, val in (("On Press", "on_press"), ("On Release", "on_release"), ("While Held", "while_held")):
+            self.trigger_mode_combo.addItem(lbl, val)
+        tmi = self.trigger_mode_combo.findData(str((existing or {}).get("trigger_mode", "on_press") or "on_press"))
+        if tmi >= 0:
+            self.trigger_mode_combo.setCurrentIndex(tmi)
+        ov_row.addWidget(self.trigger_mode_combo, 1)
         fl.addLayout(ov_row)
 
         self.speed_scale_slider = ValueSliderRow(
@@ -790,6 +801,7 @@ class MacroEditorDialog(QDialog):
             "cooldown_ms": int(self.cooldown_spin.value()),
             "suppress_stick": str(self.suppress_ov_combo.currentData() or "inherit"),
             "swallow_button": str(self.swallow_ov_combo.currentData() or "inherit"),
+            "trigger_mode": str(self.trigger_mode_combo.currentData() or "on_press"),
             "profile": profile,
         }
 
@@ -952,10 +964,11 @@ class MacroTabWidget(QWidget):
 
         ctrl_row.addStretch(1)
 
-        self.speedflip_check_btn = QPushButton("Speedflip Check", head_card)
+        self.speedflip_check_btn = QPushButton("SF Check", head_card)
         self.speedflip_check_btn.setObjectName("CompactBtn")
+        self.speedflip_check_btn.setMinimumWidth(74)
         self.speedflip_check_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.speedflip_check_btn.setToolTip("Verify & auto-fix controller Speedflip readiness settings")
+        self.speedflip_check_btn.setToolTip("Speedflip Check — verify & auto-fix controller Speedflip readiness settings")
         self.speedflip_check_btn.clicked.connect(self.speedflip_check_requested.emit)
         ctrl_row.addWidget(self.speedflip_check_btn)
 
@@ -1035,7 +1048,7 @@ class MacroTabWidget(QWidget):
         self.search_edit.textChanged.connect(self._on_search_changed)
         filter_row.addWidget(self.search_edit)
 
-        self.import_one_btn = QPushButton("Import 1", page)
+        self.import_one_btn = QPushButton("Import", page)
         self.import_one_btn.setObjectName("CompactBtn")
         self.import_one_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.import_one_btn.setToolTip("Import a single shared macro .json file")
@@ -1061,7 +1074,7 @@ class MacroTabWidget(QWidget):
         container = QWidget()
         container.setObjectName("ScrollContent")
         self._library_layout = QVBoxLayout(container)
-        self._library_layout.setContentsMargins(0, 0, 2, 0)
+        self._library_layout.setContentsMargins(0, 0, 12, 0)
         self._library_layout.setSpacing(6)
         scroll.setWidget(container)
         pl.addWidget(scroll, 1)
@@ -1497,6 +1510,11 @@ class MacroTabWidget(QWidget):
             cd_ms = int(m.get("cooldown_ms", 0) or 0)
             if cd_ms > 0:
                 top_row.addWidget(_make_macro_badge(f"CD {cd_ms}ms", "flag", card))
+            tmode = str(m.get("trigger_mode", "on_press") or "on_press").lower()
+            if tmode == "on_release":
+                top_row.addWidget(_make_macro_badge("RELEASE", "staged", card))
+            elif tmode == "while_held":
+                top_row.addWidget(_make_macro_badge("HOLD", "staged", card))
             if mid in conflicts:
                 c_badge = _make_macro_badge("CONFLICT", "warn", card)
                 c_badge.setToolTip("Hotkey conflicts with: " + ", ".join(conflicts[mid]))
@@ -1506,8 +1524,8 @@ class MacroTabWidget(QWidget):
 
             hk_btn = QPushButton(_format_hotkey(hotkey), card)
             hk_btn.setObjectName("HotkeyBtn")
-            hk_btn.setMinimumWidth(92)
-            hk_btn.setMaximumWidth(150)
+            hk_btn.setMinimumWidth(82)
+            hk_btn.setMaximumWidth(122)
             hk_btn.setProperty("unbound", "true" if not hotkey else "false")
             hk_btn.setProperty("listening", "true" if self._binding_macro_id == mid else "false")
             if self._binding_macro_id == mid:
@@ -1530,17 +1548,17 @@ class MacroTabWidget(QWidget):
 
             # Row 2: Step/Duration Summary + Action Buttons (always 100% visible, zero clipping)
             bot_row = QHBoxLayout()
-            bot_row.setContentsMargins(51, 0, 0, 0)
-            bot_row.setSpacing(6)
+            bot_row.setContentsMargins(42, 0, 0, 0)
+            bot_row.setSpacing(4)
 
             if mtype == "staged":
                 s1 = m.get("stage1") or []
                 s2 = m.get("stage2") or []
                 ms1 = _calc_steps_ms(s1, delay_vars) / sp_scale
                 ms2 = _calc_steps_ms(s2, delay_vars) / sp_scale
-                summary = f"S1: {len(s1)} steps · {ms1:.0f} ms   |   S2: {len(s2)} steps · {ms2:.0f} ms"
+                summary = f"S1: {len(s1)}·{ms1:.0f}ms | S2: {len(s2)}·{ms2:.0f}ms"
             elif mtype == "conditional":
-                summary = f"Left: {m.get('left', '?')}   ·   Right: {m.get('right', '?')}"
+                summary = f"L: {m.get('left', '?')} · R: {m.get('right', '?')}"
             else:
                 s1 = m.get("stage1") or []
                 ms1 = _calc_steps_ms(s1, delay_vars) / sp_scale
@@ -1550,14 +1568,17 @@ class MacroTabWidget(QWidget):
             meta.setObjectName("MutedText")
             bot_row.addWidget(meta, 1)
 
+            _compact_pad = "padding: 3px 7px; font-size: 11px;"
             edit_btn = QPushButton("Edit", card)
             edit_btn.setObjectName("CompactBtn")
+            edit_btn.setStyleSheet(_compact_pad)
             edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             edit_btn.clicked.connect(lambda _c=False, _id=mid: self._on_edit_macro(_id))
             bot_row.addWidget(edit_btn)
 
             dup_btn = QPushButton("Dup", card)
             dup_btn.setObjectName("CompactBtn")
+            dup_btn.setStyleSheet(_compact_pad)
             dup_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             dup_btn.setToolTip("Duplicate macro")
             dup_btn.clicked.connect(lambda _c=False, _id=mid: self._on_duplicate_macro(_id))
@@ -1565,6 +1586,7 @@ class MacroTabWidget(QWidget):
 
             share_btn = QPushButton("Share", card)
             share_btn.setObjectName("CompactBtn")
+            share_btn.setStyleSheet(_compact_pad)
             share_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             share_btn.setToolTip("Export this single macro as a shareable .json file")
             share_btn.clicked.connect(lambda _c=False, _id=mid: self._on_share_macro(_id))
@@ -1572,6 +1594,7 @@ class MacroTabWidget(QWidget):
 
             test_btn = QPushButton("Test", card)
             test_btn.setObjectName("CompactBtn")
+            test_btn.setStyleSheet(_compact_pad)
             test_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             test_btn.setToolTip("Run macro once to test")
             test_btn.clicked.connect(lambda _c=False, _id=mid: self._engine.trigger_macro_test(_id))
@@ -1579,6 +1602,7 @@ class MacroTabWidget(QWidget):
 
             del_btn = QPushButton("Del", card)
             del_btn.setObjectName("DangerCompactBtn")
+            del_btn.setStyleSheet(_compact_pad)
             del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
             del_btn.clicked.connect(lambda _c=False, _id=mid, _n=name: self._on_delete_macro(_id, _n))
             bot_row.addWidget(del_btn)
