@@ -31,6 +31,7 @@ from PyQt6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpinBox,
     QStackedWidget,
     QSystemTrayIcon,
     QToolTip,
@@ -73,11 +74,13 @@ from hud_overlay import (
     FreeplayHudWindow,
     HUD_LAYOUTS,
     HUD_STYLES,
+    RadialProfileWheelWindow,
     StatusPillHudWindow,
     ensure_kde_hud_always_on_top_rule,
 )
 from v3_1_dialogs import (
     CadenceTrainerDialog,
+    HudButtonColorsDialog,
     LaunchOptionsHelperDialog,
     PresetBrowserDialog,
     SessionHistoryDialog,
@@ -89,6 +92,7 @@ from v3_1_services import (
     export_profile_to_gist,
     get_app_logger,
     import_profile_from_gist,
+    send_desktop_notification,
 )
 from macros.config import sync_autostart_entry
 from macros.keymaps import display_label as macro_display_label
@@ -132,7 +136,7 @@ from widgets import (
     set_accent_theme,
 )
 
-APP_VERSION = "3.2.0"
+APP_VERSION = "3.3.0"
 APP_DIR = Path(__file__).resolve().parent
 ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
 CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
@@ -319,6 +323,9 @@ class MainWindow(QMainWindow):
         self._ab_saved_slot_a: Profile | None = None
         self._ab_saved_dirty = False
         self._hud: FreeplayHudWindow | None = None
+        self._radial_wheel: RadialProfileWheelWindow | None = None
+        self._radial_wheel_active: bool = False
+        self._low_batt_notified: bool = False
         self._active_macro_label = ""
         self._window_probe = ActiveProfileDetector(lambda: [], lambda _a: None)
         self._hz_min = 0.0
@@ -504,14 +511,14 @@ class MainWindow(QMainWindow):
         self.device_combo = QComboBox(bar)
         self.device_combo.setFixedHeight(32)
         self.device_combo.setMinimumWidth(95)
-        self.device_combo.setMaximumWidth(255)
+        self.device_combo.setMaximumWidth(265)
         self.device_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.device_combo.setMinimumContentsLength(6)
         self.device_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.device_combo.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.device_combo.setToolTip("Select physical gamepad (/dev/input/event*)")
         self.device_combo.currentIndexChanged.connect(self._on_device_selected)
-        layout.addWidget(self.device_combo, 1)
+        layout.addWidget(self.device_combo, 3)
 
         self.refresh_btn = QPushButton("↻", bar)
         self.refresh_btn.setObjectName("IconBtn")
@@ -539,13 +546,13 @@ class MainWindow(QMainWindow):
         self.header_profile_combo = QComboBox(bar)
         self.header_profile_combo.setFixedHeight(32)
         self.header_profile_combo.setMinimumWidth(95)
-        self.header_profile_combo.setMaximumWidth(255)
+        self.header_profile_combo.setMaximumWidth(275)
         self.header_profile_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.header_profile_combo.setMinimumContentsLength(6)
         self.header_profile_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.header_profile_combo.setToolTip("Quick-switch active profile")
         self.header_profile_combo.currentIndexChanged.connect(self._on_header_profile_changed)
-        layout.addWidget(self.header_profile_combo, 1)
+        layout.addWidget(self.header_profile_combo, 3)
 
         # Master active/grabbed toggle button.
         self.master_btn = QPushButton("ACTIVE / GRABBED", bar)
@@ -2111,10 +2118,71 @@ class MainWindow(QMainWindow):
         self.hud_logo_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.hud_logo_btn.clicked.connect(self._on_pick_hud_logo)
         hud_v31_row.addWidget(self.hud_logo_btn)
+        self.hud_btn_colors_btn = QPushButton("Button Colors...", pref_card)
+        self.hud_btn_colors_btn.setObjectName("CompactBtn")
+        self.hud_btn_colors_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hud_btn_colors_btn.setToolTip("Assign custom glow colors per button/trigger on the HUD & OBS overlay")
+        self.hud_btn_colors_btn.clicked.connect(self._open_hud_button_colors)
+        hud_v31_row.addWidget(self.hud_btn_colors_btn)
         pl.addLayout(hud_v31_row)
+
+        # N5: HUD Auto-Hide on Idle & Game-Focus Only Mode
+        hud_n5_row = QHBoxLayout()
+        hud_n5_row.setSpacing(6)
+        hud_n5_row.addWidget(QLabel("Auto-Hide HUD Idle", pref_card))
+        self.hud_idle_spin = QSpinBox(pref_card)
+        self.hud_idle_spin.setObjectName("ValueBadge")
+        self.hud_idle_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.hud_idle_spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.hud_idle_spin.setRange(0, 60)
+        self.hud_idle_spin.setSuffix(" s")
+        self.hud_idle_spin.setSpecialValueText("Off")
+        self.hud_idle_spin.setFixedWidth(64)
+        self.hud_idle_spin.setValue(max(0, min(60, int(self._settings.get("hud_idle_hide_s", 0) or 0))))
+        self.hud_idle_spin.valueChanged.connect(self._on_hud_idle_hide_changed)
+        hud_n5_row.addWidget(self.hud_idle_spin)
+        hud_n5_row.addWidget(QLabel("Game-Focus Only", pref_card))
+        self.hud_focus_only_toggle = ToggleSwitch(pref_card)
+        self.hud_focus_only_toggle.setChecked(bool(self._settings.get("hud_focus_only", False)))
+        self.hud_focus_only_toggle.toggled.connect(self._on_hud_focus_only_toggled)
+        hud_n5_row.addWidget(self.hud_focus_only_toggle)
+        self.hud_focus_edit = QLineEdit(str(self._settings.get("hud_focus_keywords") or "rocket league,rocketleague"), pref_card)
+        self.hud_focus_edit.setPlaceholderText("Window keywords (comma-separated)")
+        self.hud_focus_edit.textChanged.connect(self._on_hud_focus_keywords_changed)
+        hud_n5_row.addWidget(self.hud_focus_edit, 1)
+        pl.addLayout(hud_n5_row)
 
         pl.addWidget(_make_divider(pref_card))
         pl.addWidget(_make_section_label("HARDWARE, PROFILES & CONTROLS", pref_card))
+
+        # Q4 + Q5: Desktop Notifications & In-Game Radial Profile Wheel
+        q45_row = QHBoxLayout()
+        q45_row.setSpacing(8)
+        q45_row.addWidget(QLabel("Desktop Alerts", pref_card))
+        self.desktop_notify_toggle = ToggleSwitch(pref_card)
+        self.desktop_notify_toggle.setChecked(bool(self._settings.get("desktop_notifications", False)))
+        self.desktop_notify_toggle.toggled.connect(self._on_desktop_notify_toggled)
+        q45_row.addWidget(self.desktop_notify_toggle)
+        q45_row.addWidget(QLabel("Radial Wheel", pref_card))
+        self.radial_wheel_toggle = ToggleSwitch(pref_card)
+        self.radial_wheel_toggle.setChecked(bool(self._settings.get("radial_wheel_enabled", True)))
+        self.radial_wheel_toggle.toggled.connect(self._on_radial_wheel_toggled)
+        q45_row.addWidget(self.radial_wheel_toggle)
+        self.radial_chord_combo = QComboBox(pref_card)
+        for key, lbl in (
+            ("view_lb", "View + LB"),
+            ("view_rb", "View + RB"),
+            ("l3_r3", "L3 + R3"),
+            ("view_menu", "View + Menu"),
+        ):
+            self.radial_chord_combo.addItem(lbl, key)
+        rci = self.radial_chord_combo.findData(str(self._settings.get("radial_wheel_chord") or "view_lb"))
+        if rci >= 0:
+            self.radial_chord_combo.setCurrentIndex(rci)
+        self.radial_chord_combo.currentIndexChanged.connect(self._on_radial_chord_changed)
+        q45_row.addWidget(self.radial_chord_combo)
+        q45_row.addStretch(1)
+        pl.addLayout(q45_row)
 
         asw_row = QHBoxLayout()
         asw_lbl = QLabel("Auto-Switch Profiles by Focused Game", pref_card)
@@ -3170,9 +3238,16 @@ class MainWindow(QMainWindow):
             self._auto_switched_from_default = False
 
     def _check_auto_profile_switch(self) -> None:
-        if not self._auto_switch_enabled or self._profile_dirty:
+        hud_focus_only = bool(self._settings.get("hud_focus_only", False))
+        if not self._auto_switch_enabled and not hud_focus_only:
             return
         win_text = self._window_probe.get_focused_window_text()
+        if hud_focus_only and self._hud is not None:
+            kw = str(self._settings.get("hud_focus_keywords") or "rocket league,rocketleague")
+            focused = bool(win_text and match_window_pattern(win_text, kw))
+            self._hud.set_focus_suppressed(not focused)
+        if not self._auto_switch_enabled or self._profile_dirty:
+            return
         matched_name = ""
         if win_text:
             for prof in self._profiles.list_profiles():
@@ -3453,6 +3528,8 @@ class MainWindow(QMainWindow):
                 self._hud.set_center_logo(str(self._settings.get("hud_center_logo") or ""))
                 self._hud.set_inner_deadzone_hint(self._left_cfg.inner_deadzone)
                 self._hud.set_custom_skins(dict(self._settings.get("hud_custom_skins") or {}))
+                self._hud.set_button_colors(dict(self._settings.get("hud_button_colors") or {}))
+                self._hud.set_idle_hide_seconds(int(self._settings.get("hud_idle_hide_s", 0) or 0))
                 self._hud.set_click_through(bool(self._settings.get("hud_click_through", False)))
                 hx = self._settings.get("hud_x")
                 hy = self._settings.get("hud_y")
@@ -3463,11 +3540,78 @@ class MainWindow(QMainWindow):
                 self._hud.opacity_changed.connect(self._on_hud_menu_opacity_changed)
                 self._hud.extras_changed.connect(self._on_hud_menu_extras_changed)
             self._hud.set_target_screen(self.screen())
-            self._hud.show()
-            self._hud.raise_()
+            self._hud.set_user_enabled(True)
+            if bool(self._settings.get("hud_focus_only", False)) and not self._auto_switch_timer.isActive():
+                self._auto_switch_timer.start()
+            if self._hud.isVisible():
+                self._hud.raise_()
             self.show_toast("Gamepad HUD active (drag to move · right-click for layouts/styles · unlock in Profiles or Tray).", "info")
         elif self._hud is not None:
-            self._hud.hide()
+            self._hud.set_user_enabled(False)
+
+    def _open_hud_button_colors(self) -> None:
+        cur = dict(self._settings.get("hud_button_colors") or {})
+        dlg = HudButtonColorsDialog(cur, self._resolve_hud_accent(), self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            cols = dlg.result_colors()
+            self._settings["hud_button_colors"] = cols
+            self._profiles.save_settings({"hud_button_colors": cols})
+            if self._hud is not None:
+                self._hud.set_button_colors(cols)
+            self.show_toast(
+                f"Saved {len(cols)} custom button glow color(s)." if cols else "Reset all HUD button colors to global accent.",
+                "ok",
+            )
+
+    def _on_hud_idle_hide_changed(self, secs: int) -> None:
+        val = max(0, min(60, int(secs)))
+        self._settings["hud_idle_hide_s"] = val
+        self._profiles.save_settings({"hud_idle_hide_s": val})
+        if self._hud is not None:
+            self._hud.set_idle_hide_seconds(val)
+
+    def _on_hud_focus_only_toggled(self, checked: bool) -> None:
+        want = bool(checked)
+        self._settings["hud_focus_only"] = want
+        self._profiles.save_settings({"hud_focus_only": want})
+        if want:
+            if not self._auto_switch_timer.isActive():
+                self._auto_switch_timer.start()
+            self._check_auto_profile_switch()
+        else:
+            if not self._auto_switch_enabled and self._auto_switch_timer.isActive():
+                self._auto_switch_timer.stop()
+            if self._hud is not None:
+                self._hud.set_focus_suppressed(False)
+
+    def _on_hud_focus_keywords_changed(self, text: str) -> None:
+        self._settings["hud_focus_keywords"] = text.strip()
+        self._profiles.save_settings({"hud_focus_keywords": text.strip()})
+
+    def _on_desktop_notify_toggled(self, checked: bool) -> None:
+        self._settings["desktop_notifications"] = bool(checked)
+        self._profiles.save_settings({"desktop_notifications": bool(checked)})
+
+    def _on_radial_wheel_toggled(self, checked: bool) -> None:
+        self._settings["radial_wheel_enabled"] = bool(checked)
+        self._profiles.save_settings({"radial_wheel_enabled": bool(checked)})
+        if not checked and self._radial_wheel is not None and self._radial_wheel.isVisible():
+            self._radial_wheel.hide()
+            self._radial_wheel_active = False
+
+    def _on_radial_chord_changed(self, _idx: int) -> None:
+        val = str(self.radial_chord_combo.currentData() or "view_lb")
+        self._settings["radial_wheel_chord"] = val
+        self._profiles.save_settings({"radial_wheel_chord": val})
+
+    def _radial_chord_codes(self) -> tuple[int, int]:
+        key = str(self._settings.get("radial_wheel_chord") or "view_lb")
+        return {
+            "view_lb": (314, 310),
+            "view_rb": (314, 311),
+            "l3_r3": (317, 318),
+            "view_menu": (314, 315),
+        }.get(key, (314, 310))
 
     def _on_hud_accent_changed(self, _idx: int) -> None:
         val = str(self.hud_accent_combo.currentData() or "")
@@ -4061,6 +4205,8 @@ class MainWindow(QMainWindow):
                 self._profiles.save_settings({"device_profiles": dict(self._device_profiles)})
         if self.isVisible():
             self.show_toast(f"Loaded profile '{prof.name}'", "info")
+        if bool(self._settings.get("desktop_notifications", False)):
+            send_desktop_notification("Profile Switched", f"Active profile: {prof.name}")
 
     # ------------------------------------------------------------------
     # v3.0.0 Feature Handlers (Pillars A–F)
@@ -4394,6 +4540,9 @@ class MainWindow(QMainWindow):
         cmd = str(req.get("cmd", "")).lower()
         if cmd == "status":
             snap = self._worker.get_snapshot()
+            macros_on = False
+            if self._macro_config is not None:
+                macros_on = bool(self._macro_config.get_settings().get("listening", True))
             return {
                 "ok": True,
                 "version": APP_VERSION,
@@ -4402,6 +4551,9 @@ class MainWindow(QMainWindow):
                 "device": snap.device_name,
                 "polling_hz": round(snap.polling_hz, 1),
                 "hud_visible": bool(self._hud is not None and self._hud.isVisible()),
+                "hud_layout": str(self._settings.get("hud_layout") or "ps5"),
+                "hud_style": str(self._settings.get("hud_style") or "obsidian"),
+                "macros_enabled": macros_on,
             }
         if cmd == "profile":
             name = str(req.get("name", "")).strip()
@@ -4409,6 +4561,7 @@ class MainWindow(QMainWindow):
             return {"ok": True, "profile": name}
         if cmd == "hud":
             act = str(req.get("action", "toggle")).lower()
+            val = str(req.get("value", "")).strip()
             def _do_hud() -> None:
                 if act == "toggle":
                     self.hud_btn.toggle()
@@ -4420,8 +4573,29 @@ class MainWindow(QMainWindow):
                     self._on_hud_lock_toggled(True)
                 elif act == "unlock":
                     self._on_hud_lock_toggled(False)
+                elif act == "layout" and val:
+                    li = self.hud_layout_combo.findData(val)
+                    if li >= 0:
+                        self.hud_layout_combo.setCurrentIndex(li)
+                elif act == "style" and val:
+                    si = self.hud_style_combo.findData(val)
+                    if si >= 0:
+                        self.hud_style_combo.setCurrentIndex(si)
             QTimer.singleShot(0, _do_hud)
-            return {"ok": True, "hud": act}
+            return {"ok": True, "hud": act, "value": val}
+        if cmd == "macro":
+            st = str(req.get("state", "toggle")).lower()
+            def _do_macro() -> None:
+                if self._macro_engine is None:
+                    return
+                if st == "on":
+                    self._macro_engine.set_listening(True)
+                elif st == "off":
+                    self._macro_engine.set_listening(False)
+                else:
+                    self._macro_engine.toggle_listening()
+            QTimer.singleShot(0, _do_macro)
+            return {"ok": True, "macro": st}
         if cmd == "active":
             st = str(req.get("state", "toggle")).lower()
             def _do_act() -> None:
@@ -4698,7 +4872,7 @@ class MainWindow(QMainWindow):
                 self.diag_hz_lbl.setText(f"HZ: {self._hz_min:.0f} / {avg_hz:.0f} / {self._hz_max:.0f}")
             self.sparkline.push_sample(snap.polling_hz, snap.latency_us)
 
-        if self._hud is not None and self._hud.isVisible():
+        if self._hud is not None and self._hud._user_enabled:
             raw_hud_lx = rx if (self._sim_active and self._editing_stick == "left") else snap.raw_lx
             raw_hud_ly = ry if (self._sim_active and self._editing_stick == "left") else -snap.raw_ly
             raw_hud_rx = rx if (self._sim_active and self._editing_stick == "right") else snap.raw_rx
@@ -4719,6 +4893,32 @@ class MainWindow(QMainWindow):
                 macro_name=self._active_macro_label,
             )
 
+        # Q5: In-Game Radial Profile-Switch Wheel (hold chord, tilt Left Stick, release to switch)
+        if bool(self._settings.get("radial_wheel_enabled", True)):
+            c1, c2 = self._radial_chord_codes()
+            bset = set(snap.active_buttons)
+            chord_held = (c1 in bset and c2 in bset)
+            if chord_held:
+                if not self._radial_wheel_active:
+                    if self._radial_wheel is None:
+                        self._radial_wheel = RadialProfileWheelWindow()
+                    self._radial_wheel.set_accent_color(self._resolve_hud_accent())
+                    self._radial_wheel.set_target_screen(self.screen())
+                    names = [p.name for p in self._profiles.list_profiles()]
+                    self._radial_wheel.open_wheel(names, self._current_profile_name)
+                    self._radial_wheel_active = True
+                if self._radial_wheel is not None:
+                    self._radial_wheel.update_stick(snap.raw_lx, -snap.raw_ly)
+            elif self._radial_wheel_active:
+                self._radial_wheel_active = False
+                chosen = self._radial_wheel.selected_profile_name() if self._radial_wheel is not None else None
+                if self._radial_wheel is not None:
+                    self._radial_wheel.hide()
+                if chosen and chosen != self._current_profile_name:
+                    self.load_profile_by_name(chosen)
+                    if bool(self._settings.get("haptic_profile_pulse", True)):
+                        self._worker.pulse_rumble(duration_ms=55)
+
         if self._obs_server.is_running():
             obs_lx, obs_ly = self._overlay_circle_stick(snap.raw_lx, -snap.raw_ly)
             obs_rx, obs_ry = self._overlay_circle_stick(snap.raw_rx, -snap.raw_ry)
@@ -4733,6 +4933,7 @@ class MainWindow(QMainWindow):
                 "accent": self._resolve_hud_accent(),
                 "layout": str(self._settings.get("hud_layout") or "ps5"),
                 "style": str(self._settings.get("hud_style") or "obsidian"),
+                "button_colors": dict(self._settings.get("hud_button_colors") or {}),
             })
 
         if self._status_pill is not None and self._status_pill.isVisible():
@@ -4835,6 +5036,8 @@ class MainWindow(QMainWindow):
             self._tray.hide()
         if self._hud is not None:
             self._hud.close()
+        if self._radial_wheel is not None:
+            self._radial_wheel.close()
         if self._status_pill is not None:
             self._status_pill.close()
         if self._hz_count > 0 or self.visualizer.get_heatmap_samples() > 0:

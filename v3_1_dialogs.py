@@ -13,11 +13,14 @@ import time
 from typing import Any, Callable
 
 from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QApplication,
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDialog,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -404,3 +407,130 @@ class LaunchOptionsHelperDialog(QDialog):
         else:
             full = f"{env_str} %command%"
         self.cmd_edit.setPlainText(full)
+
+
+# ---------------------------------------------------------------------------
+# N4 (v3.3.0): Per-Button Custom Glow Colors Dialog
+# ---------------------------------------------------------------------------
+
+_HUD_BUTTON_COLOR_SLOTS: tuple[tuple[str, str], ...] = (
+    ("a", "A / Cross (×)"),
+    ("b", "B / Circle (○)"),
+    ("x", "X / Square (□)"),
+    ("y", "Y / Triangle (△)"),
+    ("lb", "LB / L1"),
+    ("rb", "RB / R1"),
+    ("lt", "LT / L2 Trigger"),
+    ("rt", "RT / R2 Trigger"),
+    ("l3", "L3 / Left Stick"),
+    ("r3", "R3 / Right Stick"),
+    ("dpad", "D-Pad"),
+    ("select", "View / Share / -"),
+    ("start", "Menu / Options / +"),
+    ("guide", "Guide / PS / Home"),
+)
+
+
+class HudButtonColorsDialog(QDialog):
+    """N4: Assign custom per-button glow colors for the desktop HUD and OBS overlay."""
+
+    def __init__(
+        self,
+        initial_colors: dict[str, str],
+        default_accent: str = "#FF2E4C",
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._colors: dict[str, str] = {
+            str(k).lower(): str(v) for k, v in (initial_colors or {}).items() if v
+        }
+        self._default_accent = default_accent or "#FF2E4C"
+        self._swatches: dict[str, QPushButton] = {}
+
+        self.setWindowTitle("HybriStick — HUD Per-Button Glow Colors")
+        self.resize(540, 380)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        hint = QLabel(
+            "Click any button to pick a custom highlight color. Click × to revert a button back to the global HUD accent.",
+            self,
+        )
+        hint.setWordWrap(True)
+        hint.setObjectName("MutedText")
+        root.addWidget(hint)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(14)
+        grid.setVerticalSpacing(8)
+        for idx, (key, label) in enumerate(_HUD_BUTTON_COLOR_SLOTS):
+            r = idx // 2
+            c = (idx % 2) * 3
+            lbl = QLabel(label, self)
+            lbl.setObjectName("ControlLabel")
+            grid.addWidget(lbl, r, c)
+
+            btn = QPushButton(self)
+            btn.setFixedWidth(92)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, k=key: self._pick(k))
+            self._swatches[key] = btn
+            grid.addWidget(btn, r, c + 1)
+
+            clr = QPushButton("×", self)
+            clr.setObjectName("IconBtn")
+            clr.setFixedSize(26, 26)
+            clr.setToolTip("Revert to global HUD accent")
+            clr.clicked.connect(lambda _c=False, k=key: self._clear_one(k))
+            grid.addWidget(clr, r, c + 2)
+        root.addLayout(grid)
+        root.addStretch(1)
+
+        row = QHBoxLayout()
+        reset_btn = QPushButton("Reset All to Global Accent", self)
+        reset_btn.clicked.connect(self._reset_all)
+        save_btn = QPushButton("Save Colors", self)
+        save_btn.setObjectName("PrimaryBtn")
+        save_btn.clicked.connect(self.accept)
+        cancel_btn = QPushButton("Cancel", self)
+        cancel_btn.clicked.connect(self.reject)
+        row.addWidget(reset_btn)
+        row.addStretch(1)
+        row.addWidget(cancel_btn)
+        row.addWidget(save_btn)
+        root.addLayout(row)
+
+        self._refresh_swatches()
+
+    def _refresh_swatches(self) -> None:
+        for key, btn in self._swatches.items():
+            hx = self._colors.get(key)
+            if hx:
+                btn.setText(hx.upper())
+                btn.setStyleSheet(
+                    f"background: {hx}; color: #0B0C10; font-weight: 700; border: 1px solid #FFFFFF; border-radius: 6px; padding: 3px 6px;"
+                )
+            else:
+                btn.setText("Default")
+                btn.setStyleSheet(
+                    f"background: #1A1E2B; color: #A6B0C8; border: 1px solid {self._default_accent}; border-radius: 6px; padding: 3px 6px;"
+                )
+
+    def _pick(self, key: str) -> None:
+        cur = QColor(self._colors.get(key) or self._default_accent)
+        col = QColorDialog.getColor(cur, self, f"Pick Glow Color for {key.upper()}")
+        if col.isValid():
+            self._colors[key] = col.name()
+            self._refresh_swatches()
+
+    def _clear_one(self, key: str) -> None:
+        self._colors.pop(key, None)
+        self._refresh_swatches()
+
+    def _reset_all(self) -> None:
+        self._colors.clear()
+        self._refresh_swatches()
+
+    def result_colors(self) -> dict[str, str]:
+        return dict(self._colors)

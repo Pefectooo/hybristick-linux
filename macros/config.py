@@ -287,6 +287,7 @@ class ConfigManager:
             m.setdefault("type", "simple")
             m.setdefault("humanize", False)
             m.setdefault("profile", "global")
+            m.setdefault("trigger_mode", "on_press")
             if m["type"] == "conditional":
                 m.setdefault("left", "")
                 m.setdefault("right", "")

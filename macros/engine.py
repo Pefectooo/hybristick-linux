@@ -168,7 +168,8 @@ class _DispatchCache:
             if not norm_hk:
                 continue
             mtype = str(m.get("type", "simple"))
-            rep1 = bool(m.get("stage1_repeat_while_held", False))
+            tmode = str(m.get("trigger_mode", "on_press") or "on_press").lower()
+            rep1 = bool(m.get("stage1_repeat_while_held", False)) or (tmode == "while_held")
             for tok in set(norm_hk):
                 release_tmp.setdefault(tok, []).append((mid, mtype, rep1))
                 if m.get("enabled", False):
@@ -228,6 +229,7 @@ class MacroEngine:
         self._dry_run: bool = False
         self._virtual_held: Set[str] = set()
         self._last_trigger_ts: Dict[str, float] = {}
+        self._armed_release_macros: Set[str] = set()
 
         self._cache = _DispatchCache(self.config.get_fast_snapshot())
         self.config.add_listener(self._rebuild_cache)
@@ -541,6 +543,7 @@ class MacroEngine:
             self._active_suppress_macros.clear()
             self._staged_state.clear()
             self._virtual_held.clear()
+            self._armed_release_macros.clear()
             dry = self._dry_run
         self._notify_active_macro_state()
         self._emit("virtual_keys_changed", {"keys": [], "dry_run": dry})
@@ -773,21 +776,35 @@ class MacroEngine:
             prof_id = str(macro.get("profile", "global"))
             if not self._is_profile_active(prof_id):
                 continue
+            tmode = str(macro.get("trigger_mode", "on_press") or "on_press").lower()
+            if tmode == "on_release":
+                with self._lock:
+                    self._armed_release_macros.add(str(macro.get("id", "")))
+                continue
             self._trigger_macro(macro)
 
     def _handle_releases(self, tok: str) -> None:
-        rel_list = self._cache.release_by_tok.get(tok)
-        if not rel_list:
-            return
+        cache = self._cache
+        rel_list = cache.release_by_tok.get(tok)
+        to_fire: List[Dict[str, Any]] = []
         with self._lock:
-            for mid, mtype, rep1 in rel_list:
-                state = self._staged_state.get(mid)
-                if state and state.get("repeating"):
-                    ev = self._active_macros.get(mid)
-                    if ev:
-                        ev.set()
-                if rep1 and mtype == "simple" and mid in self._active_macros:
-                    self._active_macros[mid].set()
+            if rel_list:
+                for mid, mtype, rep1 in rel_list:
+                    state = self._staged_state.get(mid)
+                    if state and state.get("repeating"):
+                        ev = self._active_macros.get(mid)
+                        if ev:
+                            ev.set()
+                    if rep1 and mtype == "simple" and mid in self._active_macros:
+                        self._active_macros[mid].set()
+                    if mid in self._armed_release_macros:
+                        self._armed_release_macros.discard(mid)
+                        m = cache.macros_by_id.get(mid)
+                        if m is not None and m.get("enabled", False) and cache.listening:
+                            to_fire.append(m)
+        for m in to_fire:
+            if self._is_profile_active(str(m.get("profile", "global"))):
+                self._trigger_macro(m)
 
     def _choose_conditional_target(self, macro: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         cache = self._cache
@@ -841,7 +858,8 @@ class MacroEngine:
                 self._active_suppress_macros.add(mid)
         self._notify_active_macro_state()
 
-        repeat = bool(macro.get("stage1_repeat_while_held", False)) and not force_no_repeat
+        tmode = str(macro.get("trigger_mode", "on_press") or "on_press").lower()
+        repeat = (bool(macro.get("stage1_repeat_while_held", False)) or tmode == "while_held") and not force_no_repeat
         hotkey = list(macro.get("hotkey") or [])
         steps = list(macro.get("stage1") or [])
         profile_id = str(macro.get("profile", "global"))

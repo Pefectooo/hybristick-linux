@@ -27,13 +27,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--socket", type=str, default="", help="Override ctl.sock path")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("status", help="Print live status JSON")
+    p_st = sub.add_parser("status", help="Print live status JSON")
+    p_st.add_argument("--json", action="store_true", help="Output compact JSON (default pretty JSON)")
 
     p_prof = sub.add_parser("profile", help="Switch active tuning profile")
     p_prof.add_argument("name", help="Exact profile name")
 
     p_hud = sub.add_parser("hud", help="Control Gamepad Overlay HUD")
-    p_hud.add_argument("action", choices=("toggle", "show", "hide", "lock", "unlock"))
+    p_hud.add_argument("action", choices=("toggle", "show", "hide", "lock", "unlock", "layout", "style"))
+    p_hud.add_argument("value", nargs="?", default="", help="Layout or style key (for 'layout'/'style')")
+
+    p_mac = sub.add_parser("macro", help="Enable, disable, or toggle KBM macro engine")
+    p_mac.add_argument("state", choices=("on", "off", "toggle"))
 
     p_act = sub.add_parser("active", help="Enable or pause virtual processing")
     p_act.add_argument("state", choices=("on", "off", "toggle"))
@@ -47,6 +52,10 @@ def main(argv: list[str] | None = None) -> int:
         payload["name"] = args.name
     elif args.cmd == "hud":
         payload["action"] = args.action
+        if args.value:
+            payload["value"] = args.value
+    elif args.cmd == "macro":
+        payload["state"] = args.state
     elif args.cmd == "active":
         payload["state"] = args.state
     elif args.cmd == "gamepad-macro":
@@ -59,7 +68,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
 
-    print(json.dumps(resp, indent=2))
+    if args.cmd == "status" and getattr(args, "json", False):
+        print(json.dumps(resp))
+    else:
+        print(json.dumps(resp, indent=2))
     return 0 if resp.get("ok") else 1
 
 

@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import time
 from typing import Any
 from urllib.request import urlopen
 
@@ -256,3 +257,37 @@ def clamp_rect_to_screens(
     nx = max(sx, min(sx + max(0, sw - w), x))
     ny = max(sy, min(sy + max(0, sh - h), y))
     return (nx, ny)
+
+
+# ---------------------------------------------------------------------------
+# Q4 (v3.3.0): Non-blocking Linux Desktop Notifications (`notify-send`)
+# ---------------------------------------------------------------------------
+
+_LAST_NOTIFY_TS: float = 0.0
+
+
+def send_desktop_notification(
+    title: str,
+    body: str,
+    *,
+    urgency: str = "normal",
+    min_interval_s: float = 1.2,
+) -> bool:
+    """Send a non-blocking Linux desktop notification via `notify-send` if available."""
+    global _LAST_NOTIFY_TS
+    now = time.monotonic()
+    if min_interval_s > 0.0 and (now - _LAST_NOTIFY_TS) < min_interval_s:
+        return False
+    ns = shutil.which("notify-send")
+    if not ns:
+        return False
+    _LAST_NOTIFY_TS = now
+    try:
+        subprocess.Popen(
+            [ns, "-a", "HybriStick Linux", "-u", urgency, str(title), str(body)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except OSError:
+        return False
