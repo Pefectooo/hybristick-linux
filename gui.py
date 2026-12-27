@@ -121,6 +121,7 @@ from profiles import (
 from widgets import (
     ACCENT_THEMES,
     SURFACE_THEMES,
+    CollapsibleSection,
     ResponseCurveWidget,
     SegmentedControl,
     StatusDot,
@@ -136,7 +137,7 @@ from widgets import (
     set_accent_theme,
 )
 
-APP_VERSION = "3.3.1"
+APP_VERSION = "3.3.2"
 APP_DIR = Path(__file__).resolve().parent
 ICON_PATH = APP_DIR / "assets" / "hybristick-linux.svg"
 CHEVRON_PATH = APP_DIR / "assets" / "chevron-down.svg"
@@ -1599,6 +1600,44 @@ class MainWindow(QMainWindow):
         self.outer_smooth_slider.valueChanged.connect(self._on_control_changed)
         sl.addWidget(self.outer_smooth_slider)
 
+        sl.addWidget(_make_divider(sm_card))
+        sb_row = QHBoxLayout()
+        sb_lbl = QLabel("Anti-Snapback Filter (Spring-Rebound Guard)", sm_card)
+        sb_lbl.setObjectName("ControlLabel")
+        sb_lbl.setToolTip("Blocks brief opposite-direction spring bounce spikes when releasing a full stick tilt")
+        sb_row.addWidget(sb_lbl, 1)
+        self.anti_snapback_toggle = ToggleSwitch(sm_card)
+        self.anti_snapback_toggle.toggled.connect(self._on_control_changed)
+        sb_row.addWidget(self.anti_snapback_toggle)
+        sl.addLayout(sb_row)
+
+        self.anti_snapback_ms_slider = ValueSliderRow(
+            "Snapback Blank Window",
+            10.0,
+            60.0,
+            step=1.0,
+            decimals=0,
+            suffix=" ms",
+            subtitle="Suppresses opposite bounce spikes right after rapid release",
+            default_value=28.0,
+            parent=sm_card,
+        )
+        self.anti_snapback_ms_slider.valueChanged.connect(self._on_control_changed)
+        sl.addWidget(self.anti_snapback_ms_slider)
+
+        self.anti_snapback_thresh_slider = ValueSliderRow(
+            "Max Rebound Spike",
+            0.15,
+            0.65,
+            step=0.01,
+            decimals=2,
+            subtitle="Deflections above this pass through immediately (intentional opposite flick)",
+            default_value=0.38,
+            parent=sm_card,
+        )
+        self.anti_snapback_thresh_slider.valueChanged.connect(self._on_control_changed)
+        sl.addWidget(self.anti_snapback_thresh_slider)
+
         self._smoothing_card = sm_card
         layout.addWidget(sm_card)
 
@@ -1949,13 +1988,10 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(card, 1)
 
-        # Preferences card (grouped into 3 crisp sub-sections for v3.2.0).
-        pref_card = QFrame(page)
-        pref_card.setObjectName("Card")
-        pl = QVBoxLayout(pref_card)
-        pl.setContentsMargins(16, 13, 16, 13)
-        pl.setSpacing(8)
-        pl.addWidget(_make_section_label("APPEARANCE & STARTUP", pref_card))
+        # Collapsible Settings Sections (v3.3.2) for clean, uncluttered Profiles tab.
+        self.sec_appearance = CollapsibleSection("APPEARANCE & STARTUP", expanded=False, parent=page)
+        pl = self.sec_appearance.content_layout
+        pref_card = self.sec_appearance
 
         theme_row = QHBoxLayout()
         theme_row.setSpacing(8)
@@ -1989,9 +2025,11 @@ class MainWindow(QMainWindow):
         self.tray_close_toggle.toggled.connect(self._on_minimize_to_tray_toggled)
         tray_row.addWidget(self.tray_close_toggle)
         pl.addLayout(tray_row)
+        layout.addWidget(self.sec_appearance)
 
-        pl.addWidget(_make_divider(pref_card))
-        pl.addWidget(_make_section_label("GAMEPAD HUD & STREAMING", pref_card))
+        self.sec_hud = CollapsibleSection("GAMEPAD HUD & STREAMING", expanded=True, parent=page)
+        pl = self.sec_hud.content_layout
+        pref_card = self.sec_hud
 
         hud_row = QHBoxLayout()
         hud_row.setSpacing(6)
@@ -2151,9 +2189,11 @@ class MainWindow(QMainWindow):
         self.hud_focus_edit.textChanged.connect(self._on_hud_focus_keywords_changed)
         hud_n5_row.addWidget(self.hud_focus_edit, 1)
         pl.addLayout(hud_n5_row)
+        layout.addWidget(self.sec_hud)
 
-        pl.addWidget(_make_divider(pref_card))
-        pl.addWidget(_make_section_label("HARDWARE, PROFILES & CONTROLS", pref_card))
+        self.sec_hardware = CollapsibleSection("HARDWARE, PROFILES & CONTROLS", expanded=False, parent=page)
+        pl = self.sec_hardware.content_layout
+        pref_card = self.sec_hardware
 
         # Q4 + Q5: Desktop Notifications & In-Game Radial Profile Wheel
         q45_row = QHBoxLayout()
@@ -2317,7 +2357,7 @@ class MainWindow(QMainWindow):
         path_lbl.setWordWrap(True)
         pl.addWidget(path_lbl)
 
-        layout.addWidget(pref_card)
+        layout.addWidget(self.sec_hardware)
         return page
 
     # ------------------------------------------------------------------
@@ -2515,6 +2555,11 @@ class MainWindow(QMainWindow):
             self.cardinal_v_slider.set_value(cfg.cardinal_snap_v_deg, emit=False)
             self.center_smooth_slider.set_value(cfg.center_smoothing, emit=False)
             self.outer_smooth_slider.set_value(cfg.outer_smoothing, emit=False)
+            self.anti_snapback_toggle.blockSignals(True)
+            self.anti_snapback_toggle.setChecked(cfg.anti_snapback_enabled)
+            self.anti_snapback_toggle.blockSignals(False)
+            self.anti_snapback_ms_slider.set_value(cfg.anti_snapback_ms, emit=False)
+            self.anti_snapback_thresh_slider.set_value(cfg.anti_snapback_threshold, emit=False)
 
             self.right_enable_toggle.blockSignals(True)
             self.right_enable_toggle.setChecked(self._right_enabled)
@@ -2624,6 +2669,9 @@ class MainWindow(QMainWindow):
         self.cardinal_thresh_slider.setEnabled(snap_active)
         self.cardinal_h_slider.setEnabled(snap_active)
         self.cardinal_v_slider.setEnabled(snap_active)
+        sb_active = stick_editable and cfg.anti_snapback_enabled
+        self.anti_snapback_ms_slider.setEnabled(sb_active)
+        self.anti_snapback_thresh_slider.setEnabled(sb_active)
         if cfg.cardinal_snap_enabled:
             _set_pill_state(self.cardinal_snap_pill, "ACTIVE", "ok")
         else:
@@ -2852,6 +2900,9 @@ class MainWindow(QMainWindow):
             sens_neg_y=self.sens_ny_spin.value(),
             rotation_deg=self.rotation_slider.value(),
             live_drift_guard=self.drift_guard_toggle.isChecked(),
+            anti_snapback_enabled=self.anti_snapback_toggle.isChecked(),
+            anti_snapback_ms=self.anti_snapback_ms_slider.value(),
+            anti_snapback_threshold=self.anti_snapback_thresh_slider.value(),
             invert_x=self.invert_x_toggle.isChecked(),
             invert_y=self.invert_y_toggle.isChecked(),
         )
@@ -3877,13 +3928,19 @@ class MainWindow(QMainWindow):
         try:
             count = self._profiles.import_backup_zip(Path(path))
             self._settings = self._profiles.load_settings()
+            self._surface_theme = str(self._settings.get("surface_theme") or "obsidian")
+            self.apply_accent_theme(str(self._settings.get("accent_theme") or "crimson"), persist=False)
+            if self._hud is not None:
+                self._hud.set_custom_skins(dict(self._settings.get("hud_custom_skins") or {}))
+                self._hud.set_button_colors(dict(self._settings.get("hud_button_colors") or {}))
+                self._hud.set_idle_hide_seconds(int(self._settings.get("hud_idle_hide_s", 0) or 0))
             if self._macro_config is not None:
-                self._macro_config.reload()
+                self._macro_config.load()
                 if self.macro_tab is not None:
                     self.macro_tab.refresh_all()
             self._refresh_profile_views(select_name=self._profiles.get_default_profile_name())
             self.load_profile_by_name(self._profiles.get_default_profile_name())
-            self.show_toast(f"Restored {count} config files from backup!", "ok")
+            self.show_toast(f"Restored {count} config file(s) from backup (safety snapshot saved)!", "ok")
         except Exception as exc:
             QMessageBox.warning(self, "Restore Failed", str(exc))
 

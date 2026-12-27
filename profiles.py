@@ -502,30 +502,53 @@ class ProfileManager:
         return cloned
 
     def export_backup_zip(self, dest_path: Path) -> Path:
-        """Package all profiles, settings.json, and macros.json into a portable .zip backup."""
+        """Package all profiles, settings.json, macros.json, and session_history.json into a portable .zip backup."""
         out = Path(dest_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            for fname in ("settings.json", "macros.json"):
+            included: list[str] = []
+            for fname in ("settings.json", "macros.json", "session_history.json"):
                 fp = self.config_dir / fname
                 if fp.is_file():
                     zf.write(fp, arcname=fname)
+                    included.append(fname)
             if self.profiles_dir.is_dir():
                 for p in sorted(self.profiles_dir.glob("*.json")):
-                    zf.write(p, arcname=f"profiles/{p.name}")
+                    arc = f"profiles/{p.name}"
+                    zf.write(p, arcname=arc)
+                    included.append(arc)
+            manifest = {"format": "hybristick-full-backup-v2", "files": included}
+            zf.writestr("manifest.json", json.dumps(manifest, indent=2) + "\n")
         return out
 
-    def import_backup_zip(self, src_path: Path) -> int:
-        """Safely restore profiles, settings.json, and macros.json from a backup .zip."""
+    def import_backup_zip(self, src_path: Path, *, auto_safety_backup: bool = True) -> int:
+        """Safely restore profiles, settings.json, macros.json, and session_history.json from a backup .zip.
+
+        Optionally creates an automatic pre-restore safety snapshot under `backups/`.
+        """
         src = Path(src_path)
         base_resolved = self.config_dir.resolve()
+        if auto_safety_backup and self.config_dir.is_dir():
+            try:
+                from datetime import datetime
+                bdir = self.config_dir / "backups"
+                bdir.mkdir(parents=True, exist_ok=True)
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                self.export_backup_zip(bdir / f"pre_restore_{stamp}.zip")
+                # Keep last 5 automatic snapshots
+                snaps = sorted(bdir.glob("pre_restore_*.zip"))
+                for old in snaps[:-5]:
+                    old.unlink(missing_ok=True)
+            except OSError:
+                pass
+
         restored = 0
         with zipfile.ZipFile(src, "r") as zf:
             for member in zf.infolist():
                 if member.is_dir():
                     continue
                 rel = member.filename.replace("\\", "/").lstrip("/")
-                allowed = rel in ("settings.json", "macros.json") or (
+                allowed = rel in ("settings.json", "macros.json", "session_history.json") or (
                     rel.startswith("profiles/") and rel.endswith(".json") and rel.count("/") == 1
                 )
                 if not allowed:

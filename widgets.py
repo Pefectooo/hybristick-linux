@@ -1975,3 +1975,49 @@ class TelemetrySparklineWidget(QWidget):
         p.setPen(QColor("#00E5FF"))
         p.drawText(QRectF(w - 120, 2, 112, 12), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, f"LAT (peak {max(self._lat):.0f}µs)")
         p.end()
+
+
+class CollapsibleSection(QFrame):
+    """Sleek collapsible accordion section card for keeping dense settings clean."""
+
+    def __init__(self, title: str, expanded: bool = True, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._title = title
+        self._expanded = bool(expanded)
+        self.setObjectName("Card")
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(8)
+
+        self._header_btn = QPushButton(self)
+        self._header_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._header_btn.setFlat(True)
+        self._header_btn.setStyleSheet(
+            "QPushButton { text-align: left; border: none; background: transparent; "
+            "color: #8E97B0; font-size: 10px; font-weight: 700; letter-spacing: 1px; padding: 2px 0px; }"
+            "QPushButton:hover { color: #E8ECF5; }"
+        )
+        self._header_btn.clicked.connect(self.toggle)
+        root.addWidget(self._header_btn)
+
+        self._body = QWidget(self)
+        self._body.setStyleSheet("background: transparent;")
+        self.content_layout = QVBoxLayout(self._body)
+        self.content_layout.setContentsMargins(0, 2, 0, 2)
+        self.content_layout.setSpacing(8)
+        root.addWidget(self._body)
+
+        self.set_expanded(self._expanded)
+
+    def is_expanded(self) -> bool:
+        return self._expanded
+
+    def set_expanded(self, expanded: bool) -> None:
+        self._expanded = bool(expanded)
+        self._body.setVisible(self._expanded)
+        arrow = "▾" if self._expanded else "▸"
+        self._header_btn.setText(f"{arrow}  {self._title.replace('&', '&&')}")
+
+    def toggle(self) -> None:
+        self.set_expanded(not self._expanded)

@@ -127,6 +127,9 @@ class StickConfig:
     sens_neg_y: float = 1.0
     rotation_deg: float = 0.0
     live_drift_guard: bool = False
+    anti_snapback_enabled: bool = False
+    anti_snapback_ms: float = 28.0
+    anti_snapback_threshold: float = 0.38
     invert_x: bool = False
     invert_y: bool = False
 
@@ -323,6 +326,9 @@ class StickConfig:
             "sens_neg_y": round(self.sens_neg_y, 4),
             "rotation_deg": round(self.rotation_deg, 3),
             "live_drift_guard": bool(self.live_drift_guard),
+            "anti_snapback_enabled": bool(self.anti_snapback_enabled),
+            "anti_snapback_ms": round(self.anti_snapback_ms, 1),
+            "anti_snapback_threshold": round(self.anti_snapback_threshold, 3),
             "invert_x": self.invert_x,
             "invert_y": self.invert_y,
         }
@@ -391,6 +397,9 @@ class StickConfig:
             sens_neg_y=_f("sens_neg_y", 1.0, 0.50, 1.50),
             rotation_deg=_f("rotation_deg", 0.0, -15.0, 15.0),
             live_drift_guard=bool(data.get("live_drift_guard", False)),
+            anti_snapback_enabled=bool(data.get("anti_snapback_enabled", False)),
+            anti_snapback_ms=_f("anti_snapback_ms", 28.0, 10.0, 60.0),
+            anti_snapback_threshold=_f("anti_snapback_threshold", 0.38, 0.15, 0.65),
             invert_x=bool(data.get("invert_x", False)),
             invert_y=bool(data.get("invert_y", False)),
         )
@@ -886,6 +895,10 @@ class StickProcessor:
         "_drift_anchor_x",
         "_drift_anchor_y",
         "_drift_still_s",
+        "_snap_armed",
+        "_snap_dir_x",
+        "_snap_dir_y",
+        "_snap_blank_rem_s",
     )
 
     def __init__(self) -> None:
@@ -899,9 +912,13 @@ class StickProcessor:
         self._drift_anchor_x: float = 0.0
         self._drift_anchor_y: float = 0.0
         self._drift_still_s: float = 0.0
+        self._snap_armed: bool = False
+        self._snap_dir_x: float = 0.0
+        self._snap_dir_y: float = 0.0
+        self._snap_blank_rem_s: float = 0.0
 
     def reset(self) -> None:
-        """Clear internal smoothing & live drift guard state."""
+        """Clear internal smoothing, live drift guard & anti-snapback state."""
         self._prev_x = 0.0
         self._prev_y = 0.0
         self._target_x = 0.0
@@ -912,6 +929,10 @@ class StickProcessor:
         self._drift_anchor_x = 0.0
         self._drift_anchor_y = 0.0
         self._drift_still_s = 0.0
+        self._snap_armed = False
+        self._snap_dir_x = 0.0
+        self._snap_dir_y = 0.0
+        self._snap_blank_rem_s = 0.0
 
     def needs_convergence_tick(self, target_x: float, target_y: float, cfg: StickConfig) -> bool:
         """Return True while smoothing output has not yet settled onto target."""
@@ -970,6 +991,30 @@ class StickProcessor:
             c_r = cfg._rot_cos
             s_r = cfg._rot_sin
             x, y = (x * c_r - y * s_r), (x * s_r + y * c_r)
+
+        # Stage 0.5: Anti-Snapback Filter (suppresses spring rebound spikes after rapid release).
+        if cfg.anti_snapback_enabled:
+            r_raw = _hypot(x, y)
+            dt_s = dt if dt > 0.0 else 0.001
+            if r_raw >= 0.70:
+                self._snap_armed = True
+                self._snap_dir_x = x / r_raw
+                self._snap_dir_y = y / r_raw
+                self._snap_blank_rem_s = 0.0
+            else:
+                dot = x * self._snap_dir_x + y * self._snap_dir_y
+                if self._snap_armed and (r_raw < 0.18 or dot < 0.0):
+                    self._snap_armed = False
+                    self._snap_blank_rem_s = cfg.anti_snapback_ms * 0.001
+                if self._snap_blank_rem_s > 0.0:
+                    self._snap_blank_rem_s = max(0.0, self._snap_blank_rem_s - dt_s)
+                    if self._snap_blank_rem_s > 0.0 and r_raw > 0.0 and dot < 0.0:
+                        if r_raw <= cfg.anti_snapback_threshold:
+                            x = 0.0
+                            y = 0.0
+                        else:
+                            # Intentional full opposite flick — cancel blanking immediately
+                            self._snap_blank_rem_s = 0.0
 
         # Stage 1: Inner deadzone shaping (exact zero-jump Circle / Cross / Hybrid).
         if cfg.inner_deadzone > 1e-6:
